@@ -1,9 +1,11 @@
 package watchhook
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/watch"
 )
@@ -71,12 +73,13 @@ func TestTriggerPodDeletionMultiPodWatchTracksUIDPerKey(t *testing.T) {
 		}
 	}
 
-	// Empty-RV deletion for pod-a must still match even though pod-b was observed afterwards.
+	// Local deletion of pod-a must invalidate the watch even if the last
+	// event received was for pod-b.
 	TriggerPodDeletion(watch.Event{Type: watch.Deleted, Object: namedPodObject("pod-a", "uid-a", "")})
 	select {
 	case event := <-events:
-		if event.Type != watch.Deleted || event.Object.(*unstructured.Unstructured).GetName() != "pod-a" {
-			t.Fatalf("unexpected deletion event: %#v", event)
+		if event.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(event.Object)) {
+			t.Fatalf("unexpected list invalidation event: %#v", event)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("pod-a deletion was not delivered on multi-pod watcher")
@@ -124,7 +127,7 @@ func TestTriggerPodDeletionHonorsResourceVersion(t *testing.T) {
 	}
 }
 
-func TestTriggerPodDeletionWithoutResourceVersionRequiresObservedUID(t *testing.T) {
+func TestLocalPodDeleteInvalidatesWatchEvenWithoutPriorHookEvents(t *testing.T) {
 	events := make(chan watch.Event, 1)
 	hook, err := NewWatchHook("/core/v1/pods/default/pod", 0, NewChanReceiver(events))
 	if err != nil {
@@ -132,10 +135,47 @@ func TestTriggerPodDeletionWithoutResourceVersionRequiresObservedUID(t *testing.
 	}
 	defer hook.Stop()
 
+	// The client may already know this UID from its initial list, which
+	// does not run through Trigger.
 	TriggerPodDeletion(watch.Event{Type: watch.Deleted, Object: podObject("unknown", "")})
 	select {
 	case event := <-events:
-		t.Fatalf("unobserved deletion was delivered: %#v", event)
-	case <-time.After(20 * time.Millisecond):
+		if event.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(event.Object)) {
+			t.Fatalf("unexpected list invalidation event: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("local deletion did not invalidate the list")
+	}
+}
+
+func TestWatchCancellationUnblocksDeliveryAndStopsPendingHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan watch.Event)
+	hook, err := NewWatchHook("/core/v1/pods/default/pod", 0, NewContextChanReceiver(ctx, ch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hook.Stop()
+	event := watch.Event{Type: watch.Deleted, Object: podObject("uid", "300")}
+	done := make(chan error, 1)
+	// There is no reader on ch. The only way the send can complete is
+	// cancellation; Stop must not wait forever for the receiver.
+	go func() { done <- hook.Do(event) }()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		// Unblock a broken implementation before running deferred cleanup.
+		<-ch
+		t.Fatal("watch delivery did not respond to cancellation")
+	}
+	hook.Stop()
+	close(ch)
+	if err := hook.Do(event); err != nil {
+		t.Fatal(err)
 	}
 }

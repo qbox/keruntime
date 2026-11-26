@@ -432,7 +432,7 @@ func (m *metaManager) processDelete(message model.Message) {
 	if err == nil && resType == model.ResourceTypePod && message.GetSource() != cloudmodules.PolicyControllerModuleName {
 		err = attachPodDeleteSnapshot(&edgedMessage)
 		if err != nil {
-			m.schedulePodDeleteSnapshotRetry(message)
+			m.schedulePodSnapshotRetry(message)
 			snapshotPending = true
 			if localCleanup {
 				beehiveContext.SendResp(*message.NewRespByMessage(&message, OK))
@@ -471,7 +471,7 @@ func (m *metaManager) processDelete(message model.Message) {
 	sendToCloud(resp)
 }
 
-func (m *metaManager) schedulePodDeleteSnapshotRetry(message model.Message) {
+func (m *metaManager) schedulePodSnapshotRetry(message model.Message) {
 	m.podSnapshotRetryMu.Lock()
 	if m.podSnapshotRetrySet {
 		m.podSnapshotRetryMu.Unlock()
@@ -489,8 +489,11 @@ func (m *metaManager) schedulePodDeleteSnapshotRetry(message model.Message) {
 	m.podSnapshotRetryDelay = nextDelay
 	m.podSnapshotRetryMu.Unlock()
 
+	// A single fresh list serves both startup queries and deletion retries.
+	// A retried deletion no longer needs a request-specific acknowledgement.
+	namespace := strings.SplitN(message.GetResource(), constants.ResourceSep, 2)[0]
 	retry := model.NewMessage("").BuildRouter(m.Name(), modules.MetaGroup,
-		message.GetResource(), podSnapshotRetryOperation).FillBody(message.GetContent())
+		namespace+constants.ResourceSep+model.ResourceTypePod, podSnapshotRetryOperation)
 	go func() {
 		if delay <= 0 {
 			select {
@@ -512,21 +515,22 @@ func (m *metaManager) schedulePodDeleteSnapshotRetry(message model.Message) {
 	}()
 }
 
-func (m *metaManager) processPodDeleteSnapshotRetry(message model.Message) {
+func (m *metaManager) processPodSnapshotRetry(message model.Message) {
 	m.podSnapshotRetryMu.Lock()
 	m.podSnapshotRetrySet = false
 	m.podSnapshotRetryMu.Unlock()
 
-	deleteMessage := message
-	deleteMessage.SetResourceOperation(message.GetResource(), model.DeleteOperation)
-	if err := attachPodDeleteSnapshot(&deleteMessage); err != nil {
-		m.schedulePodDeleteSnapshotRetry(deleteMessage)
+	metas, err := queryMetasByType(model.ResourceTypePod)
+	if err != nil {
+		m.schedulePodSnapshotRetry(message)
 		return
 	}
 	m.podSnapshotRetryMu.Lock()
 	m.podSnapshotRetryDelay = 0
 	m.podSnapshotRetryMu.Unlock()
-	sendToEdged(&deleteMessage, false)
+	resp := message.NewRespByMessage(&message, *metas)
+	resp.SetRoute(m.Name(), resp.GetGroup())
+	sendToEdged(resp, false)
 }
 
 // attachPodDeleteSnapshot replaces a metadata-only Pod delete payload (empty Spec)
@@ -677,6 +681,11 @@ func (m *metaManager) processQuery(message model.Message) {
 	}
 	if err != nil {
 		klog.Errorf("query meta failed, %s", msgDebugInfo(&message))
+		if resType == model.ResourceTypePod && resID == "" &&
+			message.GetSource() == modules.EdgedModuleName && !message.IsSync() {
+			m.schedulePodSnapshotRetry(message)
+			return
+		}
 		feedbackError(fmt.Errorf("failed to query meta in DB: %s", err), message)
 	} else {
 		resp := message.NewRespByMessage(&message, *metas)
@@ -917,7 +926,7 @@ func (m *metaManager) process(message model.Message) {
 
 	switch operation {
 	case podSnapshotRetryOperation:
-		m.processPodDeleteSnapshotRetry(message)
+		m.processPodSnapshotRetry(message)
 	case model.InsertOperation:
 		m.processInsert(message)
 	case model.UpdateOperation:

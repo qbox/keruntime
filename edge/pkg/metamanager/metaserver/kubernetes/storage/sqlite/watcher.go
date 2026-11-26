@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,7 +27,9 @@ import (
 	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/klog/v2"
@@ -60,8 +62,9 @@ type watchChan struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	incomingEventChan chan *watch.Event
-	// added is map show an obj whether it has been added to watch chan befor
-	added      map[string]bool
+	// added records each object's UID after it is sent to the client,
+	// including objects from the initial list, which bypass the watch hook.
+	added      map[string]types.UID
 	resultChan chan watch.Event
 	errChan    chan error
 }
@@ -107,7 +110,7 @@ func (w *watcher) createWatchChan(ctx context.Context, key string, rev int64, re
 		incomingEventChan: make(chan *watch.Event, incomingBufSize),
 		resultChan:        make(chan watch.Event, outgoingBufSize),
 		errChan:           make(chan error, 1),
-		added:             make(map[string]bool),
+		added:             make(map[string]types.UID),
 	}
 	if pred.Empty() {
 		// The filter doesn't filter out any object.
@@ -234,9 +237,12 @@ func (wc *watchChan) startWatching(watchClosedCh chan struct{}) {
 			return
 		}
 	}
-	wch := wc.watcher.client.Watch(wc.ctx, wc.key, uint64(wc.initialRev+1))
+	// WatchHook already uses a strict greater-than comparison.
+	wch := wc.watcher.client.Watch(wc.ctx, wc.key, uint64(wc.initialRev))
 	for wres := range wch {
-		wc.sendEvent(&wres)
+		// Each buffered event needs its own storage (this module uses Go 1.17).
+		event := wres
+		wc.sendEvent(&event)
 	}
 	wc.sendError(fmt.Errorf("stop to watch sqlite/meta_v2"))
 	close(watchClosedCh)
@@ -249,13 +255,30 @@ func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 	for {
 		select {
 		case e := <-wc.incomingEventChan:
+			if e.Type == watch.Error {
+				select {
+				case wc.resultChan <- *e:
+				case <-wc.ctx.Done():
+				}
+				wc.cancel()
+				return
+			}
 			var res = e
 			key, err := metaserver.KeyFuncObj(e.Object)
 			if err != nil {
 				klog.Errorf("failed to get key from obj:%v", err)
 				continue
 			}
-			hasBeenAdded := wc.added[key]
+			accessor, err := meta.Accessor(e.Object)
+			if err != nil {
+				klog.Errorf("failed to get watched object's metadata: %v", err)
+				continue
+			}
+			uid := accessor.GetUID()
+			observedUID, hasBeenAdded := wc.added[key]
+			if e.Type == watch.Deleted && hasBeenAdded && observedUID != "" && uid != "" && observedUID != uid {
+				continue
+			}
 			matched := wc.filter(e.Object) //drop if not matched
 			switch {
 			case hasBeenAdded && !matched:
@@ -286,9 +309,9 @@ func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 			select {
 			case wc.resultChan <- *res:
 				if res.Type == watch.Deleted {
-					wc.added[key] = false
+					delete(wc.added, key)
 				} else {
-					wc.added[key] = true
+					wc.added[key] = uid
 				}
 			case <-wc.ctx.Done():
 				return

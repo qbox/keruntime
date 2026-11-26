@@ -63,30 +63,28 @@ func (h *WatchHook) GetResourceVersion() uint64 {
 	return h.ResourceVersion
 }
 
-// GetObservedUID returns the last non-Deleted object UID delivered to this hook
-// for key via Trigger/TriggerPodDeletion. Objects seeded directly by initial List/sync
-// are not tracked here.
-func (h *WatchHook) GetObservedUID(key string) string {
+// deliver keeps the UID decision, send, and observed state in the same
+// critical section. An Added event for a replacement cannot race past the
+// UID check and then be followed by the old pod's deletion.
+func (h *WatchHook) deliver(key, uid string, event watch.Event, podDeletion bool) error {
 	h.lock.Lock()
 	defer h.lock.Unlock()
-	return h.observedUIDs[key]
-}
-
-// SetObservedUID records the latest non-Deleted object UID delivered to this hook for key.
-func (h *WatchHook) SetObservedUID(key, uid string) {
-	h.lock.Lock()
-	if h.observedUIDs == nil {
-		h.observedUIDs = make(map[string]string)
+	if h.stopped {
+		return nil
 	}
-	h.observedUIDs[key] = uid
-	h.lock.Unlock()
-}
-
-// DeleteObservedUID clears the tracked UID for key after a Deleted event is delivered.
-func (h *WatchHook) DeleteObservedUID(key string) {
-	h.lock.Lock()
-	delete(h.observedUIDs, key)
-	h.lock.Unlock()
+	if observed := h.observedUIDs[key]; podDeletion && observed != "" && uid != "" && observed != uid {
+		return nil
+	}
+	if err := h.Receive(event); err != nil {
+		return err
+	}
+	switch event.Type {
+	case watch.Added, watch.Modified:
+		h.observedUIDs[key] = uid
+	case watch.Deleted:
+		delete(h.observedUIDs, key)
+	}
+	return nil
 }
 
 func (h *WatchHook) Stop() {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage/etcd3"
@@ -38,22 +39,18 @@ func DeleteHook(id string) error {
 	return fmt.Errorf("unable to delete %q because it was not registered", id)
 }
 
-// Trigger triggers matching hooks to deliver a watch event, enforcing ResourceVersion ordering.
+// Trigger trigger the corresponding hook to serve watch based on the event passed in
 func Trigger(e watch.Event) {
 	trigger(e, false)
 }
 
-// TriggerPodDeletion delivers a Pod Deleted event while guarding against stale UID deletions:
-// if a hook already observed a different UID for the same key, the stale Deleted event is dropped;
-// if the event has no ResourceVersion, delivery is restricted to hooks that observed the same UID.
+// TriggerPodDeletion delivers a cloud deletion or invalidates matching watches
+// when the local deletion has no cloud resource version.
 func TriggerPodDeletion(e watch.Event) {
 	trigger(e, true)
 }
 
-// trigger dispatches e to all matching hooks. When allowUIDFallback is true, Deleted events
-// are additionally guarded by each hook's per-key observedUID (recorded only from non-Deleted
-// events delivered through trigger).
-func trigger(e watch.Event, allowUIDFallback bool) {
+func trigger(e watch.Event, podDeletion bool) {
 	key, err := metaserver.KeyFuncObj(e.Object)
 	if err != nil {
 		klog.Errorf("failed to get key, %v", err)
@@ -65,6 +62,12 @@ func trigger(e watch.Event, allowUIDFallback bool) {
 		klog.Errorf("failed to get accessor, %v", accessorErr)
 		return
 	}
+	localDeletion := podDeletion && e.Type == watch.Deleted && accessor.GetResourceVersion() == ""
+	event := e
+	if localDeletion {
+		status := apierrors.NewResourceExpired("local Pod cache changed without a cloud resource version; relist").Status()
+		event = watch.Event{Type: watch.Error, Object: &status}
+	}
 	hooksLock.RLock()
 	hookList := make([]*WatchHook, 0, len(hooks))
 	for _, hook := range hooks {
@@ -72,41 +75,23 @@ func trigger(e watch.Event, allowUIDFallback bool) {
 	}
 	hooksLock.RUnlock()
 	for _, hook := range hookList {
-		compGVR, compNS, compName, compRev := true, true, true, true
-		if !hook.GetGVR().Empty() {
-			compGVR = hook.GetGVR() == gvr
+		if (!hook.GetGVR().Empty() && hook.GetGVR() != gvr) ||
+			(hook.GetNamespace() != "" && hook.GetNamespace() != ns) ||
+			(hook.GetName() != "" && hook.GetName() != name) {
+			continue
 		}
-		if hook.GetNamespace() != "" {
-			compNS = hook.GetNamespace() == ns
-		}
-		if hook.GetName() != "" {
-			compName = hook.GetName() == name
-		}
-		observedUID := hook.GetObservedUID(key)
-		eventUID := string(accessor.GetUID())
-		if e.Type == watch.Deleted && allowUIDFallback && observedUID != "" && eventUID != "" && observedUID != eventUID {
-			compRev = false
-		} else if e.Type == watch.Deleted && allowUIDFallback && accessor.GetResourceVersion() == "" {
-			compRev = observedUID != "" && observedUID == eventUID
-		} else if hook.GetResourceVersion() != 0 {
+		if !localDeletion && hook.GetResourceVersion() != 0 {
 			rev, err := etcd3.Versioner.ParseResourceVersion(accessor.GetResourceVersion())
 			if err != nil {
 				klog.Errorf("failed to parse resource version, %v", err)
 				return
 			}
-			compRev = hook.GetResourceVersion() < rev
-		}
-		if compGVR && compNS && compName && compRev {
-			if e.Type != watch.Deleted {
-				hook.SetObservedUID(key, eventUID)
-			} else {
-				hook.DeleteObservedUID(key)
-			}
-			err = hook.Do(e)
-			if err != nil {
-				klog.Errorf("failed to operate event, %v", err)
+			if rev <= hook.GetResourceVersion() {
 				continue
 			}
+		}
+		if err := hook.deliver(key, string(accessor.GetUID()), event, podDeletion); err != nil {
+			klog.Errorf("failed to operate event, %v", err)
 		}
 	}
 }

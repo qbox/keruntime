@@ -476,8 +476,8 @@ func TestProcessPodDeleteSnapshotRetryFailureReschedules(t *testing.T) {
 	beehiveContext.AddModule(&common.ModuleInfo{ModuleName: manager.Name(), ModuleType: common.MsgCtxTypeChannel})
 	t.Cleanup(func() { beehiveContext.Cleanup(manager.Name()) })
 	message := model.NewMessage("").BuildRouter(manager.Name(), modules.MetaGroup,
-		"default/pod/pod", podSnapshotRetryOperation).FillBody(&v1.Pod{})
-	manager.processPodDeleteSnapshotRetry(*message)
+		"default/pod", podSnapshotRetryOperation)
+	manager.processPodSnapshotRetry(*message)
 
 	retries := make(chan model.Message, 1)
 	go func() {
@@ -1564,7 +1564,7 @@ func TestPodDeleteSnapshotRetry(t *testing.T) {
 		"default/pod/pod", model.DeleteOperation).FillBody(&v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod", UID: "deleted"},
 	})
-	manager.schedulePodDeleteSnapshotRetry(*message)
+	manager.schedulePodSnapshotRetry(*message)
 
 	retryMessages := make(chan model.Message, 1)
 	go func() {
@@ -1595,7 +1595,11 @@ func TestPodDeleteSnapshotRetry(t *testing.T) {
 	}()
 	select {
 	case got := <-received:
-		pods, ok := got.Content.(PodDeleteSnapshot)
+		if got.GetOperation() != model.ResponseOperation || got.GetResource() != "default/pod" ||
+			got.GetSource() != manager.Name() {
+			t.Fatalf("unexpected snapshot retry route: %+v", got.Router)
+		}
+		pods, ok := got.Content.([]string)
 		if !ok || len(pods) != 1 || pods[0] != `{"metadata":{"uid":"remaining"}}` {
 			t.Fatalf("unexpected retry snapshot: %#v", got.Content)
 		}
@@ -1618,7 +1622,7 @@ func TestSchedulePodDeleteSnapshotRetryDoesNotBlock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 100; i++ {
-			manager.schedulePodDeleteSnapshotRetry(*message)
+			manager.schedulePodSnapshotRetry(*message)
 		}
 		close(done)
 	}()
@@ -1626,6 +1630,74 @@ func TestSchedulePodDeleteSnapshotRetryDoesNotBlock(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("scheduling snapshot retries blocked the caller")
+	}
+}
+
+func TestStartupPodSnapshotRetriesAfterSQLiteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		deletionPending bool
+	}{
+		{name: "startup is retried"},
+		{name: "startup shares a queued deletion retry", deletionPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := gomock.NewController(t)
+			ormer := beego.NewMockOrmer(mock)
+			query := beego.NewMockQuerySeter(mock)
+			previousDB, previousBackoff := dbm.DBAccess, podDeleteSnapshotRetryBackoff
+			dbm.DBAccess, podDeleteSnapshotRetryBackoff = ormer, 0
+			defer func() {
+				dbm.DBAccess, podDeleteSnapshotRetryBackoff = previousDB, previousBackoff
+			}()
+			ormer.EXPECT().QueryTable(gomock.Any()).Return(query).Times(2)
+			query.EXPECT().Filter("type", model.ResourceTypePod).Return(query).Times(2)
+			const stored = `{"metadata":{"uid":"retained"}}`
+			gomock.InOrder(
+				query.EXPECT().All(gomock.Any()).Return(int64(0), errFailedDBOperation),
+				query.EXPECT().All(gomock.Any()).SetArg(0, []dao.Meta{{Value: stored}}).Return(int64(1), nil),
+			)
+			manager := newMetaManager(true)
+			for _, name := range []string{manager.Name(), modules.EdgedModuleName} {
+				beehiveContext.AddModule(&common.ModuleInfo{ModuleName: name, ModuleType: common.MsgCtxTypeChannel})
+			}
+			defer beehiveContext.Cleanup(manager.Name())
+			defer beehiveContext.Cleanup(modules.EdgedModuleName)
+			if tc.deletionPending {
+				manager.schedulePodSnapshotRetry(*model.NewMessage("").BuildRouter(manager.Name(), modules.MetaGroup,
+					"default/pod/deleted", model.DeleteOperation))
+			}
+			manager.processQuery(*model.NewMessage("").BuildRouter(modules.EdgedModuleName, modules.MetaGroup,
+				"default/pod", model.QueryOperation))
+
+			receive := func(module string) model.Message {
+				t.Helper()
+				ch := make(chan model.Message, 1)
+				go func() {
+					if msg, err := beehiveContext.Receive(module); err == nil {
+						ch <- msg
+					}
+				}()
+				select {
+				case msg := <-ch:
+					return msg
+				case <-time.After(time.Second):
+					t.Fatalf("snapshot was not delivered to %s", module)
+					return model.Message{}
+				}
+			}
+			retry := receive(manager.Name())
+			if retry.GetOperation() != podSnapshotRetryOperation || retry.GetResource() != "default/pod" {
+				t.Fatalf("unexpected retry: %+v", retry.Router)
+			}
+			manager.process(retry)
+			resp := receive(modules.EdgedModuleName)
+			pods, ok := resp.GetContent().([]string)
+			if resp.GetOperation() != model.ResponseOperation || resp.GetResource() != "default/pod" ||
+				resp.GetSource() != manager.Name() || !ok || len(pods) != 1 || pods[0] != stored {
+				t.Fatalf("Edged did not receive an initial snapshot: %+v", resp)
+			}
+		})
 	}
 }
 
@@ -1681,7 +1753,7 @@ func TestProcessDeletePodWithoutV2RecordTriggersWatch(t *testing.T) {
 	}
 }
 
-func TestProcessDeletePodLocalCleanupDeliversToListThenWatchClient(t *testing.T) {
+func TestProcessDeletePodLocalCleanupInvalidatesListThenWatchClient(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
 	previousDB := dbm.DBAccess
@@ -1710,9 +1782,10 @@ func TestProcessDeletePodLocalCleanupDeliversToListThenWatchClient(t *testing.T)
 	}).AnyTimes()
 	query.EXPECT().Delete().Return(int64(1), nil).Times(3)
 
-	// Simulate watcher.go starting Watch from initialRev + 1 (201) after listing from revision 200.
+	// The watch has seen the snapshot at revision 200, without any prior
+	// hook events for this Pod.
 	events := make(chan watch.Event, 1)
-	hook, err := watchhook.NewWatchHook("/core/v1/pods/default", 201, watchhook.NewChanReceiver(events))
+	hook, err := watchhook.NewWatchHook("/core/v1/pods/default", 200, watchhook.NewChanReceiver(events))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1729,22 +1802,18 @@ func TestProcessDeletePodLocalCleanupDeliversToListThenWatchClient(t *testing.T)
 	}
 	select {
 	case event := <-events:
-		if event.Type != watch.Deleted {
-			t.Fatalf("event type = %s, want Deleted", event.Type)
+		if event.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(event.Object)) {
+			t.Fatalf("local cleanup should invalidate the watch without fabricating an RV: %#v", event)
 		}
-		object, ok := event.Object.(*unstructured.Unstructured)
-		if !ok || object.GetUID() != "old" {
-			t.Fatalf("unexpected deleted object: %#v", event.Object)
-		}
-		if imitator.DefaultV2Client.GetRevision() <= 201 {
-			t.Fatalf("imitator revision = %d, want > 201", imitator.DefaultV2Client.GetRevision())
+		if rv := imitator.DefaultV2Client.GetRevision(); rv != 200 {
+			t.Fatalf("local cleanup changed the cloud revision: got %d, want 200", rv)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("list-then-watch client missed local cleanup Deleted event")
+		t.Fatal("list-then-watch client was not notified of local cleanup")
 	}
 }
 
-func TestProcessDeletePodWithoutV2RecordLocalCleanupAdvancesRevisionAndDeliversWatch(t *testing.T) {
+func TestProcessDeletePodWithoutV2RecordLocalCleanupInvalidatesWatch(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
 	previousDB := dbm.DBAccess
@@ -1770,7 +1839,7 @@ func TestProcessDeletePodWithoutV2RecordLocalCleanupAdvancesRevisionAndDeliversW
 	query.EXPECT().Delete().Return(int64(1), nil).Times(4)
 
 	events := make(chan watch.Event, 2)
-	hook, err := watchhook.NewWatchHook("/core/v1/pods/default", 201, watchhook.NewChanReceiver(events))
+	hook, err := watchhook.NewWatchHook("/core/v1/pods/default", 200, watchhook.NewChanReceiver(events))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1787,24 +1856,18 @@ func TestProcessDeletePodWithoutV2RecordLocalCleanupAdvancesRevisionAndDeliversW
 		}
 	}
 
-	var rvs []string
 	for i := 0; i < 2; i++ {
 		select {
 		case event := <-events:
-			obj, ok := event.Object.(*unstructured.Unstructured)
-			if !ok || event.Type != watch.Deleted {
+			if event.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(event.Object)) {
 				t.Fatalf("unexpected watch event: %#v", event)
 			}
-			rvs = append(rvs, obj.GetResourceVersion())
 		case <-time.After(time.Second):
-			t.Fatalf("missing fallback deleted watch event %d", i+1)
+			t.Fatalf("missing watch invalidation after local cleanup %d", i+1)
 		}
 	}
-	if rvs[0] == "" || rvs[1] == "" || rvs[0] == rvs[1] {
-		t.Fatalf("expected distinct synthesized RVs across consecutive local cleanups, got %v", rvs)
-	}
-	if imitator.DefaultV2Client.GetRevision() <= 202 {
-		t.Fatalf("imitator revision = %d, want > 202 after two cleanups", imitator.DefaultV2Client.GetRevision())
+	if rv := imitator.DefaultV2Client.GetRevision(); rv != 200 {
+		t.Fatalf("consecutive local cleanups changed the cloud revision: got %d, want 200", rv)
 	}
 }
 
