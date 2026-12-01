@@ -58,6 +58,8 @@ type SessionManager struct {
 	NodeLimit int32
 	// NodeSessions maps a node ID to NodeSession
 	NodeSessions sync.Map
+	// Serialize replacement and removal so an old session cannot remove its successor.
+	sessionMu sync.Mutex
 }
 
 // NewSessionManager initializes a new SessionManager
@@ -73,35 +75,33 @@ func NewSessionManager(modules *v1alpha1.Modules) *SessionManager {
 func (sm *SessionManager) AddSession(session NodeSession) {
 	nodeID := session.GetNodeID()
 
-	ons, exists := sm.NodeSessions.LoadAndDelete(nodeID)
-	if exists {
-		if oldSession, ok := ons.(NodeSession); ok {
-			klog.Warningf("session exists for %s, close old session", nodeID)
-			oldSession.Terminating()
-			atomic.AddInt32(&sm.NodeNumber, -1)
-		}
-	}
-
+	sm.sessionMu.Lock()
+	old, exists := sm.GetSession(nodeID)
 	sm.NodeSessions.Store(nodeID, session)
-	monitor.ConnectedNodes.Set(float64(atomic.AddInt32(&sm.NodeNumber, 1)))
+	if !exists {
+		monitor.ConnectedNodes.Set(float64(atomic.AddInt32(&sm.NodeNumber, 1)))
+	}
+	sm.sessionMu.Unlock()
+
+	if exists && old != session {
+		klog.Warningf("session exists for %s, close old session", nodeID)
+		old.Terminating()
+	}
 }
 
-// DeleteSession delete the node session from session manager
-func (sm *SessionManager) DeleteSession(session NodeSession) {
-	cacheSession, exist := sm.GetSession(session.GetNodeID())
-	if !exist {
-		klog.Warningf("session not found for node %s", session.GetNodeID())
-		return
-	}
+// DeleteSession removes session only if it still owns the node connection.
+func (sm *SessionManager) DeleteSession(session NodeSession) bool {
+	sm.sessionMu.Lock()
+	defer sm.sessionMu.Unlock()
 
-	// This usually happens when the node is disconnect then quickly reconnect
-	if cacheSession != session {
-		klog.Warningf("the session %s already deleted", session.GetNodeID())
-		return
+	cacheSession, exist := sm.GetSession(session.GetNodeID())
+	if !exist || cacheSession != session {
+		return false
 	}
 
 	sm.NodeSessions.Delete(session.GetNodeID())
 	monitor.ConnectedNodes.Set(float64(atomic.AddInt32(&sm.NodeNumber, -1)))
+	return true
 }
 
 // GetSession get the node session for the node

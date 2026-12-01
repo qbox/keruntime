@@ -67,6 +67,32 @@ func TestDeleteSession(t *testing.T) {
 	}
 }
 
+func TestReplacedSessionCannotRemoveCurrentOwner(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	mocks := gomock.NewController(t)
+	oldConn := mockcon.NewMockConnection(mocks)
+	newConn := mockcon.NewMockConnection(mocks)
+	oldConn.EXPECT().Close().Return(nil)
+	newConn.EXPECT().Close().Return(nil)
+
+	old := session2.NewNodeSession(tf.TestNodeID, tf.TestProjectID, tf.TestCloudID, oldConn, tf.KeepaliveInterval, common.InitNodeMessagePool(tf.TestNodeID), client)
+	current := session2.NewNodeSession(tf.TestNodeID, tf.TestProjectID, tf.TestCloudID, newConn, tf.KeepaliveInterval, common.InitNodeMessagePool(tf.TestNodeID), client)
+	defer current.Terminating()
+	manager := NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules)
+	manager.AddSession(old)
+	manager.AddSession(current)
+
+	if manager.DeleteSession(old) {
+		t.Fatal("replaced session was still registered")
+	}
+	if got, _ := manager.GetSession(tf.TestNodeID); got != current || manager.NodeNumber != 1 {
+		t.Fatalf("old connection removed its replacement: session=%v, count=%d", got, manager.NodeNumber)
+	}
+	if !manager.DeleteSession(current) || manager.NodeNumber != 0 {
+		t.Fatal("failed to remove the current connection")
+	}
+}
+
 func TestManager_KeepAliveMessage(t *testing.T) {
 	client := &fake.Clientset{}
 	nmp := common.InitNodeMessagePool(tf.TestNodeID)

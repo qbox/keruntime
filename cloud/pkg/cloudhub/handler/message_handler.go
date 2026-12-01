@@ -19,12 +19,14 @@ package handler
 import (
 	"time"
 
+	"golang.org/x/time/rate"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	reliableclient "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -52,12 +54,16 @@ func NewMessageHandler(
 	KeepaliveInterval int,
 	manager *sessionmanager.SessionManager,
 	reliableClient reliableclient.Interface,
-	dispatcher dispatcher.MessageDispatcher) Handler {
+	dispatcher dispatcher.MessageDispatcher,
+	certificateSync *certsync.Controller,
+	certificateRate *rate.Limiter) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval: KeepaliveInterval,
 		SessionManager:    manager,
 		MessageDispatcher: dispatcher,
 		reliableClient:    reliableClient,
+		certificateSync:   certificateSync,
+		certificateRate:   certificateRate,
 	}
 
 	// init handler that process upstream message
@@ -76,7 +82,9 @@ type messageHandler struct {
 	MessageDispatcher dispatcher.MessageDispatcher
 
 	// reliableClient
-	reliableClient reliableclient.Interface
+	reliableClient  reliableclient.Interface
+	certificateSync *certsync.Controller
+	certificateRate *rate.Limiter
 }
 
 // initServerEntries register handler func
@@ -107,33 +115,52 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	projectID := connection.ConnectionState().Headers.Get("project_id")
 
 	if mh.SessionManager.ReachLimit() {
-		klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
-		return
+		// Replacing an existing opt-in session does not consume another slot.
+		if _, replacing := mh.SessionManager.GetSession(nodeID); mh.certificateSync == nil || !replacing {
+			klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
+			return
+		}
 	}
 
 	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
 
-	if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
-		klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
-		return
+	if mh.certificateSync == nil {
+		if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
+			klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
+			return
+		}
 	}
 
 	// start a goroutine for serving the node connection
 	go func() {
 		klog.Infof("edge node %s for project %s connected", nodeInfo.NodeID, nodeInfo.ProjectID)
 
-		// init node message pool and add to the dispatcher
-		// nodeMessagePool := common.InitNodeMessagePool(nodeID)
-		// mh.MessageDispatcher.AddNodeMessagePool(nodeID, nodeMessagePool)
-		// check for an exist one
-		nodeMessagePool := mh.MessageDispatcher.GetNodeMessagePool(nodeID)
+		var nodeMessagePool *common.NodeMessagePool
+		if mh.certificateSync == nil {
+			nodeMessagePool = mh.MessageDispatcher.GetNodeMessagePool(nodeID)
+		} else {
+			// A replaced connection must not shut down the new session's queues.
+			nodeMessagePool = common.InitNodeMessagePool(nodeID)
+		}
 
 		keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
 		// create a node session for each edge node
 		nodeSession := session.NewNodeSession(nodeID, projectID, mh.SessionManager.GetCloudID(), connection,
 			keepaliveInterval, nodeMessagePool, mh.reliableClient)
-		// add node session to the session manager
+		if mh.certificateSync != nil {
+			nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate)
+		}
+		// Add the session before the opt-in sync or connect event can send any data.
 		mh.SessionManager.AddSession(nodeSession)
+		if mh.certificateSync != nil {
+			go func() {
+				if current, _ := mh.SessionManager.GetSession(nodeID); current == nodeSession {
+					if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
+						klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
+					}
+				}
+			}()
+		}
 
 		// start session for each edge node and it will keep running until
 		// it encounters some Transport Error from underlying connection.
@@ -142,9 +169,12 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 		klog.Infof("edge node %s for project %s disConnected", nodeInfo.NodeID, nodeInfo.ProjectID)
 
 		// clean node message pool and session
-		mh.MessageDispatcher.DeleteNodeMessagePool(nodeInfo.NodeID, nodeMessagePool)
-		mh.SessionManager.DeleteSession(nodeSession)
-		mh.OnEdgeNodeDisconnect(nodeInfo, connection)
+		if mh.certificateSync == nil {
+			mh.MessageDispatcher.DeleteNodeMessagePool(nodeInfo.NodeID, nodeMessagePool)
+		}
+		if removed := mh.SessionManager.DeleteSession(nodeSession); removed || mh.certificateSync == nil {
+			mh.OnEdgeNodeDisconnect(nodeInfo, connection)
+		}
 	}()
 }
 
@@ -167,6 +197,13 @@ func (mh *messageHandler) OnEdgeNodeDisconnect(info *model.HubInfo, connection c
 
 func (mh *messageHandler) OnReadTransportErr(nodeID, projectID string) {
 	klog.Errorf("projectID %s node %s read message err", projectID, nodeID)
+
+	// The callback does not identify the failed connection. In certificate
+	// sync mode, let per-session keepalive/write failures close that session
+	// instead of accidentally terminating a newly registered connection.
+	if mh.certificateSync != nil {
+		return
+	}
 
 	nodeSession, exist := mh.SessionManager.GetSession(nodeID)
 	if !exist {

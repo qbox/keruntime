@@ -3,6 +3,7 @@ package cloudhub
 import (
 	"os"
 
+	"golang.org/x/time/rate"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/httpserver"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/udsserver"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
@@ -27,8 +29,9 @@ type cloudHub struct {
 	enable               bool
 	informersSyncedFuncs []cache.InformerSynced
 
-	messageHandler handler.Handler
-	dispatcher     dispatcher.MessageDispatcher
+	messageHandler  handler.Handler
+	dispatcher      dispatcher.MessageDispatcher
+	certificateSync *certsync.Controller
 }
 
 var _ core.Module = (*cloudHub)(nil)
@@ -45,18 +48,33 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 		sessionManager, objectSyncInformer.Lister(),
 		clusterObjectSyncInformer.Lister(), client.GetCRDClient())
 
+	var certificateSync *certsync.Controller
+	var certificateRate *rate.Limiter
+	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
+		secrets := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Secrets()
+		certificateSync = certsync.New(namespace, client.GetKubeClient(), secrets)
+		// Bound the per-CloudCore load when many edges reconnect together. The
+		// certificate stream does not block the regular per-node ACK queue.
+		certificateRate = rate.NewLimiter(1000, 100)
+	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate)
 
 	ch := &cloudHub{
-		enable:         modules.CloudHub.Enable,
-		dispatcher:     messageDispatcher,
-		messageHandler: messageHandler,
+		enable:          modules.CloudHub.Enable,
+		dispatcher:      messageDispatcher,
+		messageHandler:  messageHandler,
+		certificateSync: certificateSync,
 	}
 
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, clusterObjectSyncInformer.Informer().HasSynced)
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, objectSyncInformer.Informer().HasSynced)
+	if certificateSync != nil {
+		// Do not admit edge sessions while the opted-in catalog is unreadable
+		// or the initial durable registration has not completed.
+		ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, func() bool { return certificateSync.Snapshot() != nil })
+	}
 
 	return ch
 }
@@ -80,8 +98,11 @@ func (ch *cloudHub) Enable() bool {
 }
 
 func (ch *cloudHub) Start() {
+	if ch.certificateSync != nil {
+		go ch.certificateSync.Run(beehiveContext.GetContext())
+	}
 	if !cache.WaitForCacheSync(beehiveContext.Done(), ch.informersSyncedFuncs...) {
-		klog.Errorf("unable to sync caches for objectSyncController")
+		klog.Errorf("unable to initialize CloudHub sync caches")
 		os.Exit(1)
 	}
 

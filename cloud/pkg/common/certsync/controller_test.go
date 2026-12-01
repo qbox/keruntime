@@ -1,0 +1,436 @@
+package certsync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
+)
+
+const testCatalogNamespace = "cloud-system"
+
+func certificate(name, app, domain, uid, version string, scope ...string) *corev1.Secret {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "certificates",
+			Name:            name,
+			UID:             types.UID(uid),
+			ResourceVersion: version,
+			Labels:          map[string]string{constants.ConfigType: constants.Native, constants.AppName: app, constants.Domain: domain},
+		},
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       []byte("test-cert-" + version),
+			corev1.TLSPrivateKeyKey: []byte("test-private-key-" + version),
+		},
+	}
+	if len(scope) != 0 {
+		secret.Labels[constants.NodeName] = scope[0]
+	}
+	return secret
+}
+
+func TestManagedAndReservedPrefix(t *testing.T) {
+	for _, secret := range []*corev1.Secret{
+		certificate("cert", "app", "domain", "u", "1"),
+		certificate("cert", "app", "domain", "u", "1", "node-a"),
+		certificate("cert", "app", "domain", "u", "1", ""),
+	} {
+		if !Managed(secret) {
+			t.Errorf("native certificate with labels %v not recognized", secret.Labels)
+		}
+	}
+	podSecret := certificate("cert", "app", "domain", "u", "1")
+	podSecret.Labels[constants.ConfigType] = constants.Pod
+	for _, secret := range []*corev1.Secret{
+		nil,
+		{},
+		podSecret,
+		certificate("cert", "", "domain", "u", "1"),
+		certificate("cert", "app", "", "u", "1"),
+	} {
+		if Managed(secret) {
+			t.Error("unmanaged Secret recognized as certificate")
+		}
+	}
+	if !CatalogName(shardName(0, 0)) || !CatalogName(catalogPrefix+"future-version") || CatalogName("ordinary-config") {
+		t.Error("incorrect catalog name reservation")
+	}
+}
+
+func testController(client *fake.Clientset, initial ...*corev1.Secret) (*Controller, cache.Store) {
+	informer := informers.NewSharedInformerFactory(client, 0).Core().V1().Secrets()
+	c := New(testCatalogNamespace, client, informer)
+	store := informer.Informer().GetStore()
+	for _, s := range initial {
+		if err := store.Add(s.DeepCopy()); err != nil {
+			panic(err)
+		}
+	}
+	return c, store
+}
+
+func refresh(t *testing.T, c *Controller) *Snapshot {
+	t.Helper()
+	if err := c.refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s := c.Snapshot()
+	if s == nil || s.Revision() == 0 {
+		t.Fatal("no published snapshot")
+	}
+	return s
+}
+
+func revise(t *testing.T, client *fake.Clientset, store cache.Store, s *corev1.Secret) {
+	t.Helper()
+	if _, err := client.CoreV1().Secrets(s.Namespace).Update(context.Background(), s, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(s.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func visit(t *testing.T, s *Snapshot, node string, since uint64, want ...string) []*beehivemodel.Message {
+	t.Helper()
+	var messages []*beehivemodel.Message
+	var got []string
+	err := s.Visit(node, since, func(m *beehivemodel.Message) error {
+		messages = append(messages, m)
+		if m.GetSource() != modules.EdgeControllerModuleName || m.GetGroup() != constants.GroupResource {
+			t.Errorf("unexpected route: %v", m.Router)
+		}
+		secret, ok := m.GetContent().(*corev1.Secret)
+		if !ok || secret.Name == "" || secret.Namespace != "certificates" {
+			t.Fatalf("invalid v1 Secret body in %s", m.GetResource())
+		}
+		op := m.GetOperation()
+		if op == beehivemodel.DeleteOperation && secret.TypeMeta == (metav1.TypeMeta{}) {
+			op = "legacy-" + op
+		} else if secret.TypeMeta != secretTypeMeta() {
+			t.Fatalf("invalid v1 Secret wire kind in %s", m.GetResource())
+		}
+		got = append(got, op+" "+strings.TrimPrefix(m.GetResource(), "node/"+node+"/certificates/secret/"))
+		if m.GetOperation() == beehivemodel.DeleteOperation {
+			if want := (metav1.ObjectMeta{Name: secret.Name, Namespace: secret.Namespace}); !reflect.DeepEqual(secret.ObjectMeta, want) ||
+				secret.Data != nil || secret.StringData != nil || secret.Type != "" || m.GetResourceVersion() != "" {
+				t.Errorf("tombstone contains more than minimal Secret identity: %s", m.GetResource())
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Visit(%q, %d) = %v, want %v", node, since, got, want)
+	}
+	return messages
+}
+
+func TestRotationAndImmutableLatestRevision(t *testing.T) {
+	original := certificate("cert-a", "app", "domain", "u1", "101")
+	unchanged := certificate("cert-b", "app", "other", "u2", "102")
+	client := fake.NewSimpleClientset(original, unchanged)
+	c, store := testController(client, original, unchanged)
+	if c.Snapshot() != nil {
+		t.Fatal("snapshot must be nil on startup")
+	}
+	first := refresh(t, c)
+	messages := visit(t, first, "node-a", 0, "update cert-a/app/domain", "update cert-b/app/other")
+	modified := messages[0].GetContent().(*corev1.Secret)
+	modified.Data[corev1.TLSPrivateKeyKey][0] = '!'
+	modified.Labels[constants.AppName] = "callback-mutated"
+
+	second := original.DeepCopy()
+	second.ResourceVersion = "103"
+	second.Data[corev1.TLSPrivateKeyKey] = []byte("rotated")
+	revise(t, client, store, second)
+	third := second.DeepCopy()
+	third.ResourceVersion = "104"
+	third.Data[corev1.TLSPrivateKeyKey] = []byte("latest")
+	mid := refresh(t, c)
+	revise(t, client, store, third)
+	client.ClearActions()
+	latest := refresh(t, c)
+	if !(first.Revision() < mid.Revision() && mid.Revision() < latest.Revision()) {
+		t.Fatalf("non-increasing revisions: %d, %d, %d", first.Revision(), mid.Revision(), latest.Revision())
+	}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "configmaps" && action.GetVerb() != "list" {
+			t.Errorf("rotation must not rewrite route state, saw %s", action.GetVerb())
+		}
+	}
+	messages = visit(t, latest, "node-a", first.Revision(), "update cert-a/app/domain")
+	if messages[0].GetResourceVersion() != "104" || string(messages[0].GetContent().(*corev1.Secret).Data[corev1.TLSPrivateKeyKey]) != "latest" {
+		t.Fatal("latest revision did not coalesce rotations")
+	}
+	messages = visit(t, first, "node-a", 0, "update cert-a/app/domain", "update cert-b/app/other")
+	stillOriginal := messages[0].GetContent().(*corev1.Secret)
+	if string(stillOriginal.Data[corev1.TLSPrivateKeyKey]) != "test-private-key-101" || stillOriginal.Labels[constants.AppName] != "app" {
+		t.Fatal("previous snapshot was changed by rotation or callback")
+	}
+	visit(t, latest, "node-a", latest.Revision())
+}
+
+func TestDeletionAfterRestartAndDurableMetadataOnly(t *testing.T) {
+	broadcast := certificate("broadcast", "app", "example", "u1", "10")
+	directed := certificate("directed", "app", "example", "u2", "20", "node-a")
+	client := fake.NewSimpleClientset(broadcast, directed)
+	c, _ := testController(client, broadcast, directed)
+	first := refresh(t, c)
+	visit(t, first, "node-a", 0, "update broadcast/app/example", "update directed/app/example")
+	visit(t, first, "node-b", 0, "update broadcast/app/example")
+
+	ctx := context.Background()
+	catalogObjects, err := client.CoreV1().ConfigMaps(testCatalogNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil || len(catalogObjects.Items) == 0 {
+		t.Fatalf("could not read catalog: %v", err)
+	}
+	for _, cm := range catalogObjects.Items {
+		var records []map[string]interface{}
+		if !CatalogName(cm.Name) || cm.Namespace != testCatalogNamespace || len(cm.Data) != 1 ||
+			len(cm.BinaryData) != 0 || json.Unmarshal([]byte(cm.Data[catalogDataKey]), &records) != nil || len(records) == 0 {
+			t.Fatal("invalid catalog schema or namespace")
+		}
+		for _, record := range records {
+			for field := range record {
+				switch field {
+				case "namespace", "name", "appName", "domain", "nodeName", "nodeScoped":
+				default:
+					t.Errorf("unexpected field %q in persisted route", field)
+				}
+			}
+		}
+		if strings.Contains(cm.Data[catalogDataKey], "test-private-key") || strings.Contains(cm.Data[catalogDataKey], "test-cert") {
+			t.Fatal("certificate material persisted")
+		}
+	}
+	for _, s := range []*corev1.Secret{broadcast, directed} {
+		if err := client.CoreV1().Secrets(s.Namespace).Delete(ctx, s.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Neither deletion is delivered to the original CloudCore.
+	restarted, _ := testController(client)
+	s := refresh(t, restarted)
+	visit(t, s, "node-a", 0, "delete broadcast/app/example", "delete directed/app/example")
+	visit(t, s, "node-b", 0, "delete broadcast/app/example")
+	client.ClearActions()
+	if unchanged := refresh(t, restarted); unchanged != s {
+		t.Fatal("stable deletion history changed the plan")
+	}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "secrets" && action.GetVerb() == "get" {
+			t.Error("stable historical absence must not be GET-checked on every poll")
+		}
+	}
+}
+
+func TestScopeAndSameNameReassignment(t *testing.T) {
+	initial := certificate("cert", "app", "old", "original", "201")
+	client := fake.NewSimpleClientset(initial)
+	c, store := testController(client, initial)
+	first := refresh(t, c)
+
+	// Narrowing scope alone does not delete the still-allowed exact key.
+	revise(t, client, store, certificate("cert", "app", "old", "original", "202", "node-a"))
+	directed := refresh(t, c)
+	visit(t, directed, "node-a", first.Revision(), "update cert/app/old")
+	visit(t, directed, "node-b", first.Revision(), "delete cert/app/old")
+
+	// Replace the Secret with a new UID and suffix at the same physical name.
+	ctx := context.Background()
+	secrets := client.CoreV1().Secrets(initial.Namespace)
+	if err := secrets.Delete(ctx, initial.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	recreated := certificate("cert", "app", "new", "replacement", "203", "node-a")
+	if _, err := secrets.Create(ctx, recreated, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(recreated.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	reassigned := refresh(t, c)
+	messages := visit(t, reassigned, "node-a", 0, "delete cert/app/old", "update cert/app/new")
+	if messages[1].GetContent().(*corev1.Secret).UID != recreated.UID {
+		t.Fatal("replacement UID not delivered")
+	}
+	visit(t, reassigned, "node-b", directed.Revision(), "delete cert/app/old")
+
+	// Explicit empty is not broadcast; moving the same suffix to node-b
+	// later removes it from node-a while keeping node-b's exact key live.
+	revise(t, client, store, certificate("cert", "app", "new", "replacement", "204", ""))
+	empty := refresh(t, c)
+	visit(t, empty, "node-a", reassigned.Revision(), "delete cert/app/new", "delete cert/app/old")
+	visit(t, empty, "node-b", 0, "delete cert/app/old")
+	revise(t, client, store, certificate("cert", "app", "new", "replacement", "205", "node-b"))
+	moved := refresh(t, c)
+	visit(t, moved, "node-a", empty.Revision(), "delete cert/app/new", "delete cert/app/old")
+	visit(t, moved, "node-b", 0, "delete cert/app/old", "update cert/app/new")
+
+	stop := errors.New("stop visit")
+	calls := 0
+	err := moved.Visit("node-b", 0, func(*beehivemodel.Message) error { calls++; return stop })
+	if err != stop || calls != 1 {
+		t.Fatalf("Visit did not stop on first send error (err=%v, calls=%d)", err, calls)
+	}
+	visit(t, moved, "node-b", 0, "delete cert/app/old", "update cert/app/new")
+}
+
+func TestAuthoritativeReadPreventsStaleCacheDeletion(t *testing.T) {
+	old := certificate("cert", "app", "old", "u1", "1", "node-a")
+	client := fake.NewSimpleClientset(old)
+	writer, writerStore := testController(client, old)
+	refresh(t, writer)
+	reader, readerStore := testController(client) // cache is missing the existing source
+	visit(t, refresh(t, reader), "node-a", 0, "update cert/app/old")
+	if err := readerStore.Add(old.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+
+	newer := certificate("cert", "app", "newer", "u1", "2", "node-b")
+	revise(t, client, writerStore, newer)
+	refresh(t, writer)
+	// Reader sees the new route in the catalog but a stale object in its
+	// informer. Its plan must use the current scope and not delete node-b.
+	actual := refresh(t, reader)
+	visit(t, actual, "node-a", 0, "delete cert/app/old")
+	visit(t, actual, "node-b", 0, "update cert/app/newer")
+
+	// Label removal is semantically a deletion, including while the local
+	// watch still shows a different managed version.
+	unmanaged := newer.DeepCopy()
+	unmanaged.ResourceVersion = "3"
+	delete(unmanaged.Labels, constants.Domain)
+	revise(t, client, writerStore, unmanaged)
+	deleted := refresh(t, reader)
+	visit(t, deleted, "node-b", actual.Revision(), "legacy-delete cert/app/newer")
+}
+
+func TestUnmanagedReplacementPreservesGenericMetaV2Row(t *testing.T) {
+	original := certificate("cert", "app", "old", "original", "1")
+	client := fake.NewSimpleClientset(original)
+	c, store := testController(client, original)
+	before := refresh(t, c)
+	ctx := context.Background()
+	secrets := client.CoreV1().Secrets(original.Namespace)
+	if err := secrets.Delete(ctx, original.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: original.Namespace, Name: original.Name, UID: "replacement", ResourceVersion: "2",
+	}}
+	if _, err := secrets.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(replacement); err != nil {
+		t.Fatal(err)
+	}
+	after := refresh(t, c)
+	messages := visit(t, after, "node-a", before.Revision(), "legacy-delete cert/app/old")
+	data, err := messages[0].GetContentData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is the same codec used by the Edge meta_v2 message imitator.
+	if err := runtime.DecodeInto(unstructured.UnstructuredJSONScheme, data, &unstructured.Unstructured{}); !runtime.IsMissingKind(err) {
+		t.Fatalf("legacy-only delete could affect the generic ns/name row: %v", err)
+	}
+	if err := secrets.Delete(ctx, replacement.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(replacement); err != nil {
+		t.Fatal(err)
+	}
+	visit(t, refresh(t, c), "node-a", after.Revision(), "delete cert/app/old")
+}
+
+func TestCatalogWriteFailureKeepsLastPlan(t *testing.T) {
+	initial := certificate("cert", "app", "old", "u1", "1")
+	client := fake.NewSimpleClientset(initial)
+	block := true
+	for _, verb := range []string{"create", "update"} {
+		client.PrependReactor(verb, "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if block {
+				return true, nil, errors.New("catalog writes blocked")
+			}
+			return false, nil, nil
+		})
+	}
+	ctx := context.Background()
+	c, store := testController(client, initial)
+	if err := c.refresh(ctx); err == nil || c.Snapshot() != nil {
+		t.Fatal("a failed initial registration published a plan")
+	}
+	block = false
+	first := refresh(t, c)
+	block = true
+	revise(t, client, store, certificate("cert", "app", "new", "u1", "2"))
+	if err := c.refresh(ctx); err == nil || c.Snapshot() != first {
+		t.Fatal("failed registration replaced the previous plan")
+	}
+	visit(t, c.Snapshot(), "node-a", 0, "update cert/app/old")
+	block = false
+	visit(t, refresh(t, c), "node-a", first.Revision(), "delete cert/app/old", "update cert/app/new")
+}
+
+func TestRunWaitsForInformerAndRefreshesOnEvent(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+	c := New(testCatalogNamespace, client, factory.Core().V1().Secrets())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	// Cache sync is the only way to publish even an empty startup plan.
+	select {
+	case <-done:
+		t.Fatal("Run returned before informer started")
+	case <-time.After(25 * time.Millisecond):
+		if c.Snapshot() != nil {
+			t.Fatal("plan published before cache sync")
+		}
+	}
+	factory.Start(ctx.Done())
+	if err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (bool, error) { return c.Snapshot() != nil, nil }); err != nil {
+		t.Fatal("initial plan was not published after cache sync")
+	}
+	initialRevision := c.Snapshot().Revision()
+	secret := certificate("cert", "app", "domain", "u1", "1")
+	if _, err := client.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (bool, error) { return c.Snapshot().Revision() > initialRevision, nil }); err != nil {
+		t.Fatal("managed informer event did not trigger refresh")
+	}
+	visit(t, c.Snapshot(), "node-a", initialRevision, "update cert/app/domain")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop on cancellation")
+	}
+}

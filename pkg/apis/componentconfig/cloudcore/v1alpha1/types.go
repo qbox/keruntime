@@ -172,6 +172,9 @@ type CloudHub struct {
 	// TokenRefreshDuration indicates the interval of cloudcore token refresh, unit is hour
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
+	// DomainCertificateSyncNamespace is the namespace used by domain certificate sync for its internal catalog.
+	// An empty namespace disables domain certificate sync.
+	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
 }
 
 // CloudHubQUIC indicates the quic server config

@@ -52,6 +52,8 @@ import (
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
@@ -341,6 +343,9 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 		return
 	}
 	for _, configMap := range configMapList {
+		if certsync.CatalogName(configMap.Name) {
+			continue
+		}
 		appName, _ := parseNativeLabels(configMap.Labels)
 		resourceID := configMap.Name
 		if appName != "" {
@@ -368,7 +373,11 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	if secretList == nil || len(secretList) == 0 {
 		return
 	}
+	domainCertificateSync := hubconfig.Config.DomainCertificateSyncNamespace != ""
 	for _, secret := range secretList {
+		if domainCertificateSync && certsync.Managed(secret) {
+			continue
+		}
 		appName, domain := parseNativeLabels(secret.Labels)
 		resourceID := secret.Name
 		if appName != "" {
@@ -765,9 +774,23 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	var err error
 	switch queryType {
 	case model.ResourceTypeConfigmap:
+		// The prefix is reserved even when certificate sync is disabled, so
+		// retained catalog shards never leak after a configuration rollback.
+		if certsync.CatalogName(name) {
+			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeConfigmap), name)
+		}
 		obj, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
 	case model.ResourceTypeSecret:
-		obj, err = uc.secretLister.Secrets(namespace).Get(name)
+		secret, err := uc.secretLister.Secrets(namespace).Get(name)
+		if err != nil {
+			return nil, err
+		}
+		if hubconfig.Config.DomainCertificateSyncNamespace != "" && certsync.Managed(secret) {
+			// Edge MetaManager caches successful query responses under the same
+			// native certificate key. Keep that cache owned by certificate sync.
+			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeSecret), name)
+		}
+		obj = secret
 	case common.ResourceTypePersistentVolume:
 		obj, err = uc.kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metaV1.GetOptions{})
 	case common.ResourceTypePersistentVolumeClaim:

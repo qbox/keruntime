@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	kubevalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 	netutils "k8s.io/utils/net"
@@ -75,11 +76,20 @@ func validateHostPort(input string, fldPath *field.Path) field.ErrorList {
 
 // ValidateModuleCloudHub validates `c` and returns an errorList if it is invalid
 func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
+	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
 	if !c.Enable {
+		if c.DomainCertificateSyncNamespace != "" {
+			return field.ErrorList{field.Forbidden(catalogPath, "requires CloudHub to be enabled")}
+		}
 		return field.ErrorList{}
 	}
 
 	allErrs := field.ErrorList{}
+	if namespace := c.DomainCertificateSyncNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(catalogPath, namespace, reason))
+		}
+	}
 	validHTTPSPort := utilvalidation.IsValidPortNum(int(c.HTTPS.Port))
 	validWPort := utilvalidation.IsValidPortNum(int(c.WebSocket.Port))
 	validAddress := utilvalidation.IsValidIP(c.WebSocket.Address)

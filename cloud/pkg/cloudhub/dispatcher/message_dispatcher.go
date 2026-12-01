@@ -494,6 +494,11 @@ func isVolumeOperation(op string) bool {
 
 // GetNodeMessagePool returns the message pool for given node
 func (md *messageDispatcher) GetNodeMessagePool(nodeID string) *common.NodeMessagePool {
+	if md.SessionManager != nil {
+		if session, ok := md.SessionManager.GetSession(nodeID); ok {
+			return session.GetNodeMessagePool()
+		}
+	}
 	nsp, exist := md.NodeMessagePools.Load(nodeID)
 	if !exist {
 		klog.Warningf("message pool for edge node %s not found and created now", nodeID)

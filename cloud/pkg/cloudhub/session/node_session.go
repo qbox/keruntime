@@ -93,6 +93,9 @@ type NodeSession struct {
 
 	ctx        context.Context
 	cancelFunc context.CancelFunc
+
+	// certificateSync is set before this session starts, when explicitly enabled.
+	certificateSync *certificateStream
 }
 
 func NewNodeSession(
@@ -133,10 +136,8 @@ func (ns *NodeSession) KeepAliveMessage() {
 
 // ReceiveMessageAck receive the message ack from edge node
 func (ns *NodeSession) ReceiveMessageAck(parentID string) {
-	ackChan, exist := ns.ackMessageCache.Load(parentID)
-	if exist {
+	if ackChan, exists := ns.ackMessageCache.LoadAndDelete(parentID); exists {
 		close(ackChan.(chan struct{}))
-		ns.ackMessageCache.Delete(parentID)
 	}
 }
 
@@ -147,6 +148,9 @@ func (ns *NodeSession) Start() {
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
 	go ns.SendNoAckMessage()
+	if ns.certificateSync != nil {
+		go ns.syncCertificates()
+	}
 
 	<-ns.ctx.Done()
 }
@@ -344,38 +348,57 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 }
 
 func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) error {
-	ackChan := make(chan struct{})
-	ns.ackMessageCache.Store(copyMsg.GetID(), ackChan)
-
-	// initialize retry count and timer for sending message
-	retryCount := 0
-	ticker := time.NewTimer(sendRetryInterval)
-
-	err := ns.connection.WriteMessageAsync(copyMsg)
-	if err != nil {
+	if err := ns.writeWithAck(copyMsg, nil); err != nil {
 		return err
 	}
+	ns.saveSuccessPoint(msg)
+	return nil
+}
 
-	for {
-		select {
-		case <-ackChan:
-			ns.saveSuccessPoint(msg)
-			return nil
+// writeWithAck implements the existing wire acknowledgement independently of
+// where (or whether) the caller persists a sync point.
+func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(context.Context) error) error {
+	ackChan := make(chan struct{})
+	ns.ackMessageCache.Store(msg.GetID(), ackChan)
+	defer ns.ackMessageCache.Delete(msg.GetID())
 
-		case <-ticker.C:
-			if retryCount == 4 {
-				return ErrWaitTimeout
-			}
-
-			err := ns.connection.WriteMessageAsync(copyMsg)
-			if err != nil {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for attempt := 0; attempt < 5; attempt++ {
+		if beforeWrite != nil {
+			if err := beforeWrite(ns.ctx); err != nil {
 				return err
 			}
-
-			retryCount++
-			ticker.Reset(sendRetryInterval)
+		}
+		if err := ns.ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-ackChan:
+			return nil
+		default:
+		}
+		if err := ns.connection.WriteMessageAsync(msg); err != nil {
+			return err
+		}
+		if timer == nil {
+			timer = time.NewTimer(sendRetryInterval)
+		} else {
+			timer.Reset(sendRetryInterval)
+		}
+		select {
+		case <-ackChan:
+			return nil
+		case <-ns.ctx.Done():
+			return ns.ctx.Err()
+		case <-timer.C:
 		}
 	}
+	return ErrWaitTimeout
 }
 
 func (ns *NodeSession) saveSuccessPoint(msg *beehivemodel.Message) {

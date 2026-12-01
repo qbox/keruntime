@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +16,8 @@ import (
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	edgectrconst "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
@@ -59,6 +62,13 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 	if syncObjUID != string(object.GetUID()) {
 		sctl.gcOrphanedObjectSync(sync)
 		return
+	}
+
+	if hubconfig.Config.DomainCertificateSyncNamespace != "" && gvr == corev1.SchemeGroupVersion.WithResource("secrets") {
+		// The generic lister may return unstructured objects. Managed only needs the labels.
+		if certsync.Managed(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Labels: object.GetLabels()}}) {
+			return
+		}
 	}
 
 	sendEvents(nodeName, sync, resourceType, object.GetResourceVersion(), object)
