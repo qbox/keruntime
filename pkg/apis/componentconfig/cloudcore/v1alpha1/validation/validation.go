@@ -89,6 +89,35 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
 			allErrs = append(allErrs, field.Invalid(catalogPath, namespace, reason))
 		}
+		hubPath := field.NewPath("modules", "cloudHub")
+		sourcesPath := hubPath.Child("domainCertificateSyncSourceNamespaces")
+		if len(c.DomainCertificateSyncSourceNamespaces) == 0 {
+			allErrs = append(allErrs, field.Required(sourcesPath, "provide an explicit allowlist of certificate Secret namespaces"))
+		}
+		seen := make(map[string]bool)
+		for i, source := range c.DomainCertificateSyncSourceNamespaces {
+			for _, reason := range kubevalidation.IsDNS1123Label(source) {
+				allErrs = append(allErrs, field.Invalid(sourcesPath.Index(i), source, reason))
+			}
+			if seen[source] {
+				allErrs = append(allErrs, field.Duplicate(sourcesPath.Index(i), source))
+			}
+			seen[source] = true
+		}
+		if n := c.DomainCertificateSyncMaxRoutes; n != 0 && n < 32 {
+			allErrs = append(allErrs, field.Invalid(hubPath.Child("domainCertificateSyncMaxRoutes"), n, "must be at least 32 (one slot per shard), or zero to use the default"))
+		}
+		for _, knob := range []struct {
+			name  string
+			value int
+		}{
+			{"domainCertificateSyncMessagesPerSecond", c.DomainCertificateSyncMessagesPerSecond},
+			{"domainCertificateSyncBurst", c.DomainCertificateSyncBurst},
+		} {
+			if knob.value < 0 {
+				allErrs = append(allErrs, field.Invalid(hubPath.Child(knob.name), knob.value, "must be positive or zero to use the default"))
+			}
+		}
 	}
 	validHTTPSPort := utilvalidation.IsValidPortNum(int(c.HTTPS.Port))
 	validWPort := utilvalidation.IsValidPortNum(int(c.WebSocket.Port))

@@ -1,0 +1,255 @@
+/*
+Copyright 2022 The KubeEdge Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package handler
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/lucas-clemente/quic-go"
+
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
+	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
+	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
+	"github.com/kubeedge/viaduct/pkg/api"
+	"github.com/kubeedge/viaduct/pkg/conn"
+	"github.com/kubeedge/viaduct/pkg/lane"
+)
+
+const testNode = "test-edge"
+
+type lifecycleDispatcher struct {
+	dispatcher.MessageDispatcher
+	publish func(string)
+}
+
+func (d lifecycleDispatcher) Publish(msg *beehivemodel.Message) error {
+	d.publish(msg.GetOperation())
+	return nil
+}
+
+func newTestHandler(certificateSync bool, publish func(string)) *messageHandler {
+	mh := &messageHandler{
+		KeepaliveInterval: 60,
+		SessionManager:    sessionmanager.NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules),
+		MessageDispatcher: lifecycleDispatcher{publish: publish},
+	}
+	if certificateSync {
+		mh.certificateSync = &certsync.Controller{}
+	}
+	return mh
+}
+
+func dialTestWS(t *testing.T, mh *messageHandler) (client *websocket.Conn, startRead func(), readDone <-chan struct{}) {
+	t.Helper()
+	start := make(chan struct{})
+	done := make(chan struct{})
+	registered := make(chan struct{})
+	var startOnce sync.Once
+	startRead = func() { startOnce.Do(func() { close(start) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		raw, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		connection := conn.NewWSConn(&conn.ConnectionOptions{
+			Base:      raw,
+			ConnUse:   api.UseTypeMessage,
+			AutoRoute: true,
+			State:     &conn.ConnectionState{State: api.StatConnected, Headers: r.Header.Clone()},
+		})
+		mh.HandleConnection(connection)
+		if onReadErr := connection.OnReadTransportErr; onReadErr != nil {
+			connection.OnReadTransportErr = func(nodeID, projectID string) {
+				onReadErr(nodeID, projectID)
+				close(done)
+			}
+		}
+		close(registered)
+		<-start
+		connection.ServeConn()
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(startRead)
+	headers := http.Header{}
+	headers.Set("node_id", testNode)
+	headers.Set("project_id", "test-project")
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	waitSignal(t, registered)
+	return client, startRead, done
+}
+
+func waitSignal(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for connection transition")
+	}
+}
+
+func expectEvent(t *testing.T, events <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-events:
+		if got != want {
+			t.Fatalf("received event %q; want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for event %q", want)
+	}
+}
+
+func TestReadFailureOrdersLifecyclePublication(t *testing.T) {
+	connectEntered := make(chan struct{})
+	allowConnect := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowConnect) }) }
+	t.Cleanup(release)
+	events := make(chan string, 4)
+	mh := newTestHandler(true, func(event string) {
+		if event == model.OpConnect {
+			close(connectEntered)
+			<-allowConnect
+		}
+		events <- event
+	})
+
+	client, startRead, readDone := dialTestWS(t, mh)
+	startRead()
+	waitSignal(t, connectEntered)
+	ns, exists := mh.SessionManager.GetSession(testNode)
+	if !exists {
+		t.Fatal("session was not registered before publishing connect")
+	}
+	_ = client.Close()
+	waitSignal(t, readDone)
+	if !ns.GetNodeMessagePool().AckMessageQueue.ShuttingDown() {
+		t.Fatal("read error did not immediately stop the opted-in session")
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("event %q published while connect was blocked", event)
+	default:
+	}
+	release()
+	expectEvent(t, events, model.OpConnect)
+	expectEvent(t, events, model.OpDisConnect)
+	if _, exists := mh.SessionManager.GetSession(testNode); exists {
+		t.Fatal("stale session remains after its transport failed")
+	}
+}
+
+type failedQUICSession struct {
+	quic.Session
+	closeCalls int32
+}
+
+func (*failedQUICSession) AcceptStream() (quic.Stream, error) { return nil, io.EOF }
+func (*failedQUICSession) ConnectionState() quic.ConnectionState {
+	return quic.ConnectionState{}
+}
+func (s *failedQUICSession) Close() error {
+	atomic.AddInt32(&s.closeCalls, 1)
+	return nil
+}
+
+type failedControlLane struct{ lane.Lane }
+
+func (failedControlLane) ReadMessage(*beehivemodel.Message) error { return io.EOF }
+
+func TestQUICReadFailureRemovesSessionWithoutClosingAgain(t *testing.T) {
+	events := make(chan string, 4)
+	mh := newTestHandler(true, func(event string) { events <- event })
+	transport := &failedQUICSession{}
+	headers := http.Header{}
+	headers.Set("node_id", testNode)
+	connection := conn.NewQuicConn(&conn.ConnectionOptions{
+		Base:      transport,
+		CtrlLane:  failedControlLane{},
+		ConnUse:   api.UseTypeShare,
+		AutoRoute: true,
+		State:     &conn.ConnectionState{State: api.StatConnected, Headers: headers},
+	})
+	mh.HandleConnection(connection)
+	expectEvent(t, events, model.OpConnect)
+	connection.ServeConn()
+	expectEvent(t, events, model.OpDisConnect)
+	if _, exists := mh.SessionManager.GetSession(testNode); exists {
+		t.Fatal("QUIC transport failure left the session active")
+	}
+	if got := atomic.LoadInt32(&transport.closeCalls); got != 1 {
+		t.Fatalf("QUIC transport was closed %d times; want only the transport's own close", got)
+	}
+}
+
+func TestReplacedTransportReadFailureKeepsNewSession(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		certificates bool
+	}{
+		{name: "legacy"},
+		{name: "certificate sync", certificates: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan string, 4)
+			mh := newTestHandler(tc.certificates, func(event string) { events <- event })
+			_, startOldReader, oldReadDone := dialTestWS(t, mh)
+			expectEvent(t, events, model.OpConnect)
+			old, _ := mh.SessionManager.GetSession(testNode)
+
+			client, startNewReader, newReadDone := dialTestWS(t, mh)
+			expectEvent(t, events, model.OpConnect)
+			startNewReader()
+			current, exists := mh.SessionManager.GetSession(testNode)
+			if !exists || current == old || current.GetNodeMessagePool() == old.GetNodeMessagePool() {
+				t.Fatal("replacement did not register with an independent message pool")
+			}
+
+			// Deliver the first connection's error only after replacement.
+			startOldReader()
+			waitSignal(t, oldReadDone)
+			if got, _ := mh.SessionManager.GetSession(testNode); got != current || current.GetNodeMessagePool().AckMessageQueue.ShuttingDown() {
+				t.Fatal("old transport terminated the replacement")
+			}
+			select {
+			case event := <-events:
+				t.Fatalf("old transport published stale event %q", event)
+			default:
+			}
+			_ = client.Close()
+			waitSignal(t, newReadDone)
+			expectEvent(t, events, model.OpDisConnect)
+		})
+	}
+}

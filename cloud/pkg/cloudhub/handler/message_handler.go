@@ -17,6 +17,7 @@ limitations under the License.
 package handler
 
 import (
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -45,9 +46,6 @@ type Handler interface {
 
 	// OnEdgeNodeDisconnect is invoked when a connection is lost
 	OnEdgeNodeDisconnect(info *model.HubInfo, connection conn.Connection)
-
-	// OnReadTransportErr is invoked when the connection read message err
-	OnReadTransportErr(nodeID, projectID string)
 }
 
 func NewMessageHandler(
@@ -85,6 +83,41 @@ type messageHandler struct {
 	reliableClient  reliableclient.Interface
 	certificateSync *certsync.Controller
 	certificateRate *rate.Limiter
+
+	lifecycleMu sync.Mutex
+	lifecycles  map[string]*nodeLifecycle
+}
+
+type nodeLifecycle struct {
+	sync.Mutex
+	users int // guarded by lifecycleMu
+}
+
+// lockNodeLifecycle serializes membership changes and event publication for one
+// node without blocking other nodes behind a slow event consumer.
+func (mh *messageHandler) lockNodeLifecycle(nodeID string) func() {
+	mh.lifecycleMu.Lock()
+	if mh.lifecycles == nil {
+		mh.lifecycles = make(map[string]*nodeLifecycle)
+	}
+	lifecycle := mh.lifecycles[nodeID]
+	if lifecycle == nil {
+		lifecycle = &nodeLifecycle{}
+		mh.lifecycles[nodeID] = lifecycle
+	}
+	lifecycle.users++
+	mh.lifecycleMu.Unlock()
+
+	lifecycle.Lock()
+	return func() {
+		lifecycle.Unlock()
+		mh.lifecycleMu.Lock()
+		lifecycle.users--
+		if lifecycle.users == 0 {
+			delete(mh.lifecycles, nodeID)
+		}
+		mh.lifecycleMu.Unlock()
+	}
 }
 
 // initServerEntries register handler func
@@ -109,73 +142,86 @@ func (mh *messageHandler) HandleMessage(container *mux.MessageContainer, writer 
 	mh.MessageDispatcher.DispatchUpstream(container.Message, &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()})
 }
 
-// HandleConnection is invoked when a new connection is established
+// HandleConnection is called by viaduct before starting the transport reader.
 func (mh *messageHandler) HandleConnection(connection conn.Connection) {
-	nodeID := connection.ConnectionState().Headers.Get("node_id")
-	projectID := connection.ConnectionState().Headers.Get("project_id")
+	headers := connection.ConnectionState().Headers
+	nodeID, projectID := headers.Get("node_id"), headers.Get("project_id")
+	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
 
+	// A connection owns its queues in both modes; replacing it can never
+	// shut down the new connection's queues.
+	keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
+	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
+		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
+	if mh.certificateSync != nil {
+		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate)
+	}
+
+	readFailed := make(chan struct{})
+	// Each transport has one serving loop and returns after invoking this callback.
+	onReadTransportErr := func(nodeID, projectID string) {
+		klog.Errorf("projectID %s node %s read message err", projectID, nodeID)
+		close(readFailed)
+		nodeSession.OnReadTransportErr()
+	}
+	// Bind the callback to this connection before either server calls
+	// ServeConn. The ID-only server callback cannot distinguish reconnects,
+	// and reading another connection's mutable state would race its reader.
+	switch transport := connection.(type) {
+	case *conn.WSConnection:
+		transport.OnReadTransportErr = onReadTransportErr
+	case *conn.QuicConnection:
+		transport.OnReadTransportErr = onReadTransportErr
+	}
+
+	go mh.serveSession(nodeInfo, connection, nodeSession, readFailed)
+}
+
+func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, connection conn.Connection, nodeSession sessionmanager.NodeSession, readFailed <-chan struct{}) {
+	nodeID := nodeInfo.NodeID
+	unlock := mh.lockNodeLifecycle(nodeID)
+	select {
+	case <-readFailed:
+		// The reader stopped before this goroutine could admit the session.
+		unlock()
+		return
+	default:
+	}
 	if mh.SessionManager.ReachLimit() {
 		// Replacing an existing opt-in session does not consume another slot.
 		if _, replacing := mh.SessionManager.GetSession(nodeID); mh.certificateSync == nil || !replacing {
+			unlock()
 			klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
+			nodeSession.Terminating()
 			return
 		}
 	}
 
-	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
-
-	if mh.certificateSync == nil {
-		if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
-			klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
+	// Make the queues discoverable before publishing: the connect event can
+	// cause EdgeController to start dispatching snapshots for this node.
+	mh.SessionManager.AddSession(nodeSession)
+	if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
+		klog.Errorf("publish connect event for node %s, err %v", nodeID, err)
+		if mh.certificateSync == nil {
+			mh.SessionManager.DeleteSession(nodeSession)
+			unlock()
+			nodeSession.Terminating()
 			return
 		}
 	}
+	unlock()
 
-	// start a goroutine for serving the node connection
-	go func() {
-		klog.Infof("edge node %s for project %s connected", nodeInfo.NodeID, nodeInfo.ProjectID)
+	klog.Infof("edge node %s for project %s connected", nodeID, nodeInfo.ProjectID)
+	nodeSession.Start()
+	klog.Infof("edge node %s for project %s disconnected", nodeID, nodeInfo.ProjectID)
 
-		var nodeMessagePool *common.NodeMessagePool
-		if mh.certificateSync == nil {
-			nodeMessagePool = mh.MessageDispatcher.GetNodeMessagePool(nodeID)
-		} else {
-			// A replaced connection must not shut down the new session's queues.
-			nodeMessagePool = common.InitNodeMessagePool(nodeID)
-		}
-
-		keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
-		// create a node session for each edge node
-		nodeSession := session.NewNodeSession(nodeID, projectID, mh.SessionManager.GetCloudID(), connection,
-			keepaliveInterval, nodeMessagePool, mh.reliableClient)
-		if mh.certificateSync != nil {
-			nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate)
-		}
-		// Add the session before the opt-in sync or connect event can send any data.
-		mh.SessionManager.AddSession(nodeSession)
-		if mh.certificateSync != nil {
-			go func() {
-				if current, _ := mh.SessionManager.GetSession(nodeID); current == nodeSession {
-					if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
-						klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
-					}
-				}
-			}()
-		}
-
-		// start session for each edge node and it will keep running until
-		// it encounters some Transport Error from underlying connection.
-		nodeSession.Start()
-
-		klog.Infof("edge node %s for project %s disConnected", nodeInfo.NodeID, nodeInfo.ProjectID)
-
-		// clean node message pool and session
-		if mh.certificateSync == nil {
-			mh.MessageDispatcher.DeleteNodeMessagePool(nodeInfo.NodeID, nodeMessagePool)
-		}
-		if removed := mh.SessionManager.DeleteSession(nodeSession); removed || mh.certificateSync == nil {
-			mh.OnEdgeNodeDisconnect(nodeInfo, connection)
-		}
-	}()
+	// Keep removal and publication ordered relative to a same-node
+	// replacement. An old connection cannot publish after a successor.
+	unlock = mh.lockNodeLifecycle(nodeID)
+	defer unlock()
+	if mh.SessionManager.DeleteSession(nodeSession) {
+		mh.OnEdgeNodeDisconnect(nodeInfo, connection)
+	}
 }
 
 func (mh *messageHandler) OnEdgeNodeConnect(info *model.HubInfo, connection conn.Connection) error {
@@ -193,23 +239,4 @@ func (mh *messageHandler) OnEdgeNodeDisconnect(info *model.HubInfo, connection c
 	if err != nil {
 		klog.Errorf("fail to publish node disconnect event for node %s, reason %s", info.NodeID, err.Error())
 	}
-}
-
-func (mh *messageHandler) OnReadTransportErr(nodeID, projectID string) {
-	klog.Errorf("projectID %s node %s read message err", projectID, nodeID)
-
-	// The callback does not identify the failed connection. In certificate
-	// sync mode, let per-session keepalive/write failures close that session
-	// instead of accidentally terminating a newly registered connection.
-	if mh.certificateSync != nil {
-		return
-	}
-
-	nodeSession, exist := mh.SessionManager.GetSession(nodeID)
-	if !exist {
-		klog.Errorf("session not found for node %s", nodeID)
-		return
-	}
-
-	nodeSession.Terminating()
 }

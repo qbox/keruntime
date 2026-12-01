@@ -56,6 +56,22 @@ func TestCertificateDeliveryUsesEdgeACKWithoutObjectSync(t *testing.T) {
 	}
 }
 
+func TestCertificateWriteErrorClosesSession(t *testing.T) {
+	conn := mockconn.NewMockConnection(gomock.NewController(t))
+	ns := NewNodeSession("edge-1", "project", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
+	ns.WithCertificateSync(nil, nil)
+	msg := beehivemodel.NewMessage("").FillBody(&corev1.Secret{})
+	writeErr := errors.New("transport closed")
+	conn.EXPECT().WriteMessageAsync(msg).Return(writeErr)
+	conn.EXPECT().Close().Return(nil)
+	if err := ns.deliverCertificate(msg, 1); !errors.Is(err, writeErr) {
+		t.Fatalf("got %v, want transport error", err)
+	}
+	if ns.ctx.Err() == nil || ns.GetTerminateErr() != TransportErr {
+		t.Fatal("certificate stream left a broken connection active")
+	}
+}
+
 func TestACKWaitStopsOnSessionCancellation(t *testing.T) {
 	conn := mockconn.NewMockConnection(gomock.NewController(t))
 	ns := NewNodeSession("edge-1", "project", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
@@ -65,7 +81,7 @@ func TestACKWaitStopsOnSessionCancellation(t *testing.T) {
 		ns.cancelFunc()
 		return nil // Edge has not acknowledged; the connection closed during the write.
 	})
-	if err := ns.writeWithAck(msg, nil); !errors.Is(err, context.Canceled) {
+	if err := ns.writeWithAck(msg, nil, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want cancellation", err)
 	}
 	if _, pending := ns.ackMessageCache.Load(msg.GetID()); pending {

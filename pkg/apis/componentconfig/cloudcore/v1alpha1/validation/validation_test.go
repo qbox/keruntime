@@ -47,6 +47,37 @@ func TestValidateCloudCoreConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateDomainCertificateConfig(t *testing.T) {
+	valid := *v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	valid.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	valid.DomainCertificateSyncNamespace = "cert-catalog"
+	valid.DomainCertificateSyncSourceNamespaces = []string{"app-certs"}
+	for _, tc := range []struct {
+		name, field string
+		edit        func(*v1alpha1.CloudHub)
+	}{
+		{"valid", "", func(*v1alpha1.CloudHub) {}},
+		{"missing allowlist", "domainCertificateSyncSourceNamespaces", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncSourceNamespaces = nil }},
+		{"invalid catalog", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncNamespace = "Bad_Namespace" }},
+		{"disabled CloudHub", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.Enable = false }},
+		{"tiny route limit", "domainCertificateSyncMaxRoutes", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncMaxRoutes = 31 }},
+		{"negative delivery rate", "domainCertificateSyncMessagesPerSecond", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncMessagesPerSecond = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.edit(&cfg)
+			errs := ValidateModuleCloudHub(cfg)
+			if tc.field == "" {
+				if len(errs) != 0 {
+					t.Fatalf("valid config rejected: %v", errs)
+				}
+			} else if len(errs) != 1 || errs[0].Field != "modules.cloudHub."+tc.field {
+				t.Fatalf("want one error for %s, got %v", tc.field, errs)
+			}
+		})
+	}
+}
+
 func TestValidateModuleCloudHub(t *testing.T) {
 	dir := t.TempDir()
 

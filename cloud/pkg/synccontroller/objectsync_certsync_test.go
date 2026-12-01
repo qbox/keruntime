@@ -65,6 +65,7 @@ func TestReconcileDomainCertificateObjectSync(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hubconfig.Config.DomainCertificateSyncNamespace = tc.featureNamespace
+			hubconfig.Config.DomainCertificateSyncSourceNamespaces = []string{from.Namespace}
 			index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			if tc.current != nil {
 				if err := index.Add(tc.current); err != nil {

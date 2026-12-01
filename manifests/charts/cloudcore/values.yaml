@@ -42,6 +42,12 @@ cloudCore:
       dnsNames:
         - ""
       nodeLimit: "1000"
+      # Use an existing catalog namespace and explicitly allowlist certificate Secret namespaces to opt in.
+      domainCertificateSyncNamespace: ""
+      domainCertificateSyncSourceNamespaces: []
+      domainCertificateSyncMaxRoutes: 10000
+      domainCertificateSyncMessagesPerSecond: 1000
+      domainCertificateSyncBurst: 100
       websocket:
         enable: true
       quic:

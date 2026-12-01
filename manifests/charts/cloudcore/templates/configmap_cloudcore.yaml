@@ -23,6 +23,13 @@ data:
         - {{  .  }}
         {{- end}}
         nodeLimit: {{ .Values.cloudCore.modules.cloudHub.nodeLimit }}
+        {{- if .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace }}
+        domainCertificateSyncNamespace: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace | quote }}
+        domainCertificateSyncSourceNamespaces: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces | toJson }}
+        domainCertificateSyncMaxRoutes: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes }}
+        domainCertificateSyncMessagesPerSecond: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMessagesPerSecond }}
+        domainCertificateSyncBurst: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncBurst }}
+        {{- end }}
         tlsCAFile: /etc/kubeedge/ca/rootCA.crt
         tlsCertFile: /etc/kubeedge/certs/edge.crt
         tlsPrivateKeyFile: /etc/kubeedge/certs/edge.key

@@ -26,10 +26,17 @@ const (
 	catalogPageSize = 512
 )
 
-// CatalogName reports whether a ConfigMap name is reserved for the CloudCore
-// route catalog. These ConfigMaps must never be distributed to the edge.
+// CatalogName reports whether a name uses the catalog's reserved prefix.
+// Use CatalogObject when deciding whether to exclude a ConfigMap from delivery.
 func CatalogName(name string) bool {
 	return strings.HasPrefix(name, catalogPrefix)
+}
+
+// CatalogObject reports whether a ConfigMap is marked as a route catalog
+// shard. An ordinary ConfigMap with the same name prefix remains eligible for
+// normal delivery. Malformed marked shards are still internal objects.
+func CatalogObject(cm *corev1.ConfigMap) bool {
+	return cm != nil && CatalogName(cm.Name) && cm.Labels[catalogLabel] == catalogVersion
 }
 
 type sourceKey struct {
@@ -75,60 +82,71 @@ func (r route) bucket() int {
 
 type catalogPage struct {
 	object *corev1.ConfigMap
+	bucket int
 	index  uint32
 	routes []route
 }
 
+// A read catalog is immutable. CAS appends never change a cached read.
 type catalog struct {
-	client corev1client.ConfigMapInterface
-	pages  [catalogBuckets][]catalogPage
-	routes map[route]struct{}
+	pages    [catalogBuckets][]catalogPage
+	byName   map[string]catalogPage
+	routes   map[route]struct{}
+	bySource map[sourceKey][]route
 }
 
 func shardName(bucket int, page uint32) string {
 	return fmt.Sprintf("%s%02x-%08x", catalogPrefix, bucket, page)
 }
 
-func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface) (*catalog, error) {
+func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, previous *catalog) (*catalog, error) {
 	// Leave ResourceVersion unset so the list is a most-recent read. A list
 	// served from an arbitrarily stale cache could hide another writer's route.
 	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: catalogLabel + "=" + catalogVersion})
 	if err != nil {
 		return nil, fmt.Errorf("list certificate route catalog: %w", err)
 	}
-	c := &catalog{client: client, routes: make(map[route]struct{})}
+	c := &catalog{byName: make(map[string]catalogPage, len(list.Items))}
+	unchanged := previous != nil
 	for i := range list.Items {
 		cm := &list.Items[i]
-		if !CatalogName(cm.Name) {
+		if !CatalogObject(cm) {
 			continue
 		}
-		var bucket int
-		var index uint32
-		if n, _ := fmt.Sscanf(strings.TrimPrefix(cm.Name, catalogPrefix), "%02x-%08x", &bucket, &index); n != 2 ||
-			bucket < 0 || bucket >= catalogBuckets || cm.Name != shardName(bucket, index) {
-			return nil, fmt.Errorf("invalid certificate route catalog shard name %q", cm.Name)
+		if _, exists := c.byName[cm.Name]; exists {
+			return nil, fmt.Errorf("duplicate certificate route catalog shard %q", cm.Name)
 		}
-		raw, ok := cm.Data[catalogDataKey]
-		if !ok || len(cm.Data) != 1 || len(cm.BinaryData) != 0 {
-			return nil, fmt.Errorf("invalid data keys in certificate route catalog shard %q", cm.Name)
-		}
-		var routes []route
-		decoder := json.NewDecoder(strings.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&routes); err != nil || decoder.Decode(new(interface{})) != io.EOF ||
-			len(routes) == 0 || len(routes) > catalogPageSize {
-			return nil, fmt.Errorf("invalid routes in certificate route catalog shard %q", cm.Name)
-		}
-		for _, r := range routes {
-			if !r.valid() || r.bucket() != bucket {
-				return nil, fmt.Errorf("misplaced or invalid route in certificate route catalog shard %q", cm.Name)
+		if previous != nil && cm.ResourceVersion != "" && cm.UID != "" {
+			if old, ok := previous.byName[cm.Name]; ok && old.object.UID == cm.UID && old.object.ResourceVersion == cm.ResourceVersion {
+				c.byName[cm.Name] = old
+				continue
 			}
+		}
+		unchanged = false
+		page, err := decodeCatalogPage(cm)
+		if err != nil {
+			return nil, err
+		}
+		c.byName[cm.Name] = page
+	}
+	if unchanged && len(c.byName) == len(previous.byName) {
+		return previous, nil
+	}
+
+	c.routes = make(map[route]struct{})
+	c.bySource = make(map[sourceKey][]route)
+	for _, page := range c.byName {
+		// A decoded page is nonempty and every route was checked against the shard name.
+		bucket := page.bucket
+		c.pages[bucket] = append(c.pages[bucket], page)
+		for _, r := range page.routes {
 			if _, exists := c.routes[r]; exists {
-				return nil, fmt.Errorf("duplicate route in certificate route catalog shard %q", cm.Name)
+				return nil, fmt.Errorf("duplicate route in certificate route catalog shard %q", page.object.Name)
 			}
 			c.routes[r] = struct{}{}
+			key := r.source()
+			c.bySource[key] = append(c.bySource[key], r)
 		}
-		c.pages[bucket] = append(c.pages[bucket], catalogPage{object: cm, index: index, routes: routes})
 	}
 	for bucket, pages := range c.pages {
 		sort.Slice(pages, func(i, j int) bool { return pages[i].index < pages[j].index })
@@ -138,20 +156,82 @@ func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface) (*
 			}
 		}
 	}
+	// Gaps and malformed present shards are always detectable. A deleted
+	// tail or whole bucket is only detectable against previously read history.
+	if previous != nil {
+		for r := range previous.routes {
+			if _, exists := c.routes[r]; !exists {
+				return nil, lostCatalogRoute(r.source())
+			}
+		}
+	}
+	for _, routes := range c.bySource {
+		sortRoutes(routes)
+	}
 	return c, nil
 }
 
+func decodeCatalogPage(cm *corev1.ConfigMap) (catalogPage, error) {
+	var bucket int
+	var index uint32
+	if n, _ := fmt.Sscanf(strings.TrimPrefix(cm.Name, catalogPrefix), "%02x-%08x", &bucket, &index); n != 2 ||
+		bucket < 0 || bucket >= catalogBuckets || cm.Name != shardName(bucket, index) {
+		return catalogPage{}, fmt.Errorf("invalid certificate route catalog shard name %q", cm.Name)
+	}
+	raw, ok := cm.Data[catalogDataKey]
+	if !ok || len(cm.Data) != 1 || len(cm.BinaryData) != 0 {
+		return catalogPage{}, fmt.Errorf("invalid data keys in certificate route catalog shard %q", cm.Name)
+	}
+	var routes []route
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&routes); err != nil || decoder.Decode(new(interface{})) != io.EOF ||
+		len(routes) == 0 || len(routes) > catalogPageSize {
+		return catalogPage{}, fmt.Errorf("invalid routes in certificate route catalog shard %q", cm.Name)
+	}
+	for _, r := range routes {
+		if !r.valid() || r.bucket() != bucket {
+			return catalogPage{}, fmt.Errorf("misplaced or invalid route in certificate route catalog shard %q", cm.Name)
+		}
+	}
+	// Reused pages may outlive their list; don't retain its backing array.
+	object := *cm
+	return catalogPage{object: &object, bucket: bucket, index: index, routes: routes}, nil
+}
+
+func lostCatalogRoute(key sourceKey) error {
+	return fmt.Errorf("certificate route catalog lost a registered route for Secret %s/%s", key.namespace, key.name)
+}
+
+type registration struct {
+	added    map[route]struct{}
+	blocked  int
+	overfull bool
+}
+
 // register appends routes in bounded batches. Existing pages are updated with
-// the resourceVersion read by readCatalog (CAS). Full pages never change. If
-// another writer wins an update or create, the caller reloads the whole catalog
-// and retries, so it sees any routes added by that writer before publishing.
-func (c *catalog) register(ctx context.Context, pending []route) error {
+// the resourceVersion read by readCatalog (CAS). Full pages never change. Each
+// bucket has a fixed share of the total limit, so replicas with the same limit
+// cannot oversubscribe it by concurrently appending to different buckets.
+func (c *catalog) register(ctx context.Context, client corev1client.ConfigMapInterface, pending []route, limit int) (registration, error) {
+	var available [catalogBuckets]int
+	result := registration{}
+	if limit > 0 {
+		for bucket, pages := range c.pages {
+			available[bucket] = limit / catalogBuckets
+			if bucket < limit%catalogBuckets {
+				available[bucket]++
+			}
+			if last := len(pages) - 1; last >= 0 {
+				available[bucket] -= last*catalogPageSize + len(pages[last].routes)
+				result.overfull = result.overfull || available[bucket] < 0
+			}
+		}
+	}
+
 	var additions [catalogBuckets][]route
 	seen := make(map[route]struct{}, len(pending))
 	for _, r := range pending {
-		if !r.valid() {
-			return fmt.Errorf("invalid route for Secret %s/%s", r.Namespace, r.Name)
-		}
 		if _, exists := c.routes[r]; exists {
 			continue
 		}
@@ -159,20 +239,32 @@ func (c *catalog) register(ctx context.Context, pending []route) error {
 			continue
 		}
 		seen[r] = struct{}{}
+		if !r.valid() {
+			return registration{}, fmt.Errorf("invalid route for Secret %s/%s", r.Namespace, r.Name)
+		}
 		bucket := r.bucket()
+		// If the configured limit was lowered around existing history, retain
+		// that history but do not admit any further routes.
+		if limit > 0 && (result.overfull || len(additions[bucket]) >= available[bucket]) {
+			result.blocked++
+			continue
+		}
 		additions[bucket] = append(additions[bucket], r)
 	}
 	for bucket, remaining := range additions {
+		if len(remaining) == 0 {
+			continue
+		}
 		pages := c.pages[bucket]
+		index := len(pages)
+		var routes []route
+		var cm *corev1.ConfigMap
+		if index > 0 && len(pages[index-1].routes) < catalogPageSize {
+			index--
+			routes = append(routes, pages[index].routes...)
+			cm = pages[index].object.DeepCopy()
+		}
 		for len(remaining) != 0 {
-			index := len(pages)
-			var routes []route
-			var cm *corev1.ConfigMap
-			if index > 0 && len(pages[index-1].routes) < catalogPageSize {
-				index--
-				routes = append(routes, pages[index].routes...)
-				cm = pages[index].object.DeepCopy()
-			}
 			n := catalogPageSize - len(routes)
 			if n > len(remaining) {
 				n = len(remaining)
@@ -180,33 +272,31 @@ func (c *catalog) register(ctx context.Context, pending []route) error {
 			routes = append(routes, remaining[:n]...)
 			data, err := json.Marshal(routes)
 			if err != nil {
-				return fmt.Errorf("encode certificate route catalog routes: %w", err)
+				return registration{}, fmt.Errorf("encode certificate route catalog routes: %w", err)
 			}
 			name := shardName(bucket, uint32(index))
 			if cm == nil {
-				cm, err = c.client.Create(ctx, &corev1.ConfigMap{
+				_, err = client.Create(ctx, &corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{catalogLabel: catalogVersion}},
 					Data:       map[string]string{catalogDataKey: string(data)},
 				}, metav1.CreateOptions{})
 			} else {
 				cm.Data[catalogDataKey] = string(data)
-				cm, err = c.client.Update(ctx, cm, metav1.UpdateOptions{})
+				_, err = client.Update(ctx, cm, metav1.UpdateOptions{})
 			}
 			if err != nil {
-				return fmt.Errorf("append to certificate route catalog shard %q: %w", name, err)
+				return registration{}, fmt.Errorf("append to certificate route catalog shard %q: %w", name, err)
 			}
-			page := catalogPage{object: cm, index: uint32(index), routes: routes}
-			if index == len(pages) {
-				pages = append(pages, page)
-			} else {
-				pages[index] = page
+			if result.added == nil {
+				result.added = make(map[route]struct{})
 			}
 			for _, r := range remaining[:n] {
-				c.routes[r] = struct{}{}
+				result.added[r] = struct{}{}
 			}
 			remaining = remaining[n:]
+			index++
+			routes, cm = nil, nil
 		}
-		c.pages[bucket] = pages
 	}
-	return nil
+	return result, nil
 }

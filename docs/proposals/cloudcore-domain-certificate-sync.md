@@ -4,56 +4,91 @@ Native domain certificates can fan out to every edge node. Tracking each
 successful push as an ObjectSync creates one Kubernetes object per node and
 certificate. The opt-in certificate stream instead records **one entry per
 historical certificate route**, grouped into ConfigMap shards. Active sessions
-remember one in-memory revision, not a per-certificate checkpoint. Certificate
-material remains in the original Kubernetes Secret; the route catalog stores
-only namespaces, names, app/domain suffixes and target scopes.
+remember a scan cursor and a bounded retry set, not a per-certificate
+checkpoint. Certificate material remains in the original Kubernetes Secret;
+the route catalog stores only namespaces, names, app/domain suffixes and target
+scopes.
 
 ## Enablement and scope
 
 Use a dedicated, existing namespace for the route catalog. All CloudCore
-replicas serving the same set of nodes must use the same namespace:
+replicas serving the same set of nodes must use the same catalog namespace,
+source allowlist and route limit:
 
 ```yaml
 modules:
   cloudHub:
     domainCertificateSyncNamespace: kubeedge-certsync
+    domainCertificateSyncSourceNamespaces: [appsd-certificates]
+    domainCertificateSyncMaxRoutes: 10000
+    domainCertificateSyncMessagesPerSecond: 1000
+    domainCertificateSyncBurst: 100
 ```
 
-Omit the field (or set it to an empty string) to keep the legacy sync mode.
-CloudCore needs `get/list/watch` on the source Secrets and `list/create/update`
+Omit `domainCertificateSyncNamespace` (or set it to an empty string) to keep
+legacy sync. When enabled, CloudHub must be enabled and both the catalog namespace
+and source namespaces must be DNS-1123 labels. Set the same fields under
+`cloudCore.modules.cloudHub` in Helm values. CloudCore needs `get/list/watch` on the source Secrets and `list/create/update`
 on ConfigMaps in the catalog namespace. The standard CloudCore role already
-includes these privileges. Reserve ConfigMap names beginning with
-`kubeedge-certsync-routes-` for the catalog.
+includes these privileges. Only ConfigMaps with both the reserved
+`kubeedge-certsync-routes-` prefix and the `certsync.kubeedge.io/catalog=routes-v1`
+label are excluded from legacy watch, replay and query, even after disabling sync.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
 `native`, and both `appName` and `domain` are non-empty. `nodeName` absent means
 all connected edge nodes; present and non-empty means only that node; present
 and empty targets no node. These Secrets are pushed to the existing AppSD cache
 and no longer served through the legacy edge Secret query. Audit this label set
-before enabling; do not use it for Secrets that also need to be mounted by Pods
-or fetched through the legacy query. Ordinary Secrets, ConfigMaps and Pods
+inside the allowlisted namespaces before enabling; do not use it for Secrets
+that also need to be mounted by Pods or queried through the legacy path. Secrets
+outside the allowlist and ordinary Secrets, ConfigMaps and Pods
 remain on their legacy paths. Neither EdgeCore nor AppSD needs an upgrade.
 
 ## Delivery and recovery
 
 CloudCore persists each route before publishing a delivery plan, then sends
 updates and exact-key deletions over the existing edge connection protocol. It
-advances a session's revision only after ACKs for the entire plan. On any new
-connection it replays current certificates and retired keys for that node; it
+requires ACKs within each source; a missing ACK backs off only that source
+and lets other sources proceed. A bounded per-connection retry set applies
+backpressure when many sources fail, then resumes from the last scanned source.
+Operations on the same source remain ordered. On any new connection it replays
+current certificates and retired keys for that node; it
 does not assume an EdgeCore restart or redeployment cleared SQLite. Retired keys
 are retained without a TTL: a removed key might still be present on an edge
 that has been offline for an arbitrary duration. A same-key replacement wins
 over an older deletion, and changing a route retires the old exact suffix.
-This is eventual reconciliation, not a cross-connection write fence; an ACK
-confirms edge metadata handling, not that an application has reloaded the
-certificate.
+This is eventual reconciliation, not a cross-connection write fence. An ACK
+confirms edge metadata handling, not application reload. Connection reporting
+is ordered within a CloudCore replica; external status reporting across separate
+replicas still has no shared ordering fence.
 
 The catalog scales with active and historical **distinct routes**, and is shared
 across CloudCore replicas. Full replay still sends one message per applicable
 certificate or retired key to each reconnecting node. The stream rate-limits
-writes per CloudCore; stage large reconnect batches. Treat the catalog as
-persistent control-plane data: back it up, restrict writes, and do not delete or
-expire keys merely because a node has been offline for a long time.
+writes per CloudCore; stage large reconnect batches. The route limit is divided
+across 32 hash buckets, so a bucket can fill before reaching the total. When a
+bucket is full, new routes in that bucket are withheld; already registered
+routes can still rotate or be revoked. Keep writes to allowlisted source
+namespaces and the catalog limited to trusted producers. Do not lower the quota
+or change the allowlist independently on different replicas.
+
+CloudHub admits connections while the certificate catalog initializes or is
+unhealthy. Existing non-certificate traffic still follows its normal path; new
+managed certificate routes are withheld until a valid plan is published. Watch
+`KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-1` disabled, `0`
+initializing/degraded, `1` healthy) and the catalog error logs. After startup a
+failed refresh retains the last valid plan. Check the namespace, access,
+quota and shard integrity before restarting affected CloudCore replicas.
+
+Treat catalog ConfigMaps as persistent control-plane data. Back them up and
+restore missing/corrupted shards from a trusted backup; never recreate them as
+empty to clear the alarm. A running replica rejects loss of routes seen in its
+previous snapshot. After restart it can validate shard format and continuity,
+but cannot detect every missing shard (e.g. loss of an entire bucket or its
+last page); compare the catalog against backup if loss is suspected. Removing a
+namespace from the allowlist does not erase its history; it returns that
+namespace to the legacy path. Do not prune historical routes without proof that
+no edge cache can still hold the old keys, even if a Node object was removed.
 
 ## Rollout and legacy ObjectSync cleanup
 

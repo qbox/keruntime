@@ -19,6 +19,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 )
@@ -50,12 +51,31 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 
 	var certificateSync *certsync.Controller
 	var certificateRate *rate.Limiter
+	monitor.DomainCertificateCatalogHealthy.Set(-1)
 	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
 		secrets := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Secrets()
-		certificateSync = certsync.New(namespace, client.GetKubeClient(), secrets)
-		// Bound the per-CloudCore load when many edges reconnect together. The
-		// certificate stream does not block the regular per-node ACK queue.
-		certificateRate = rate.NewLimiter(1000, 100)
+		routeLimit, perSecond, burst := modules.CloudHub.DomainCertificateSyncMaxRoutes, modules.CloudHub.DomainCertificateSyncMessagesPerSecond, modules.CloudHub.DomainCertificateSyncBurst
+		if routeLimit == 0 {
+			routeLimit = 10000
+		}
+		if perSecond == 0 {
+			perSecond = 1000
+		}
+		if burst == 0 {
+			burst = 100
+		}
+		monitor.DomainCertificateCatalogHealthy.Set(0)
+		certificateSync = certsync.New(namespace, client.GetKubeClient(), secrets,
+			certsync.WithSourceNamespaces(modules.CloudHub.DomainCertificateSyncSourceNamespaces),
+			certsync.WithRouteLimit(routeLimit), certsync.WithStatusReporter(func(healthy bool) {
+				if healthy {
+					monitor.DomainCertificateCatalogHealthy.Set(1)
+				} else {
+					monitor.DomainCertificateCatalogHealthy.Set(0)
+				}
+			}))
+		// Bound the per-CloudCore load when many edges reconnect together.
+		certificateRate = rate.NewLimiter(rate.Limit(perSecond), burst)
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
@@ -70,12 +90,8 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, clusterObjectSyncInformer.Informer().HasSynced)
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, objectSyncInformer.Informer().HasSynced)
-	if certificateSync != nil {
-		// Do not admit edge sessions while the opted-in catalog is unreadable
-		// or the initial durable registration has not completed.
-		ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, func() bool { return certificateSync.Snapshot() != nil })
-	}
-
+	// The certificate stream stays idle until its own first valid plan. Catalog
+	// failures must not block admission or the regular CloudHub queues.
 	return ch
 }
 
@@ -108,9 +124,6 @@ func (ch *cloudHub) Start() {
 
 	// start dispatch message from the cloud to edge node
 	go ch.dispatcher.DispatchDownstream()
-
-	// close check pool
-	//go ch.dispatcher.CheckPools()
 
 	// check whether the certificates exist in the local directory,
 	// and then check whether certificates exist in the secret, generate if they don't exist

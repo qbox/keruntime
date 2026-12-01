@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -76,27 +74,11 @@ type MessageDispatcher interface {
 	// such as node status messages, pod status messages, etc.
 	DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo)
 
-	// AddNodeMessagePool add the given node message pool to the dispatcher.
-	AddNodeMessagePool(nodeID string, pool *common.NodeMessagePool)
-
-	// DeleteNodeMessagePool deletes the given node message pool from the dispatcher.
-	DeleteNodeMessagePool(nodeID string, pool *common.NodeMessagePool)
-
-	// GetNodeMessagePool provides the nodeMessagePool that matches node ID
-	GetNodeMessagePool(nodeID string) *common.NodeMessagePool
-
 	// Publish sends the given message to module according to the message source
 	Publish(msg *beehivemodel.Message) error
-
-	// Check invalid session and message pools
-	CheckPools()
 }
 
 type messageDispatcher struct {
-	// NodeMessagePools stores and manages access to nodeMessagePool, maintaining
-	// the mappings between nodeID and its nodeMessagePool.
-	NodeMessagePools sync.Map
-
 	// SessionManager
 	SessionManager *sessionmanager.SessionManager
 
@@ -140,30 +122,37 @@ func (md *messageDispatcher) DispatchDownstream() {
 
 			klog.V(4).Infof("[DispatchDownstream] dispatch Message to edge: %+v", msg)
 
-			nodeID, err := GetNodeID(&msg)
-			if nodeID == "" || err != nil {
-				klog.Warningf("node id is not found in the message: %+v", msg)
-				continue
-			}
-
-			if !model.IsToEdge(&msg) {
-				klog.Warningf("skip message not to edge node %s: %+v, content %s", nodeID, msg)
-				continue
-			}
-
-			_, isSelfConnect := md.SessionManager.IsNodeConnectSelf(nodeID)
-			if !isSelfConnect {
-				klog.Warningf("node %s is not connected to this cloud", nodeID)
-				continue
-			}
-
-			switch {
-			case noAckRequired(&msg):
-				md.enqueueNoAckMessage(nodeID, &msg)
-			default:
-				md.enqueueAckMessage(nodeID, &msg)
-			}
+			md.dispatchDownstreamMessage(&msg)
 		}
+	}
+}
+
+func (md *messageDispatcher) dispatchDownstreamMessage(msg *beehivemodel.Message) {
+	nodeID, err := GetNodeID(msg)
+	if nodeID == "" || err != nil {
+		klog.Warningf("node id is not found in the message: %+v", msg)
+		return
+	}
+
+	if !model.IsToEdge(msg) {
+		klog.Warningf("skip message not to edge node %s: %+v, content %s", nodeID, msg)
+		return
+	}
+
+	// Use one session lookup for both local ownership and the pool. If it
+	// disconnects after the lookup, its pool shuts down; never create a pool
+	// for a node without a session to consume it.
+	nodeSession, connected := md.SessionManager.GetSession(nodeID)
+	if !connected || !md.SessionManager.IsCloudSelf(nodeSession.GetNodeConnectedCloudID()) {
+		klog.Warningf("node %s is not connected to this cloud", nodeID)
+		return
+	}
+
+	pool := nodeSession.GetNodeMessagePool()
+	if noAckRequired(msg) {
+		md.enqueueNoAckMessage(pool, msg)
+	} else {
+		md.enqueueAckMessage(nodeID, pool, msg)
 	}
 }
 
@@ -210,9 +199,7 @@ func (md *messageDispatcher) PubToController(info *model.HubInfo, msg *beehivemo
 	return nil
 }
 
-func (md *messageDispatcher) enqueueNoAckMessage(nodeID string, msg *beehivemodel.Message) {
-	nodeMessagePool := md.GetNodeMessagePool(nodeID)
-
+func (md *messageDispatcher) enqueueNoAckMessage(nodeMessagePool *common.NodeMessagePool, msg *beehivemodel.Message) {
 	messageKey, _ := common.NoAckMessageKeyFunc(msg)
 	if err := nodeMessagePool.NoAckMessageStore.Add(msg); err != nil {
 		klog.Errorf("failed to add msg: %v", err)
@@ -221,13 +208,12 @@ func (md *messageDispatcher) enqueueNoAckMessage(nodeID string, msg *beehivemode
 	nodeMessagePool.NoAckMessageQueue.Add(messageKey)
 }
 
-func (md *messageDispatcher) enqueueAckMessage(nodeID string, msg *beehivemodel.Message) {
+func (md *messageDispatcher) enqueueAckMessage(nodeID string, nodeMessagePool *common.NodeMessagePool, msg *beehivemodel.Message) {
 	// Message that require ack MUST have resource version.
 	if msg.GetResourceVersion() == "" && !isDeleteMessage(msg) {
 		return
 	}
 
-	nodeMessagePool := md.GetNodeMessagePool(nodeID)
 	nodeQueue := nodeMessagePool.AckMessageQueue
 	nodeStore := nodeMessagePool.AckMessageStore
 
@@ -492,81 +478,19 @@ func isVolumeOperation(op string) bool {
 		op == commonconst.CSIOperationTypeControllerUnpublishVolume
 }
 
-// GetNodeMessagePool returns the message pool for given node
-func (md *messageDispatcher) GetNodeMessagePool(nodeID string) *common.NodeMessagePool {
-	if md.SessionManager != nil {
-		if session, ok := md.SessionManager.GetSession(nodeID); ok {
-			return session.GetNodeMessagePool()
-		}
-	}
-	nsp, exist := md.NodeMessagePools.Load(nodeID)
-	if !exist {
-		klog.Warningf("message pool for edge node %s not found and created now", nodeID)
-		nodeMessagePool := common.InitNodeMessagePool(nodeID)
-		md.NodeMessagePools.Store(nodeID, nodeMessagePool)
-		return nodeMessagePool
-	}
-
-	return nsp.(*common.NodeMessagePool)
-}
-
-func (md *messageDispatcher) AddNodeMessagePool(nodeID string, pool *common.NodeMessagePool) {
-	md.NodeMessagePools.Store(nodeID, pool)
-}
-
-func (md *messageDispatcher) DeleteNodeMessagePool(nodeID string, pool *common.NodeMessagePool) {
-	nsp, exist := md.NodeMessagePools.Load(nodeID)
-	if !exist {
-		klog.Warningf("message pool not found for node %s", nodeID)
-		return
-	}
-
-	// This usually happens when the node is disconnect then quickly reconnect
-	if nsp.(*common.NodeMessagePool) != pool {
-		klog.Warningf("the message pool %s already deleted", nodeID)
-		return
-	}
-
-	md.NodeMessagePools.Delete(nodeID)
-}
-
 func (md *messageDispatcher) Publish(msg *beehivemodel.Message) error {
-	switch msg.Router.Source {
-	case metaserver.MetaServerSource:
+	switch {
+	case msg.GetSource() == metaserver.MetaServerSource:
 		beehivecontext.Send(modules.DynamicControllerModuleName, *msg)
-	case model.ResTwin:
+	case msg.GetSource() == model.ResTwin:
 		beehivecontext.SendToGroup(modules.DeviceControllerModuleGroup, *msg)
-	// TODO: NodeDisconnect/NodeConnect
+	case msg.GetSource() == model.SrcCloudHub && (msg.GetOperation() == model.OpConnect || msg.GetOperation() == model.OpDisConnect):
+		// SendToGroup launches one goroutine per delivery, so successive
+		// calls can enqueue lifecycle events in reverse order. EdgeController
+		// is the consumer of these events; send directly to its FIFO.
+		beehivecontext.Send(modules.EdgeControllerModuleName, *msg)
 	default:
 		beehivecontext.SendToGroup(modules.EdgeControllerGroupName, *msg)
 	}
 	return nil
-}
-
-func (md *messageDispatcher) CheckPools() {
-	for {
-		now := time.Now().Unix()
-		temp := make(map[string]int)
-		md.NodeMessagePools.Range(func(key, value interface{}) bool {
-			_, exists := md.SessionManager.GetSession(key.(string))
-			if exists {
-				if value.(*common.NodeMessagePool).InitTime+3600*8 < now {
-					temp[key.(string)] = 1
-				}
-			}
-			return true
-		})
-
-		for key, _ := range temp {
-			md.NodeMessagePools.Delete(key)
-		}
-
-		time.Sleep(time.Duration(3600) * time.Second)
-
-		select {
-		case <-beehivecontext.Done():
-			return
-		default:
-		}
-	}
 }

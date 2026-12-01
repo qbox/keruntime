@@ -343,7 +343,7 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 		return
 	}
 	for _, configMap := range configMapList {
-		if certsync.CatalogName(configMap.Name) {
+		if certsync.CatalogObject(configMap) {
 			continue
 		}
 		appName, _ := parseNativeLabels(configMap.Labels)
@@ -373,9 +373,8 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	if secretList == nil || len(secretList) == 0 {
 		return
 	}
-	domainCertificateSync := hubconfig.Config.DomainCertificateSyncNamespace != ""
 	for _, secret := range secretList {
-		if domainCertificateSync && certsync.Managed(secret) {
+		if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
 			continue
 		}
 		appName, domain := parseNativeLabels(secret.Labels)
@@ -774,18 +773,18 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	var err error
 	switch queryType {
 	case model.ResourceTypeConfigmap:
-		// The prefix is reserved even when certificate sync is disabled, so
-		// retained catalog shards never leak after a configuration rollback.
-		if certsync.CatalogName(name) {
-			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeConfigmap), name)
+		var cm *v1.ConfigMap
+		cm, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
+		if err == nil && certsync.CatalogObject(cm) {
+			return nil, errors.NewNotFound(v1.Resource("configmaps"), name)
 		}
-		obj, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
+		obj = cm
 	case model.ResourceTypeSecret:
 		secret, err := uc.secretLister.Secrets(namespace).Get(name)
 		if err != nil {
 			return nil, err
 		}
-		if hubconfig.Config.DomainCertificateSyncNamespace != "" && certsync.Managed(secret) {
+		if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
 			// Edge MetaManager caches successful query responses under the same
 			// native certificate key. Keep that cache owned by certificate sync.
 			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeSecret), name)

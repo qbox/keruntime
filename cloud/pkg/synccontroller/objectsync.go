@@ -64,7 +64,7 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 		return
 	}
 
-	if hubconfig.Config.DomainCertificateSyncNamespace != "" && gvr == corev1.SchemeGroupVersion.WithResource("secrets") {
+	if hubconfig.Config.ManagesDomainCertificateNamespace(sync.Namespace) && gvr == corev1.SchemeGroupVersion.WithResource("secrets") {
 		// The generic lister may return unstructured objects. Managed only needs the labels.
 		if certsync.Managed(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Labels: object.GetLabels()}}) {
 			return

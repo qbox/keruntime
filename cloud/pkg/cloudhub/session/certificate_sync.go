@@ -28,27 +28,27 @@ func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit *
 	ns.certificateSync = &certificateStream{catalog: catalog, limit: limit}
 }
 
-// syncCertificates uses one in-memory revision per active connection. Revision
-// zero always replays the desired state and the exact retired keys. This is
-// intentional: neither a new CloudCore session nor a reused node name proves
-// that the edge database was preserved or wiped.
+// syncCertificates starts each connection from zero: neither a new session nor
+// a reused node name proves that the edge database was preserved or wiped.
 func (ns *NodeSession) syncCertificates() {
-	var applied uint64
+	var replay certificateReplay
 	ticker := time.NewTicker(certificateSyncPollInterval)
 	defer ticker.Stop()
 	for {
 		if ns.ctx.Err() != nil {
 			return
 		}
-		if plan := ns.certificateSync.catalog.Snapshot(); plan != nil && plan.Revision() > applied {
-			revision := plan.Revision()
-			err := plan.Visit(ns.nodeID, applied, func(msg *beehivemodel.Message) error {
-				return ns.deliverCertificate(msg, revision)
-			})
-			if err == nil {
-				applied = revision
-			} else if ns.ctx.Err() == nil {
-				klog.Warningf("domain certificate sync for node %s did not finish revision %d: %v", ns.nodeID, revision, err)
+		if plan := ns.certificateSync.catalog.Snapshot(); plan != nil {
+			if err := replay.reconcile(ns.ctx, plan, time.Now, func(id certsync.SourceID) error {
+				err := plan.DeliverSource(ns.nodeID, id, func(msg *beehivemodel.Message) error {
+					return ns.deliverCertificate(msg, plan.Revision())
+				})
+				if err != nil && ns.ctx.Err() == nil {
+					klog.Warningf("domain certificate sync for node %s will retry source %s/%s: %v", ns.nodeID, id.Namespace, id.Name, err)
+				}
+				return err
+			}); err != nil {
+				return
 			}
 		}
 		select {
@@ -79,9 +79,16 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, revision ui
 	}
 	// An ACK is still required after the edge writes/deletes the Secret. The
 	// shared route catalog, not ObjectSync, is responsible for offline recovery.
-	err := ns.writeWithAck(msg, beforeWrite)
+	// One wire attempt per replay pass; a missing ACK backs off only this
+	// source instead of holding all later sources through five wire timeouts.
+	err := ns.writeWithAck(msg, beforeWrite, 1)
 	if err == errCertificateSuperseded {
 		return nil // The newer plan will deliver this source at its own revision.
+	}
+	var writeErr transportWriteError
+	if errors.As(err, &writeErr) {
+		ns.SetTerminateErr(TransportErr)
+		ns.Terminating()
 	}
 	return err
 }

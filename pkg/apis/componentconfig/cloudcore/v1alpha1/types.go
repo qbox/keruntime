@@ -68,13 +68,13 @@ type MonitorServer struct {
 type Prometheus struct {
 	// Server is the IP address and port for the metric data to push,
 	// defaulting to 127.0.0.1:9091 (set to 0.0.0.0 for all interfaces)
-	Server	string `json:"server,omitempty"`
+	Server string `json:"server,omitempty"`
 	// IntervalS is the time interval for pushing data to the prometheus service,
 	// defaulting to 10
 	IntervalS int `json:"interval_s,omitempty"`
 	// Job is the name of push job,
 	// defaulting to connected_node_count
-	Job string `json:"job,omitempty"` 
+	Job string `json:"job,omitempty"`
 }
 
 // KubeAPIConfig indicates the configuration for interacting with k8s server
@@ -172,9 +172,30 @@ type CloudHub struct {
 	// TokenRefreshDuration indicates the interval of cloudcore token refresh, unit is hour
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
-	// DomainCertificateSyncNamespace is the namespace used by domain certificate sync for its internal catalog.
-	// An empty namespace disables domain certificate sync.
+	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
+	// An empty namespace disables domain certificate sync; a non-empty value requires CloudHub and source namespaces.
 	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
+	// DomainCertificateSyncSourceNamespaces is the allowlist for dedicated AppSD certificate Secrets.
+	DomainCertificateSyncSourceNamespaces []string `json:"domainCertificateSyncSourceNamespaces,omitempty"`
+	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per catalog shard. Zero uses 10000.
+	DomainCertificateSyncMaxRoutes int `json:"domainCertificateSyncMaxRoutes,omitempty"`
+	// DomainCertificateSyncMessagesPerSecond is the rate shared by all certificate sessions on a CloudCore. Zero uses 1000.
+	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`
+	// DomainCertificateSyncBurst is the burst capacity of the shared certificate limiter. Zero uses 100.
+	DomainCertificateSyncBurst int `json:"domainCertificateSyncBurst,omitempty"`
+}
+
+// ManagesDomainCertificateNamespace reports whether the dedicated certificate stream owns Secrets in namespace.
+func (c CloudHub) ManagesDomainCertificateNamespace(namespace string) bool {
+	if c.DomainCertificateSyncNamespace == "" {
+		return false
+	}
+	for _, allowed := range c.DomainCertificateSyncSourceNamespaces {
+		if allowed == namespace {
+			return true
+		}
+	}
+	return false
 }
 
 // CloudHubQUIC indicates the quic server config
@@ -246,12 +267,11 @@ type EdgeController struct {
 	ReportNodeConnectionStatusConfig *ReportNodeConnectionStatusConfig `json:"ReportNodeConnectionStatusConfig"`
 }
 
-
 type ReportNodeConnectionStatusConfig struct {
-	Schema  string `json:"schema,omitempty"`
-	Address string `json:"address,omitempty"`
-	Port    uint32 `json:"port,omitempty"`
-	ReportPath    string `json:"reportPath,omitempty"`
+	Schema     string `json:"schema,omitempty"`
+	Address    string `json:"address,omitempty"`
+	Port       uint32 `json:"port,omitempty"`
+	ReportPath string `json:"reportPath,omitempty"`
 }
 
 // EdgeControllerBuffer indicates the EdgeController buffer

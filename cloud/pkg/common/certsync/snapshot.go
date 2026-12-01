@@ -45,46 +45,69 @@ func (s *Snapshot) SourceChangedAfter(namespace, name string, revision uint64) b
 	return p != nil && p.changed > revision
 }
 
-// Visit sends the latest desired state for sources changed after since, scoped
-// to node. Use since=0 on initial delivery and after reconnect. Calls to send
-// are synchronous; abort on its first error and advance progress to Revision
-// only after a successful Visit. Replaying the same plan is safe.
-func (s *Snapshot) Visit(node string, since uint64, send func(*beehivemodel.Message) error) error {
-	if node == "" || since >= s.revision {
-		return nil
-	}
+// SourceID identifies a certificate source across snapshot revisions.
+type SourceID struct {
+	Namespace, Name string
+}
+
+// VisitSources scans source IDs in stable order, from (since, through] and
+// strictly after after. A source superseded by a newer revision is left for
+// the next scan, so callers can resume using a newer immutable snapshot.
+func (s *Snapshot) VisitSources(since, through uint64, after SourceID, visit func(SourceID) error) error {
 	for _, p := range s.plans {
-		if p.changed <= since {
+		if p.changed <= since || p.changed > through || p.key.namespace < after.Namespace ||
+			(p.key.namespace == after.Namespace && p.key.name <= after.Name) {
 			continue
 		}
-		current := p.state.route
-		upsert := p.live != nil && current.matches(node)
-		var lastDeleted route
-		for _, r := range p.routes {
-			if !r.matches(node) || (upsert && r.sameSuffix(current)) || r.sameSuffix(lastDeleted) {
-				continue
-			}
-			// The legacy edge store uses the full suffix, but meta_v2 uses
-			// only namespace/name. All exact old suffix deletes must run
-			// before the live update so they cannot delete its meta_v2 row.
-			tombstone := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: p.key.namespace, Name: p.key.name}}
-			if !p.state.exists || p.state.managed {
-				tombstone.TypeMeta = secretTypeMeta()
-			}
-			// If this name now belongs to a non-managed Secret, do not
-			// touch its ns/name row in meta_v2. The untyped body is ignored
-			// by meta_v2 but the full route still clears legacy app metadata.
-			if err := sendSecret(node, r, beehivemodel.DeleteOperation, tombstone, send); err != nil {
-				return err
-			}
-			lastDeleted = r
+		if err := visit(SourceID{Namespace: p.key.namespace, Name: p.key.name}); err != nil {
+			return err
 		}
-		if upsert {
-			secret := p.live.DeepCopy()
-			secret.TypeMeta = secretTypeMeta()
-			if err := sendSecret(node, current, beehivemodel.UpdateOperation, secret, send); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+// Visit delivers the latest desired state of all sources changed after since,
+// stopping on the first error. Replaying the same plan is safe.
+func (s *Snapshot) Visit(node string, since uint64, send func(*beehivemodel.Message) error) error {
+	return s.VisitSources(since, s.revision, SourceID{}, func(id SourceID) error {
+		return s.DeliverSource(node, id, send)
+	})
+}
+
+// DeliverSource sends the ordered operations for a single Secret. A failed
+// deletion must not be followed by the upsert for that same source.
+func (s *Snapshot) DeliverSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
+	p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
+	if node == "" || p == nil {
+		return nil
+	}
+	current := p.state.route
+	upsert := p.live != nil && current.matches(node)
+	var lastDeleted route
+	for _, r := range p.routes {
+		if !r.matches(node) || (upsert && r.sameSuffix(current)) || r.sameSuffix(lastDeleted) {
+			continue
+		}
+		// The legacy edge store uses the full suffix, but meta_v2 uses
+		// only namespace/name. All exact old suffix deletes must run
+		// before the live update so they cannot delete its meta_v2 row.
+		tombstone := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: p.key.namespace, Name: p.key.name}}
+		if !p.state.exists || p.state.managed {
+			tombstone.TypeMeta = secretTypeMeta()
+		}
+		// If this name now belongs to a non-managed Secret, do not
+		// touch its ns/name row in meta_v2. The untyped body is ignored
+		// by meta_v2 but the full route still clears legacy app metadata.
+		if err := sendSecret(node, r, beehivemodel.DeleteOperation, tombstone, send); err != nil {
+			return err
+		}
+		lastDeleted = r
+	}
+	if upsert {
+		secret := p.live.DeepCopy()
+		secret.TypeMeta = secretTypeMeta()
+		if err := sendSecret(node, current, beehivemodel.UpdateOperation, secret, send); err != nil {
+			return err
 		}
 	}
 	return nil

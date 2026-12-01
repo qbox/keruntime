@@ -244,22 +244,27 @@ func (ns *NodeSession) SendNoAckMessage() {
 // Terminating terminates the node session and it is called when the client goes offline,
 // It will shutdown the message queue and the goroutine associated with it will exit.
 func (ns *NodeSession) Terminating() {
+	ns.terminate(true)
+}
+
+// OnReadTransportErr stops this exact session after the transport has already closed.
+func (ns *NodeSession) OnReadTransportErr() {
+	ns.SetTerminateErr(TransportErr)
+	ns.terminate(false)
+}
+
+func (ns *NodeSession) terminate(closeTransport bool) {
 	ns.stopOnce.Do(func() {
 		ns.cancelFunc()
-
 		ns.nodeMessagePool.ShutDown()
-
-		// ignore close error
-		_ = ns.connection.Close()
+		if closeTransport {
+			_ = ns.connection.Close()
+		}
 	})
 }
 
 func (ns *NodeSession) SetTerminateErr(terminateErr int32) {
-	if atomic.LoadInt32(&ns.terminateErr) != NoErr {
-		return
-	}
-
-	atomic.StoreInt32(&ns.terminateErr, terminateErr)
+	atomic.CompareAndSwapInt32(&ns.terminateErr, NoErr, terminateErr)
 }
 
 func (ns *NodeSession) GetTerminateErr() int32 {
@@ -348,16 +353,20 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 }
 
 func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) error {
-	if err := ns.writeWithAck(copyMsg, nil); err != nil {
+	if err := ns.writeWithAck(copyMsg, nil, 5); err != nil {
 		return err
 	}
 	ns.saveSuccessPoint(msg)
 	return nil
 }
 
+type transportWriteError struct{ error }
+
+func (e transportWriteError) Unwrap() error { return e.error }
+
 // writeWithAck implements the existing wire acknowledgement independently of
 // where (or whether) the caller persists a sync point.
-func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(context.Context) error) error {
+func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(context.Context) error, attempts int) error {
 	ackChan := make(chan struct{})
 	ns.ackMessageCache.Store(msg.GetID(), ackChan)
 	defer ns.ackMessageCache.Delete(msg.GetID())
@@ -368,7 +377,7 @@ func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(
 			timer.Stop()
 		}
 	}()
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if beforeWrite != nil {
 			if err := beforeWrite(ns.ctx); err != nil {
 				return err
@@ -383,7 +392,7 @@ func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(
 		default:
 		}
 		if err := ns.connection.WriteMessageAsync(msg); err != nil {
-			return err
+			return transportWriteError{err}
 		}
 		if timer == nil {
 			timer = time.NewTimer(sendRetryInterval)

@@ -109,7 +109,7 @@ func (dc *DownstreamController) syncConfigMap() {
 				klog.Warningf("object type: %T unsupported", e.Object)
 				continue
 			}
-			if certsync.CatalogName(configMap.Name) {
+			if certsync.CatalogObject(configMap) {
 				if e.Type == watch.Deleted {
 					dc.lc.DeleteConfigMap(configMap.Namespace, configMap.Name)
 				}
@@ -191,7 +191,7 @@ func (dc *DownstreamController) syncSecret() {
 				klog.Warningf("object type: %T unsupported", e.Object)
 				continue
 			}
-			if hubconfig.Config.DomainCertificateSyncNamespace != "" && certsync.Managed(secret) {
+			if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
 				if e.Type == watch.Deleted {
 					dc.lc.DeleteSecret(secret.Namespace, secret.Name)
 				}

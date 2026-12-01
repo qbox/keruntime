@@ -49,14 +49,19 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	ordinary := directed.DeepCopy()
 	ordinary.Name = "ordinary"
 	delete(ordinary.Labels, constants.Domain)
-	secrets := []*v1.Secret{broadcast, directed, emptyTarget, ordinary}
+	outsideSource := broadcast.DeepCopy()
+	outsideSource.Namespace = "outside"
+	secrets := []*v1.Secret{broadcast, directed, emptyTarget, ordinary, outsideSource}
 
-	catalog := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: catalogNamespace, Name: catalogName, ResourceVersion: "1"}}
+	catalog := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: catalogNamespace, Name: catalogName, ResourceVersion: "1", Labels: map[string]string{"certsync.kubeedge.io/catalog": "routes-v1"}}}
 	otherNamespace := catalog.DeepCopy()
 	otherNamespace.Namespace = "default"
 	ordinaryConfigMap := catalog.DeepCopy()
 	ordinaryConfigMap.Name = "ordinary"
-	configMaps := []*v1.ConfigMap{catalog, otherNamespace, ordinaryConfigMap}
+	prefixOnly := catalog.DeepCopy()
+	prefixOnly.Namespace = "tenant"
+	prefixOnly.Labels = nil
+	configMaps := []*v1.ConfigMap{catalog, otherNamespace, ordinaryConfigMap, prefixOnly}
 
 	secretIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	for _, secret := range secrets {
@@ -80,16 +85,17 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	hubconfig.Config = hubconfig.Configure{}
 	uc.dispatchSecretList("node", secrets)
 	uc.dispatchConfigMapList("node", configMaps)
-	if got, want := len(layer.sent), len(secrets)+1; got != want || layer.sent[got-1].GetContent() != ordinaryConfigMap {
-		t.Errorf("disabled feature: expected all Secrets and only the ordinary ConfigMap, got %d messages", got)
+	if got, want := len(layer.sent), len(secrets)+2; got != want || layer.sent[got-1].GetContent() != prefixOnly {
+		t.Errorf("disabled feature: expected all Secrets, ordinary ConfigMap and the prefix-only ConfigMap, got %d messages", got)
 	}
 
 	hubconfig.Config.DomainCertificateSyncNamespace = catalogNamespace
+	hubconfig.Config.DomainCertificateSyncSourceNamespaces = []string{broadcast.Namespace}
 	layer.sent = nil
 	uc.dispatchSecretList("node", secrets)
 	uc.dispatchConfigMapList("node", configMaps)
-	if len(layer.sent) != 2 || layer.sent[0].GetContent() != ordinary || layer.sent[1].GetContent() != ordinaryConfigMap {
-		t.Errorf("enabled feature: expected only the ordinary Secret and non-catalog ConfigMap, got %d messages", len(layer.sent))
+	if len(layer.sent) != 4 || layer.sent[0].GetContent() != ordinary || layer.sent[1].GetContent() != outsideSource || layer.sent[2].GetContent() != ordinaryConfigMap || layer.sent[3].GetContent() != prefixOnly {
+		t.Errorf("enabled feature: expected only unmanaged Secrets and non-catalog ConfigMaps, got %d messages", len(layer.sent))
 	}
 
 	for _, tc := range []struct {
@@ -100,6 +106,8 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 		{"directed Secret for target", "target", directed.Namespace, model.ResourceTypeSecret, directed.Name, true},
 		{"directed Secret for another node", "node", directed.Namespace, model.ResourceTypeSecret, directed.Name, true},
 		{"empty target", "node", emptyTarget.Namespace, model.ResourceTypeSecret, emptyTarget.Name, true},
+		{"outside allowlist", "node", outsideSource.Namespace, model.ResourceTypeSecret, outsideSource.Name, false},
+		{"catalog prefix without label", "node", prefixOnly.Namespace, model.ResourceTypeConfigmap, prefixOnly.Name, false},
 		{"ordinary Secret", "node", ordinary.Namespace, model.ResourceTypeSecret, ordinary.Name, false},
 		{"internal catalog", "node", catalog.Namespace, model.ResourceTypeConfigmap, catalog.Name, true},
 		{"same catalog name outside internal namespace", "node", otherNamespace.Namespace, model.ResourceTypeConfigmap, otherNamespace.Name, true},

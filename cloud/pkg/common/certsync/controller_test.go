@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -76,8 +78,12 @@ func TestManagedAndReservedPrefix(t *testing.T) {
 }
 
 func testController(client *fake.Clientset, initial ...*corev1.Secret) (*Controller, cache.Store) {
+	return testControllerWithOptions(client, nil, initial...)
+}
+
+func testControllerWithOptions(client *fake.Clientset, opts []Option, initial ...*corev1.Secret) (*Controller, cache.Store) {
 	informer := informers.NewSharedInformerFactory(client, 0).Core().V1().Secrets()
-	c := New(testCatalogNamespace, client, informer)
+	c := New(testCatalogNamespace, client, informer, opts...)
 	store := informer.Informer().GetStore()
 	for _, s := range initial {
 		if err := store.Add(s.DeepCopy()); err != nil {
@@ -297,6 +303,98 @@ func TestScopeAndSameNameReassignment(t *testing.T) {
 	visit(t, moved, "node-b", 0, "delete cert/app/old", "update cert/app/new")
 }
 
+func TestStartupListsEachSourceNamespaceOnceAcrossCASRetry(t *testing.T) {
+	var secrets []*corev1.Secret
+	var objects []runtime.Object
+	for _, namespace := range []string{"certificates", "other-certs"} {
+		for i := 0; i < 32; i++ {
+			secret := certificate(fmt.Sprintf("cert-%02d", i), "app", "domain", fmt.Sprint(i), "1")
+			secret.Namespace = namespace
+			secrets = append(secrets, secret)
+			objects = append(objects, secret)
+		}
+	}
+	client := fake.NewSimpleClientset(objects...)
+	c, _ := testController(client, secrets...)
+	if !c.indexed {
+		t.Fatal("expected managed Secret index on an unused informer")
+	}
+	conflict := false
+	client.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if conflict {
+			return false, nil, nil
+		}
+		conflict = true
+		competing := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		var routes []route
+		if err := json.Unmarshal([]byte(competing.Data[catalogDataKey]), &routes); err != nil {
+			return true, nil, err
+		}
+		data, err := json.Marshal(routes[:1])
+		if err != nil {
+			return true, nil, err
+		}
+		competing.Data[catalogDataKey] = string(data)
+		if err := client.Tracker().Create(action.GetResource(), competing, testCatalogNamespace); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewAlreadyExists(action.GetResource().GroupResource(), competing.Name)
+	})
+	first := refresh(t, c)
+	if !conflict || len(first.plans) != len(secrets) {
+		t.Fatalf("expected successful retry with %d live sources, got %d", len(secrets), len(first.plans))
+	}
+	reads := map[string]int{}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource != "secrets" {
+			continue
+		}
+		if action.GetVerb() != "list" || !action.(k8stesting.ListAction).GetListRestrictions().Labels.Empty() {
+			t.Fatalf("startup used %s instead of an unfiltered namespace list", action.GetVerb())
+		}
+		reads[action.GetNamespace()]++
+	}
+	if want := map[string]int{"certificates": 1, "other-certs": 1}; !reflect.DeepEqual(reads, want) {
+		t.Fatalf("namespace reads across CAS retry = %v, want %v", reads, want)
+	}
+	client.ClearActions()
+	if unchanged := refresh(t, c); unchanged != first {
+		t.Fatal("unchanged input was republished")
+	}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "secrets" {
+			t.Errorf("stable plan should not do an authoritative Secret %s", action.GetVerb())
+		}
+	}
+}
+
+func TestStartupPagedReadDistinguishesUnmanagedReplacement(t *testing.T) {
+	absent := certificate("absent", "app", "domain", "u1", "1")
+	managed := certificate("replaced", "app", "domain", "u2", "1")
+	client := fake.NewSimpleClientset(absent, managed)
+	writer, _ := testController(client, absent, managed)
+	refresh(t, writer)
+	replacement := managed.DeepCopy()
+	replacement.UID = "new-uid"
+	replacement.Labels = nil
+	pages := 0
+	client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pages++
+		if action.GetNamespace() != managed.Namespace || !action.(k8stesting.ListAction).GetListRestrictions().Labels.Empty() {
+			t.Error("authoritative source List must be in the source namespace without label filters")
+		}
+		if pages == 1 {
+			return true, &corev1.SecretList{ListMeta: metav1.ListMeta{Continue: "next-page"}}, nil
+		}
+		return true, &corev1.SecretList{Items: []corev1.Secret{*replacement}}, nil
+	})
+	reader, _ := testController(client) // Its watch has neither historical key.
+	visit(t, refresh(t, reader), "node-a", 0, "delete absent/app/domain", "legacy-delete replaced/app/domain")
+	if pages != 2 {
+		t.Fatalf("expected two authoritative pages; got %d", pages)
+	}
+}
+
 func TestAuthoritativeReadPreventsStaleCacheDeletion(t *testing.T) {
 	old := certificate("cert", "app", "old", "u1", "1", "node-a")
 	client := fake.NewSimpleClientset(old)
@@ -363,6 +461,81 @@ func TestUnmanagedReplacementPreservesGenericMetaV2Row(t *testing.T) {
 		t.Fatal(err)
 	}
 	visit(t, refresh(t, c), "node-a", after.Revision(), "delete cert/app/old")
+}
+
+func TestSourceAllowlistRetainsHistoryWithoutReadingOrDeliveringIt(t *testing.T) {
+	owned := certificate("owned", "app", "domain", "u1", "1")
+	foreign := certificate("foreign", "app", "domain", "u2", "1")
+	foreign.Namespace = "foreign-certs"
+	client := fake.NewSimpleClientset(owned, foreign)
+	legacyConfig, _ := testController(client, owned, foreign)
+	refresh(t, legacyConfig)
+	client.ClearActions()
+	c, _ := testControllerWithOptions(client, []Option{WithSourceNamespaces([]string{owned.Namespace})}, owned, foreign)
+	visit(t, refresh(t, c), "node-a", 0, "update owned/app/domain")
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "secrets" && action.GetNamespace() != owned.Namespace {
+			t.Errorf("read Secret outside the source allowlist: %+v", action)
+		}
+	}
+	if _, retained := c.catalog.routes[stateOf(foreign).route]; !retained {
+		t.Fatal("history outside allowlist was not retained")
+	}
+}
+
+func TestRouteQuotaPreservesRotationsRevocationsAndStatus(t *testing.T) {
+	ctx := context.Background()
+	active := certificate("active", "app", "domain", "active-uid", "1")
+	blocked := certificate("blocked", "app", "domain", "other-uid", "1")
+	for i := 0; stateOf(blocked).route.bucket() != stateOf(active).route.bucket(); i++ {
+		blocked.Labels[constants.Domain] = fmt.Sprintf("blocked-%d", i)
+	}
+	client := fake.NewSimpleClientset(active)
+	var health []bool
+	c, store := testControllerWithOptions(client, []Option{WithRouteLimit(catalogBuckets), WithStatusReporter(func(healthy bool) {
+		health = append(health, healthy)
+	})}, active)
+	first := refresh(t, c)
+	if _, err := client.CoreV1().Secrets(blocked.Namespace).Create(ctx, blocked, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(blocked); err != nil {
+		t.Fatal(err)
+	}
+	rotated := active.DeepCopy()
+	rotated.ResourceVersion = "2"
+	revise(t, client, store, rotated)
+	if err := c.refresh(ctx); err == nil || !strings.Contains(err.Error(), "1 new routes blocked") {
+		t.Fatalf("quota refresh should report one blocked route: %v", err)
+	}
+	rotatedPlan := c.Snapshot()
+	messages := visit(t, rotatedPlan, "node-a", first.Revision(), "update active/app/domain")
+	if messages[0].GetResourceVersion() != "2" {
+		t.Fatal("quota prevented an admitted route's rotation")
+	}
+	if err := client.CoreV1().Secrets(active.Namespace).Delete(ctx, active.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.refresh(ctx); err == nil || !strings.Contains(err.Error(), "1 new routes blocked") {
+		t.Fatalf("expected unchanged quota rejection: %v", err)
+	}
+	visit(t, c.Snapshot(), "node-a", rotatedPlan.Revision(), "delete active/app/domain")
+	if err := client.CoreV1().Secrets(blocked.Namespace).Delete(ctx, blocked.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(blocked); err != nil {
+		t.Fatal(err)
+	}
+	refresh(t, c)
+	if want := []bool{false, true, false, false, true}; !reflect.DeepEqual(health, want) {
+		t.Fatalf("health = %v, want %v", health, want)
+	}
+	if len(c.catalog.routes) != 1 {
+		t.Fatalf("blocked route was persisted: %d total catalog routes", len(c.catalog.routes))
+	}
 }
 
 func TestCatalogWriteFailureKeepsLastPlan(t *testing.T) {
