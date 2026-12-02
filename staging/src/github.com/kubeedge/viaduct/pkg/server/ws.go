@@ -79,17 +79,18 @@ func (srv *WSServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	state := &conn.ConnectionState{State: api.StatConnected, Headers: req.Header.Clone()}
+	if req.TLS != nil {
+		state.PeerCertificates = req.TLS.PeerCertificates
+	}
 	conn := conn.NewConnection(&conn.ConnectionOptions{
-		ConnType: api.ProtocolTypeWS,
-		Base:     wsConn,
-		ConnUse:  api.UseType(req.Header.Get("ConnectionUse")),
-		Consumer: srv.options.Consumer,
-		Handler:  srv.options.Handler,
-		CtrlLane: lane.NewLane(api.ProtocolTypeWS, wsConn),
-		State: &conn.ConnectionState{
-			State:   api.StatConnected,
-			Headers: req.Header.Clone(),
-		},
+		ConnType:           api.ProtocolTypeWS,
+		Base:               wsConn,
+		ConnUse:            api.UseType(req.Header.Get("ConnectionUse")),
+		Consumer:           srv.options.Consumer,
+		Handler:            srv.options.Handler,
+		CtrlLane:           lane.NewLane(api.ProtocolTypeWS, wsConn),
+		State:              state,
 		AutoRoute:          srv.options.AutoRoute,
 		OnReadTransportErr: srv.options.OnReadTransportErr,
 	})

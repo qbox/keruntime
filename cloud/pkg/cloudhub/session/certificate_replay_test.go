@@ -20,7 +20,7 @@ type replayTestPlan struct {
 }
 
 func (p replayTestPlan) Revision() uint64 { return p.rev }
-func (p replayTestPlan) VisitSources(since, through uint64, after certsync.SourceID, visit func(certsync.SourceID) error) error {
+func (p replayTestPlan) VisitNodeSources(_ string, since, through uint64, after certsync.SourceID, visit func(certsync.SourceID) error) error {
 	for _, source := range p.sources {
 		if source.changed > since && source.changed <= through && source.name > after.Name {
 			if err := visit(certsync.SourceID{Namespace: "certs", Name: source.name}); err != nil {
@@ -40,13 +40,13 @@ func TestCertificateReplayIsolatesFailureAndBacksOff(t *testing.T) {
 		t.Helper()
 		now = now.Add(advance)
 		got = nil
-		err := replay.reconcile(context.Background(), plan, func() time.Time { return now }, func(id certsync.SourceID) error {
+		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(id certsync.SourceID) error {
 			got = append(got, id.Name)
 			if id.Name == "b" && broken {
 				return ErrWaitTimeout
 			}
 			return nil
-		})
+		}, func() { t.Error("unexpected background repair") })
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("delivery = %v, %v; want %v", got, err, want)
 		}
@@ -62,35 +62,71 @@ func TestCertificateReplayIsolatesFailureAndBacksOff(t *testing.T) {
 	}
 }
 
-func TestCertificateReplayBoundsFailuresAndResumesAcrossSnapshots(t *testing.T) {
+func TestCertificateReplayContinuesWhenFullAndRepairsOverflow(t *testing.T) {
 	var replay certificateReplay
 	now := time.Unix(100, 0)
 	first := replayTestPlan{rev: 1}
-	for i := 0; i < maxCertificateRetriesPerSession+2; i++ {
+	overflow := fmt.Sprintf("%03d", maxCertificateRetriesPerSession)
+	for i := 0; i <= maxCertificateRetriesPerSession; i++ {
 		first.sources = append(first.sources, testSource{fmt.Sprintf("%03d", i), 1})
 	}
+	first.sources = append(first.sources, testSource{"healthy", 1})
+	wantDisruption := 0
 	var got []string
-	if err := replay.reconcile(context.Background(), first, func() time.Time { return now }, func(id certsync.SourceID) error {
-		got = append(got, id.Name)
-		return ErrWaitTimeout
-	}); err != nil || len(got) != maxCertificateRetriesPerSession || len(replay.failed) != maxCertificateRetriesPerSession {
-		t.Fatalf("unbounded or aborted scan: got=%v replay=%+v err=%v", got, replay, err)
+	run := func(plan replayTestPlan, heal bool) {
+		t.Helper()
+		got = nil
+		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(id certsync.SourceID) error {
+			got = append(got, id.Name)
+			if !heal && id.Name < "healthy" {
+				return ErrWaitTimeout
+			}
+			return nil
+		}, func() { wantDisruption++ })
+		if err != nil || len(replay.failed) > maxCertificateRetriesPerSession {
+			t.Fatalf("error=%v unbounded failures=%d", err, len(replay.failed))
+		}
 	}
+	run(first, false)
+	if len(got) != len(first.sources) || got[len(got)-1] != "healthy" || replay.scanned != 1 || wantDisruption != 1 {
+		t.Fatalf("overflow stalled normal scan: got=%v replay=%+v alerts=%d", got, replay, wantDisruption)
+	}
+	second := replayTestPlan{rev: 2, sources: append(append([]testSource{}, first.sources...), testSource{"new", 2})}
+	run(second, false)
+	if !reflect.DeepEqual(got, []string{"new"}) {
+		t.Fatalf("new revision blocked by failed sources: %v", got)
+	}
+	now = now.Add(certificateRecoveryDelay)
+	foundOverflow := false
+	for i := 0; i <= len(second.sources)/certificateRecoveryBatch; i++ {
+		run(second, true)
+		if len(got) > certificateRecoveryBatch+maxCertificateRetriesPerPass {
+			t.Fatalf("repair was not bounded: %v", got)
+		}
+		for _, name := range got {
+			foundOverflow = foundOverflow || name == overflow
+		}
+	}
+	if !foundOverflow || replay.recoverUntil != 0 {
+		t.Fatalf("overflow source was not retried: %+v", replay)
+	}
+}
 
-	// A newly discovered source sorts before the first pass's cursor. It is
-	// still picked up at its new revision, after completing the partial scan.
-	second := replayTestPlan{rev: 2, sources: append([]testSource{{"-new", 2}}, first.sources...)}
-	now = now.Add(certificateRetryBase)
-	got = nil
-	deliver := func(id certsync.SourceID) error { got = append(got, id.Name); return nil }
-	if err := replay.reconcile(context.Background(), second, func() time.Time { return now }, deliver); err != nil {
-		t.Fatal(err)
+func TestCertificateReplayMovesExhaustedSourceToRepair(t *testing.T) {
+	var replay certificateReplay
+	now := time.Unix(100, 0)
+	plan := replayTestPlan{rev: 1, sources: []testSource{{"broken", 1}}}
+	attempts, degraded := 0, 0
+	for i := 0; i < maxCertificateAttemptsPerSource; i++ {
+		if err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(certsync.SourceID) error {
+			attempts++
+			return ErrWaitTimeout
+		}, func() { degraded++ }); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(certificateRetryMax)
 	}
-	if replay.scanned != 1 || len(replay.failed) != 0 || len(got) != len(first.sources) {
-		t.Fatalf("partial replay did not resume: got=%v replay=%+v", got, replay)
-	}
-	got = nil
-	if err := replay.reconcile(context.Background(), second, func() time.Time { return now }, deliver); err != nil || !reflect.DeepEqual(got, []string{"-new"}) {
-		t.Fatalf("new revision delivery = %v, %v", got, err)
+	if attempts != maxCertificateAttemptsPerSource || len(replay.failed) != 0 || degraded != 1 || replay.recoverAt.IsZero() {
+		t.Fatalf("retry attempt budget not enforced: attempts=%d alerts=%d replay=%+v", attempts, degraded, replay)
 	}
 }

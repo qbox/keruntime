@@ -90,6 +90,9 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			allErrs = append(allErrs, field.Invalid(catalogPath, namespace, reason))
 		}
 		hubPath := field.NewPath("modules", "cloudHub")
+		if !c.WebSocket.Enable || c.Quic.Enable {
+			allErrs = append(allErrs, field.Forbidden(catalogPath, "requires WebSocket enabled and QUIC disabled: the bundled QUIC transport cannot authenticate client certificates"))
+		}
 		sourcesPath := hubPath.Child("domainCertificateSyncSourceNamespaces")
 		if len(c.DomainCertificateSyncSourceNamespaces) == 0 {
 			allErrs = append(allErrs, field.Required(sourcesPath, "provide an explicit allowlist of certificate Secret namespaces"))

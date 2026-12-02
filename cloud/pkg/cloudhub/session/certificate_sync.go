@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -16,11 +15,15 @@ import (
 
 const certificateSyncPollInterval = 5 * time.Second
 
-var errCertificateSuperseded = errors.New("certificate delivery superseded by a newer source state")
+var (
+	errCertificateSuperseded = errors.New("certificate delivery superseded by a newer source state")
+	errCertificateIneligible = errors.New("connection not eligible for domain certificate sync")
+)
 
 type certificateStream struct {
-	catalog *certsync.Controller
-	limit   *rate.Limiter
+	catalog  *certsync.Controller
+	limit    *rate.Limiter
+	eligible func() bool
 }
 
 // WithCertificateSync must be called before publishing or starting the session.
@@ -28,9 +31,20 @@ func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit *
 	ns.certificateSync = &certificateStream{catalog: catalog, limit: limit}
 }
 
-// syncCertificates starts each connection from zero: neither a new session nor
-// a reused node name proves that the edge database was preserved or wiped.
+// SetCertificateEligibility supplies the authorization check for this connection.
+// A nil check leaves certificate delivery disabled. Set before starting the session.
+func (ns *NodeSession) SetCertificateEligibility(eligible func() bool) {
+	ns.certificateSync.eligible = eligible
+}
+
+// syncCertificates starts each eligible connection from zero: neither a new
+// session nor a reused node name proves that the edge database was wiped.
 func (ns *NodeSession) syncCertificates() {
+	stream := ns.certificateSync
+	if stream.eligible == nil {
+		klog.Warningf("domain certificate sync disabled for node %s on this connection: no verified client certificate", ns.nodeID)
+		return
+	}
 	var replay certificateReplay
 	ticker := time.NewTicker(certificateSyncPollInterval)
 	defer ticker.Stop()
@@ -38,18 +52,23 @@ func (ns *NodeSession) syncCertificates() {
 		if ns.ctx.Err() != nil {
 			return
 		}
-		if plan := ns.certificateSync.catalog.Snapshot(); plan != nil {
-			if err := replay.reconcile(ns.ctx, plan, time.Now, func(id certsync.SourceID) error {
-				err := plan.DeliverSource(ns.nodeID, id, func(msg *beehivemodel.Message) error {
-					return ns.deliverCertificate(msg, plan.Revision())
+		if stream.eligible() {
+			if plan := stream.catalog.Snapshot(); plan != nil {
+				err := replay.reconcile(ns.ctx, ns.nodeID, plan, time.Now, func(id certsync.SourceID) error {
+					return plan.DeliverNodeSource(ns.nodeID, id, func(msg *beehivemodel.Message) error {
+						return ns.deliverCertificate(msg, id, plan.Revision())
+					})
+				}, func() {
+					klog.Warningf("domain certificate sync for node %s: retry capacity or attempt budget exceeded; scheduled background repair", ns.nodeID)
 				})
-				if err != nil && ns.ctx.Err() == nil {
-					klog.Warningf("domain certificate sync for node %s will retry source %s/%s: %v", ns.nodeID, id.Namespace, id.Name, err)
+				if errors.Is(err, errCertificateIneligible) {
+					replay = certificateReplay{} // Resume from current state when eligibility returns.
+				} else if err != nil {
+					return
 				}
-				return err
-			}); err != nil {
-				return
 			}
+		} else {
+			replay = certificateReplay{}
 		}
 		select {
 		case <-ns.ctx.Done():
@@ -59,19 +78,21 @@ func (ns *NodeSession) syncCertificates() {
 	}
 }
 
-func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, revision uint64) error {
+func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source certsync.SourceID, revision uint64) error {
 	common.TrimMessage(msg)
-	secret := msg.GetContent().(*corev1.Secret)
 	beforeWrite := func(ctx context.Context) error {
 		if limit := ns.certificateSync.limit; limit != nil {
 			if err := limit.Wait(ctx); err != nil {
 				return err
 			}
 		}
+		if eligible := ns.certificateSync.eligible; eligible == nil || !eligible() {
+			return errCertificateIneligible
+		}
 		if catalog := ns.certificateSync.catalog; catalog != nil {
 			// A large initial replay may still be in progress when one source
 			// changes. Do not send that source's known stale writes or retries.
-			if current := catalog.Snapshot(); current != nil && current.SourceChangedAfter(secret.Namespace, secret.Name, revision) {
+			if current := catalog.Snapshot(); current != nil && current.SourceChangedAfter(source.Namespace, source.Name, revision) {
 				return errCertificateSuperseded
 			}
 		}
@@ -79,8 +100,6 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, revision ui
 	}
 	// An ACK is still required after the edge writes/deletes the Secret. The
 	// shared route catalog, not ObjectSync, is responsible for offline recovery.
-	// One wire attempt per replay pass; a missing ACK backs off only this
-	// source instead of holding all later sources through five wire timeouts.
 	err := ns.writeWithAck(msg, beforeWrite, 1)
 	if err == errCertificateSuperseded {
 		return nil // The newer plan will deliver this source at its own revision.

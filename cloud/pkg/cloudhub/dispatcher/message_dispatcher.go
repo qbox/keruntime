@@ -74,8 +74,8 @@ type MessageDispatcher interface {
 	// such as node status messages, pod status messages, etc.
 	DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo)
 
-	// Publish sends the given message to module according to the message source
-	Publish(msg *beehivemodel.Message) error
+	// Publish sends the given message to the module selected by its source.
+	Publish(msg *beehivemodel.Message)
 }
 
 type messageDispatcher struct {
@@ -183,20 +183,11 @@ func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, inf
 		beehivecontext.Send(modules.RouterModuleName, *message)
 
 	default:
-		err := md.PubToController(info, message)
-		if err != nil {
-			// content is not logged since it may contain sensitive information
-			klog.Errorf("Failed PubToController nodeID %s, message: %s, error: %v", info.NodeID, message.String(), err)
+		message.SetResourceOperation(fmt.Sprintf("node/%s/%s", info.NodeID, message.GetResource()), message.GetOperation())
+		if model.IsFromEdge(message) {
+			md.Publish(message)
 		}
 	}
-}
-
-func (md *messageDispatcher) PubToController(info *model.HubInfo, msg *beehivemodel.Message) error {
-	msg.SetResourceOperation(fmt.Sprintf("node/%s/%s", info.NodeID, msg.GetResource()), msg.GetOperation())
-	if model.IsFromEdge(msg) {
-		return md.Publish(msg)
-	}
-	return nil
 }
 
 func (md *messageDispatcher) enqueueNoAckMessage(nodeMessagePool *common.NodeMessagePool, msg *beehivemodel.Message) {
@@ -478,19 +469,19 @@ func isVolumeOperation(op string) bool {
 		op == commonconst.CSIOperationTypeControllerUnpublishVolume
 }
 
-func (md *messageDispatcher) Publish(msg *beehivemodel.Message) error {
+func (md *messageDispatcher) Publish(msg *beehivemodel.Message) {
 	switch {
 	case msg.GetSource() == metaserver.MetaServerSource:
 		beehivecontext.Send(modules.DynamicControllerModuleName, *msg)
 	case msg.GetSource() == model.ResTwin:
 		beehivecontext.SendToGroup(modules.DeviceControllerModuleGroup, *msg)
 	case msg.GetSource() == model.SrcCloudHub && (msg.GetOperation() == model.OpConnect || msg.GetOperation() == model.OpDisConnect):
-		// SendToGroup launches one goroutine per delivery, so successive
-		// calls can enqueue lifecycle events in reverse order. EdgeController
-		// is the consumer of these events; send directly to its FIFO.
+		// The handler serializes publication for a node. Send directly to
+		// EdgeController's FIFO, then its report worker shard preserves that
+		// node's order. SendToGroup starts one goroutine per delivery and
+		// would reorder the events before they reach EdgeController.
 		beehivecontext.Send(modules.EdgeControllerModuleName, *msg)
 	default:
 		beehivecontext.SendToGroup(modules.EdgeControllerGroupName, *msg)
 	}
-	return nil
 }

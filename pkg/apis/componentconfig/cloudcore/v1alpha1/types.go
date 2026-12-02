@@ -173,11 +173,11 @@ type CloudHub struct {
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
 	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
-	// An empty namespace disables domain certificate sync; a non-empty value requires CloudHub and source namespaces.
+	// Empty disables sync; a non-empty value requires CloudHub with only WebSocket enabled for edge connections.
 	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
-	// DomainCertificateSyncSourceNamespaces is the allowlist for dedicated AppSD certificate Secrets.
+	// DomainCertificateSyncSourceNamespaces is a nonempty allowlist of distinct DNS-1123 namespaces for AppSD certificate Secrets.
 	DomainCertificateSyncSourceNamespaces []string `json:"domainCertificateSyncSourceNamespaces,omitempty"`
-	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per catalog shard. Zero uses 10000.
+	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per shard. Zero uses 10000; otherwise at least 32.
 	DomainCertificateSyncMaxRoutes int `json:"domainCertificateSyncMaxRoutes,omitempty"`
 	// DomainCertificateSyncMessagesPerSecond is the rate shared by all certificate sessions on a CloudCore. Zero uses 1000.
 	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`

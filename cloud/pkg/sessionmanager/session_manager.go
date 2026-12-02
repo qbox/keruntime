@@ -71,12 +71,17 @@ func NewSessionManager(modules *v1alpha1.Modules) *SessionManager {
 	}
 }
 
-// AddSession add node session to the session manager
-func (sm *SessionManager) AddSession(session NodeSession) {
+// AddSession registers a session if there is room or it replaces the same
+// node's session. The limit check and insertion are atomic across node IDs.
+func (sm *SessionManager) AddSession(session NodeSession) bool {
 	nodeID := session.GetNodeID()
 
 	sm.sessionMu.Lock()
 	old, exists := sm.GetSession(nodeID)
+	if !exists && sm.ReachLimit() {
+		sm.sessionMu.Unlock()
+		return false
+	}
 	sm.NodeSessions.Store(nodeID, session)
 	if !exists {
 		monitor.ConnectedNodes.Set(float64(atomic.AddInt32(&sm.NodeNumber, 1)))
@@ -87,6 +92,7 @@ func (sm *SessionManager) AddSession(session NodeSession) {
 		klog.Warningf("session exists for %s, close old session", nodeID)
 		old.Terminating()
 	}
+	return true
 }
 
 // DeleteSession removes session only if it still owns the node connection.

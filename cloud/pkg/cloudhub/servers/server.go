@@ -27,7 +27,7 @@ func StartCloudHub(messageHandler handler.Handler) {
 	}
 }
 
-func createTLSConfig(ca, cert, key []byte) tls.Config {
+func createTLSConfig(ca, cert, key []byte, requestClientCert bool) tls.Config {
 	// init certificate
 	pool := x509.NewCertPool()
 	ok := pool.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: certutil.CertificateBlockType, Bytes: ca}))
@@ -39,9 +39,15 @@ func createTLSConfig(ca, cert, key []byte) tls.Config {
 	if err != nil {
 		panic(err)
 	}
+	clientAuth := tls.NoClientCert
+	if requestClientCert {
+		// Keep legacy admission working. CloudHub verifies the presented
+		// client certificate before enabling the private-key stream.
+		clientAuth = tls.RequestClientCert
+	}
 	return tls.Config{
 		ClientCAs:    pool,
-		ClientAuth:   tls.NoClientCert,
+		ClientAuth:   clientAuth,
 		Certificates: []tls.Certificate{certificate},
 		MinVersion:   tls.VersionTLS12,
 		// has to match cipher used by NewPrivateKey method, currently is ECDSA
@@ -53,7 +59,7 @@ func createTLSConfig(ca, cert, key []byte) tls.Config {
 }
 
 func startWebsocketServer(messageHandler handler.Handler) {
-	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key)
+	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key, hubconfig.Config.DomainCertificateSyncNamespace != "")
 	svc := server.Server{
 		Type:       api.ProtocolTypeWS,
 		TLSConfig:  &tlsConfig,
@@ -67,7 +73,9 @@ func startWebsocketServer(messageHandler handler.Handler) {
 }
 
 func startQuicServer(messageHandler handler.Handler) {
-	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key)
+	// The bundled gQUIC transport does not present client certificates to
+	// CloudHub. The managed certificate stream is WebSocket-only.
+	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key, false)
 	svc := server.Server{
 		Type:       api.ProtocolTypeQuic,
 		TLSConfig:  &tlsConfig,

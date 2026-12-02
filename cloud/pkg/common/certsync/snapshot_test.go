@@ -1,0 +1,188 @@
+package certsync
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+)
+
+func TestNodeSourceIndexMatchesSourceOrderAndRevisionWindow(t *testing.T) {
+	const sources = 79 // crosses source blocks and includes an incomplete last leaf
+	s := &Snapshot{revision: 4, bySource: make(map[sourceKey]*sourcePlan, sources)}
+	for i := 0; i < sources; i++ {
+		p := &sourcePlan{
+			key:     sourceKey{namespace: fmt.Sprintf("ns-%d", i/30), name: fmt.Sprintf("cert-%02d", i%30)},
+			changed: uint64(i/(2*sourceBlockSize) + 1),
+		}
+		if i%11 == 0 {
+			p.changed = s.revision
+		}
+		if i%2 == 0 {
+			p.routes = append(p.routes, route{}, route{Domain: "other"})
+		}
+		if i%3 == 0 {
+			p.routes = append(p.routes, route{NodeScoped: true, NodeName: "node-a"}, route{Domain: "other", NodeScoped: true, NodeName: "node-a"})
+		}
+		if i%7 == 0 {
+			p.routes = append(p.routes, route{NodeScoped: true, NodeName: "node-b"})
+		}
+		p.routes = append(p.routes, route{NodeScoped: true}) // explicit empty never matches
+		s.add(p)
+	}
+	s.indexRecipients()
+	if len(s.directed) != 2 || len(s.broadcast.plans) != (sources+1)/2 || len(s.directed["node-a"].plans) != (sources+2)/3 {
+		t.Fatal("recipient index expanded broadcast or duplicated per-source history")
+	}
+	windows := [][2]uint64{{0, 4}, {0, 1}, {1, 2}, {1, 3}, {3, 4}, {4, 4}, {5, 9}}
+	cursors := []SourceID{{}, {Namespace: "ns-0", Name: "cert-17"}, {Namespace: "ns-1", Name: "cert-30"}, {Namespace: "ns-3"}}
+	for _, node := range []string{"node-a", "node-b", "unknown-node", ""} {
+		for _, window := range windows {
+			for _, cursor := range cursors {
+				var want, got []SourceID
+				after := sourceKey{namespace: cursor.Namespace, name: cursor.Name}
+				for _, p := range s.plans {
+					if after.less(p.key) && window[0] < p.changed && p.changed <= window[1] {
+						for _, r := range p.routes {
+							if r.matches(node) {
+								want = append(want, p.key.id())
+								break
+							}
+						}
+					}
+				}
+				err := s.VisitNodeSources(node, window[0], window[1], cursor, func(id SourceID) error {
+					got = append(got, id)
+					return nil
+				})
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("node=%q window=%v after=%+v: got %v (%v), want %v", node, window, cursor, got, err, want)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkVisitNodeSources(b *testing.B) {
+	const sources = 10000
+	s := &Snapshot{revision: 2, bySource: make(map[sourceKey]*sourcePlan, sources)}
+	for i := 0; i < sources; i++ {
+		r := route{NodeScoped: i%2 != 0}
+		if r.NodeScoped {
+			r.NodeName = fmt.Sprintf("node-%05d", i)
+		}
+		p := &sourcePlan{key: sourceKey{namespace: "ns", name: fmt.Sprintf("cert-%05d", i)}, routes: []route{r}, changed: 1}
+		if i == sources-2 {
+			p.changed = 2
+		}
+		s.add(p)
+	}
+	s.indexRecipients()
+	visit := func(SourceID) error { return nil }
+	b.Run("sparse delta", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = s.VisitNodeSources("node-00001", 1, 2, SourceID{}, visit)
+		}
+	})
+	b.Run("sparse delta linear baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for _, p := range s.plans {
+				if p.changed > 1 {
+					_ = visit(p.key.id())
+				}
+			}
+		}
+	})
+}
+
+func TestNodeSourceResumeSkipsSupersededCandidates(t *testing.T) {
+	live := []*corev1.Secret{
+		certificate("cert-a", "app", "domain", "uid-a", "1"),
+		certificate("cert-b", "app", "domain", "uid-b", "1", "node-a"),
+		certificate("cert-c", "app", "domain", "uid-c", "1"),
+	}
+	client := fake.NewSimpleClientset(live[0], live[1], live[2])
+	c, store := testController(client, live...)
+	first := refresh(t, c)
+	stop := errors.New("pause scan")
+	var cursor SourceID
+	if err := first.VisitNodeSources("node-a", 0, first.Revision(), SourceID{}, func(id SourceID) error {
+		cursor = id
+		return stop
+	}); err != stop || cursor.Name != "cert-a" {
+		t.Fatalf("first source = %v, error = %v", cursor, err)
+	}
+	moved := certificate("cert-b", "app", "domain", "uid-b", "2", "node-b")
+	revise(t, client, store, moved)
+	latest := refresh(t, c)
+	var resumed []string
+	if err := latest.VisitNodeSources("node-a", 0, first.Revision(), cursor, func(id SourceID) error {
+		resumed = append(resumed, id.Name)
+		return nil
+	}); err != nil || !reflect.DeepEqual(resumed, []string{"cert-c"}) {
+		t.Fatalf("resumed first revision got %v, err %v", resumed, err)
+	}
+	visit(t, latest, "node-a", first.Revision(), "delete cert-b/app/domain")
+	visit(t, latest, "node-b", first.Revision(), "update cert-b/app/domain")
+}
+
+func TestTransportLiveBodyPreservesWireFormatAndIsolatesRecipients(t *testing.T) {
+	live := certificate("cert", "app", "domain", "uid", "1")
+	c, _ := testController(fake.NewSimpleClientset(live), live)
+	s := refresh(t, c)
+	var wireBodies [][]byte
+	for _, node := range []string{"node-a", "node-b"} {
+		var count int
+		if err := s.DeliverNodeSource(node, stateOf(live).route.source().id(), func(msg *beehivemodel.Message) error {
+			count++
+			if msg.GetResourceVersion() != live.ResourceVersion || msg.GetOperation() != beehivemodel.UpdateOperation {
+				t.Fatalf("unexpected live message metadata: %v", msg)
+			}
+			// Even a caller directly invoking the Marshaler receives no mutable
+			// reference to the bytes that will be sent to this or another node.
+			body, ok := msg.GetContent().(json.Marshaler)
+			if !ok {
+				t.Fatal("transport content is not immutable wire JSON")
+			}
+			mutable, err := body.MarshalJSON()
+			if err != nil {
+				return err
+			}
+			mutable[0] = '!'
+			encoded, err := json.Marshal(msg)
+			if err != nil {
+				return err
+			}
+			var wire struct {
+				Body json.RawMessage `json:"content"`
+			}
+			if err := json.Unmarshal(encoded, &wire); err != nil {
+				return err
+			}
+			wireBodies = append(wireBodies, wire.Body)
+			msg.FillBody(nil)
+			return nil
+		}); err != nil || count != 1 {
+			t.Fatalf("DeliverNodeSource(%q): sent %d, err %v", node, count, err)
+		}
+	}
+	public := visit(t, s, "node-c", 0, "update cert/app/domain")[0]
+	want, err := public.GetContentData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, wire := range wireBodies {
+		if !bytes.Equal(wire, want) {
+			t.Fatalf("recipient %d did not get the same Secret JSON as public Visit", i)
+		}
+	}
+}

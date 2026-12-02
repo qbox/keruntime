@@ -11,7 +11,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	corev1informer "k8s.io/client-go/informers/core/v1"
@@ -32,6 +31,8 @@ const (
 	// For small changes, GET avoids fetching unrelated Secrets from the API.
 	bulkConfirmation = 16
 	secretPageSize   = 500
+	nativeSecrets    = constants.ConfigType + "=" + constants.Native
+	nonNativeSecrets = constants.ConfigType + "!=" + constants.Native
 )
 
 // Managed reports whether a Secret belongs to certificate sync. Scope is not
@@ -253,7 +254,7 @@ type confirmation struct {
 	cached sourceState
 	routes []route
 	state  sourceState
-	live   *corev1.Secret
+	live   secretWireBody
 }
 
 func (f confirmation) covers(cached sourceState, routes []route) bool {
@@ -283,11 +284,14 @@ type sourceInput struct {
 	confirmation // The current observation and, once confirmed, the desired state.
 }
 
-func (s *sourceInput) confirm(secret *corev1.Secret) {
+func (s *sourceInput) confirm(secret *corev1.Secret) error {
 	s.state = stateOf(secret)
-	if s.state.managed {
-		s.live = secret
+	if !s.state.managed {
+		return nil
 	}
+	var err error
+	s.live, err = encodeLiveSecret(secret)
+	return err
 }
 
 func (c *Controller) ownsNamespace(namespace string) bool {
@@ -358,50 +362,6 @@ func (c *Controller) cachedSources(catalog *catalog) (map[sourceKey]sourceState,
 	return observed, nil
 }
 
-func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inputs []*sourceInput, list bool) error {
-	client := c.client.CoreV1().Secrets(namespace)
-	if !list {
-		for _, input := range inputs {
-			secret, err := client.Get(ctx, input.key.name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				secret = nil
-			} else if err != nil {
-				return fmt.Errorf("confirm certificate source Secret %s/%s: %w", namespace, input.key.name, err)
-			}
-			input.confirm(secret)
-		}
-		return nil
-	}
-	wanted := make(map[string]*sourceInput, len(inputs))
-	for _, input := range inputs {
-		wanted[input.key.name] = input
-	}
-	// An unfiltered most-recent List distinguishes absent Secrets from
-	// unmanaged replacements at the same name. Continue tokens retain the
-	// initial consistent view across pages. Only keep source objects we need.
-	opts := metav1.ListOptions{Limit: secretPageSize}
-	for {
-		page, err := client.List(ctx, opts)
-		if err != nil {
-			return fmt.Errorf("confirm certificate sources in namespace %s: %w", namespace, err)
-		}
-		for i := range page.Items {
-			secret := &page.Items[i]
-			if input := wanted[secret.Name]; input != nil {
-				// Copy the struct so a reference to a matching Secret doesn't
-				// retain the backing array of unrelated Secrets in the page.
-				copy := *secret
-				input.confirm(&copy)
-				delete(wanted, secret.Name)
-			}
-		}
-		if page.Continue == "" || len(wanted) == 0 {
-			return nil
-		}
-		opts.Continue = page.Continue
-	}
-}
-
 func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) error {
 	previous := c.Snapshot()
 	configMaps := c.client.CoreV1().ConfigMaps(c.namespace)
@@ -430,12 +390,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	for key := range observed {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].namespace != keys[j].namespace {
-			return keys[i].namespace < keys[j].namespace
-		}
-		return keys[i].name < keys[j].name
-	})
+	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
 
 	inputs := make([]sourceInput, len(keys))
 	var needed []*sourceInput
@@ -446,7 +401,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			input.old = previous.bySource[key]
 		}
 		if old := input.old; old != nil && old.state == input.cached && equalRoutes(old.routes, input.routes) &&
-			(!old.state.managed || old.live != nil) {
+			(!old.state.managed || old.live != "") {
 			input.state, input.live = old.state, old.live
 		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes) {
 			input.state, input.live = verified.state, verified.live
@@ -506,13 +461,13 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 				routes = append(append([]route(nil), routes...), r)
 				sortRoutes(routes)
 			} else if _, exists := catalog.routes[r]; !exists {
-				live = nil
+				live = ""
 			}
 		}
 		if len(routes) == 0 {
 			continue
 		}
-		if old := input.old; old != nil && old.state == input.state && equalRoutes(old.routes, routes) && (old.live == nil) == (live == nil) {
+		if old := input.old; old != nil && old.state == input.state && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") {
 			next.add(old)
 			continue
 		}
@@ -520,6 +475,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision})
 	}
 	if changed {
+		next.indexRecipients()
 		c.mu.Lock()
 		c.snapshot = next
 		c.mu.Unlock()

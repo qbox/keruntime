@@ -1,6 +1,9 @@
 package certsync
 
 import (
+	"encoding/json"
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -15,16 +18,19 @@ import (
 // local to the Controller; progress from a previous connection or process
 // must not be used with a new session.
 type Snapshot struct {
-	revision uint64
-	plans    []*sourcePlan
-	bySource map[sourceKey]*sourcePlan
+	revision  uint64
+	plans     []*sourcePlan
+	bySource  map[sourceKey]*sourcePlan
+	all       sourceIndex
+	broadcast sourceIndex
+	directed  map[string]sourceIndex
 }
 
 type sourcePlan struct {
 	key     sourceKey
 	routes  []route
 	state   sourceState
-	live    *corev1.Secret
+	live    secretWireBody
 	changed uint64
 }
 
@@ -54,13 +60,39 @@ type SourceID struct {
 // strictly after after. A source superseded by a newer revision is left for
 // the next scan, so callers can resume using a newer immutable snapshot.
 func (s *Snapshot) VisitSources(since, through uint64, after SourceID, visit func(SourceID) error) error {
-	for _, p := range s.plans {
-		if p.changed <= since || p.changed > through || p.key.namespace < after.Namespace ||
-			(p.key.namespace == after.Namespace && p.key.name <= after.Name) {
-			continue
-		}
-		if err := visit(SourceID{Namespace: p.key.namespace, Name: p.key.name}); err != nil {
+	scan := s.all.scan(since, through, after)
+	for p := scan.next(); p != nil; p = scan.next() {
+		if err := visit(p.key.id()); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// VisitNodeSources is VisitSources restricted to sources with current or
+// historical routes for node. Broadcast and directed histories are merged
+// in source order; a source with both scopes is visited only once.
+func (s *Snapshot) VisitNodeSources(node string, since, through uint64, after SourceID, visit func(SourceID) error) error {
+	if node == "" {
+		return nil
+	}
+	broadcast := s.broadcast.scan(since, through, after)
+	directed := s.directed[node].scan(since, through, after)
+	for b, d := broadcast.next(), directed.next(); b != nil || d != nil; {
+		var key sourceKey
+		if b == nil || (d != nil && d.key.less(b.key)) {
+			key = d.key
+		} else {
+			key = b.key
+		}
+		if err := visit(key.id()); err != nil {
+			return err
+		}
+		if b != nil && b.key == key {
+			b = broadcast.next()
+		}
+		if d != nil && d.key == key {
+			d = directed.next()
 		}
 	}
 	return nil
@@ -69,20 +101,30 @@ func (s *Snapshot) VisitSources(since, through uint64, after SourceID, visit fun
 // Visit delivers the latest desired state of all sources changed after since,
 // stopping on the first error. Replaying the same plan is safe.
 func (s *Snapshot) Visit(node string, since uint64, send func(*beehivemodel.Message) error) error {
-	return s.VisitSources(since, s.revision, SourceID{}, func(id SourceID) error {
+	return s.VisitNodeSources(node, since, s.revision, SourceID{}, func(id SourceID) error {
 		return s.DeliverSource(node, id, send)
 	})
 }
 
-// DeliverSource sends the ordered operations for a single Secret. A failed
-// deletion must not be followed by the upsert for that same source.
+// DeliverSource sends the ordered operations for a single Secret. The callback
+// may retain or mutate its Secret body without affecting other deliveries.
 func (s *Snapshot) DeliverSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
+	return s.deliverSource(node, id, false, send)
+}
+
+// DeliverNodeSource sends the ordered operations for a single Secret to the
+// session transport. The live body is immutable JSON, not a *corev1.Secret.
+func (s *Snapshot) DeliverNodeSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
+	return s.deliverSource(node, id, true, send)
+}
+
+func (s *Snapshot) deliverSource(node string, id SourceID, wire bool, send func(*beehivemodel.Message) error) error {
 	p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
 	if node == "" || p == nil {
 		return nil
 	}
 	current := p.state.route
-	upsert := p.live != nil && current.matches(node)
+	upsert := p.live != "" && current.matches(node)
 	var lastDeleted route
 	for _, r := range p.routes {
 		if !r.matches(node) || (upsert && r.sameSuffix(current)) || r.sameSuffix(lastDeleted) {
@@ -98,19 +140,43 @@ func (s *Snapshot) DeliverSource(node string, id SourceID, send func(*beehivemod
 		// If this name now belongs to a non-managed Secret, do not
 		// touch its ns/name row in meta_v2. The untyped body is ignored
 		// by meta_v2 but the full route still clears legacy app metadata.
-		if err := sendSecret(node, r, beehivemodel.DeleteOperation, tombstone, send); err != nil {
-			return err
+		if err := sendSecret(node, r, beehivemodel.DeleteOperation, "", tombstone, send); err != nil {
+			return err // Do not follow a failed tombstone with the live update.
 		}
 		lastDeleted = r
 	}
-	if upsert {
-		secret := p.live.DeepCopy()
-		secret.TypeMeta = secretTypeMeta()
-		if err := sendSecret(node, current, beehivemodel.UpdateOperation, secret, send); err != nil {
-			return err
-		}
+	if !upsert {
+		return nil
 	}
-	return nil
+	if wire {
+		return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, p.live, send)
+	}
+	// Provide the legacy/public callback an independent, mutable Secret.
+	var secret corev1.Secret
+	if err := json.Unmarshal([]byte(p.live), &secret); err != nil {
+		return fmt.Errorf("decode certificate source Secret %s/%s: %w", id.Namespace, id.Name, err)
+	}
+	return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, &secret, send)
+}
+
+// secretWireBody holds an immutable encoding shared across recipients. It
+// presents as a JSON object on the wire, rather than a quoted/base64 string.
+// MarshalJSON returns independent bytes even to callbacks that call it
+// directly; certificate material is not exposed as a mutable shared slice.
+type secretWireBody string
+
+func (body secretWireBody) MarshalJSON() ([]byte, error) { return []byte(body), nil }
+func (secretWireBody) String() string                    { return "<certificate Secret>" }
+
+func encodeLiveSecret(secret *corev1.Secret) (secretWireBody, error) {
+	// Only TypeMeta is changed, so a shallow copy suffices for encoding.
+	live := *secret
+	live.TypeMeta = secretTypeMeta()
+	data, err := json.Marshal(&live)
+	if err != nil {
+		return "", fmt.Errorf("encode certificate source Secret %s/%s: %w", secret.Namespace, secret.Name, err)
+	}
+	return secretWireBody(data), nil
 }
 
 // sameSuffix compares the wire keys of routes for the same source. Scope is
@@ -123,14 +189,14 @@ func secretTypeMeta() metav1.TypeMeta {
 	return metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}
 }
 
-func sendSecret(node string, r route, operation string, secret *corev1.Secret, send func(*beehivemodel.Message) error) error {
+func sendSecret(node string, r route, operation, version string, body interface{}, send func(*beehivemodel.Message) error) error {
 	id := r.Name + commonconstants.ResourceSep + r.AppName + commonconstants.ResourceSep + r.Domain
 	resource, err := messagelayer.BuildResource(node, r.Namespace, beehivemodel.ResourceTypeSecret, id)
 	if err != nil {
 		return err
 	}
 	return send(beehivemodel.NewMessage("").
-		SetResourceVersion(secret.ResourceVersion).
+		SetResourceVersion(version).
 		BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, operation).
-		FillBody(secret))
+		FillBody(body))
 }

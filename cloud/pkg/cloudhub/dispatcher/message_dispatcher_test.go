@@ -419,12 +419,8 @@ func TestPublishDeliversLifecycleEventsToEdgeControllerInOrder(t *testing.T) {
 	// FIFO directly, not the asynchronous group fan-out.
 	md := &messageDispatcher{}
 	info := &model.HubInfo{NodeID: tf.TestNodeID}
-	if err := md.Publish(common.ConstructConnectMessage(info, true)); err != nil {
-		t.Fatal(err)
-	}
-	if err := md.Publish(common.ConstructConnectMessage(info, false)); err != nil {
-		t.Fatal(err)
-	}
+	md.Publish(common.ConstructConnectMessage(info, true))
+	md.Publish(common.ConstructConnectMessage(info, false))
 
 	ops := make(chan string, 2)
 	go func() {

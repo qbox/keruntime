@@ -349,8 +349,8 @@ func TestStartupListsEachSourceNamespaceOnceAcrossCASRetry(t *testing.T) {
 		if action.GetResource().Resource != "secrets" {
 			continue
 		}
-		if action.GetVerb() != "list" || !action.(k8stesting.ListAction).GetListRestrictions().Labels.Empty() {
-			t.Fatalf("startup used %s instead of an unfiltered namespace list", action.GetVerb())
+		if action.GetVerb() != "list" || action.(k8stesting.ListAction).GetListRestrictions().Labels.String() != nativeSecrets {
+			t.Fatalf("startup used %s instead of a native-filtered namespace list", action.GetVerb())
 		}
 		reads[action.GetNamespace()]++
 	}
@@ -371,27 +371,51 @@ func TestStartupListsEachSourceNamespaceOnceAcrossCASRetry(t *testing.T) {
 func TestStartupPagedReadDistinguishesUnmanagedReplacement(t *testing.T) {
 	absent := certificate("absent", "app", "domain", "u1", "1")
 	managed := certificate("replaced", "app", "domain", "u2", "1")
-	client := fake.NewSimpleClientset(absent, managed)
-	writer, _ := testController(client, absent, managed)
+	malformed := certificate("malformed", "app", "domain", "u3", "1")
+	client := fake.NewSimpleClientset(absent, managed, malformed)
+	writer, store := testController(client, absent, managed, malformed)
 	refresh(t, writer)
+	secrets := client.CoreV1().Secrets(managed.Namespace)
+	for _, name := range []string{absent.Name, managed.Name} {
+		if err := secrets.Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	replacement := managed.DeepCopy()
 	replacement.UID = "new-uid"
 	replacement.Labels = nil
+	if _, err := secrets.Create(context.Background(), replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	malformed = malformed.DeepCopy()
+	malformed.ResourceVersion = "2"
+	delete(malformed.Labels, constants.Domain)
+	revise(t, client, store, malformed)
+	client.ClearActions()
 	pages := 0
 	client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		pages++
-		if action.GetNamespace() != managed.Namespace || !action.(k8stesting.ListAction).GetListRestrictions().Labels.Empty() {
-			t.Error("authoritative source List must be in the source namespace without label filters")
+		if action.GetNamespace() != managed.Namespace || action.(k8stesting.ListAction).GetListRestrictions().Labels.String() != nativeSecrets {
+			t.Error("authoritative source List must be native-filtered in the source namespace")
 		}
 		if pages == 1 {
 			return true, &corev1.SecretList{ListMeta: metav1.ListMeta{Continue: "next-page"}}, nil
 		}
-		return true, &corev1.SecretList{Items: []corev1.Secret{*replacement}}, nil
+		return true, &corev1.SecretList{Items: []corev1.Secret{*malformed}}, nil
 	})
-	reader, _ := testController(client) // Its watch has neither historical key.
-	visit(t, refresh(t, reader), "node-a", 0, "delete absent/app/domain", "legacy-delete replaced/app/domain")
+	reader, _ := testController(client) // Its watch has no historical keys.
+	visit(t, refresh(t, reader), "node-a", 0, "delete absent/app/domain", "legacy-delete malformed/app/domain", "legacy-delete replaced/app/domain")
 	if pages != 2 {
-		t.Fatalf("expected two authoritative pages; got %d", pages)
+		t.Fatalf("expected two authoritative native pages; got %d", pages)
+	}
+	gets := make(map[string]int)
+	for _, action := range client.Actions() {
+		if action.Matches("get", "secrets") {
+			gets[action.(k8stesting.GetAction).GetName()]++
+		}
+	}
+	if want := map[string]int{absent.Name: 1, managed.Name: 1}; !reflect.DeepEqual(gets, want) {
+		t.Errorf("historic misses used GETs %v, want %v", gets, want)
 	}
 }
 

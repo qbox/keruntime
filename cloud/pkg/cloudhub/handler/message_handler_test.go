@@ -18,6 +18,7 @@ package handler
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,9 +48,8 @@ type lifecycleDispatcher struct {
 	publish func(string)
 }
 
-func (d lifecycleDispatcher) Publish(msg *beehivemodel.Message) error {
+func (d lifecycleDispatcher) Publish(msg *beehivemodel.Message) {
 	d.publish(msg.GetOperation())
-	return nil
 }
 
 func newTestHandler(certificateSync bool, publish func(string)) *messageHandler {
@@ -64,7 +64,7 @@ func newTestHandler(certificateSync bool, publish func(string)) *messageHandler 
 	return mh
 }
 
-func dialTestWS(t *testing.T, mh *messageHandler) (client *websocket.Conn, startRead func(), readDone <-chan struct{}) {
+func dialTestWS(t *testing.T, mh *messageHandler, nodeID string) (client *websocket.Conn, startRead func(), readDone <-chan struct{}) {
 	t.Helper()
 	start := make(chan struct{})
 	done := make(chan struct{})
@@ -98,7 +98,7 @@ func dialTestWS(t *testing.T, mh *messageHandler) (client *websocket.Conn, start
 	t.Cleanup(srv.Close)
 	t.Cleanup(startRead)
 	headers := http.Header{}
-	headers.Set("node_id", testNode)
+	headers.Set("node_id", nodeID)
 	headers.Set("project_id", "test-project")
 	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), headers)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestReadFailureOrdersLifecyclePublication(t *testing.T) {
 		events <- event
 	})
 
-	client, startRead, readDone := dialTestWS(t, mh)
+	client, startRead, readDone := dialTestWS(t, mh, testNode)
 	startRead()
 	waitSignal(t, connectEntered)
 	ns, exists := mh.SessionManager.GetSession(testNode)
@@ -213,7 +213,7 @@ func TestQUICReadFailureRemovesSessionWithoutClosingAgain(t *testing.T) {
 	}
 }
 
-func TestReplacedTransportReadFailureKeepsNewSession(t *testing.T) {
+func TestReplacementAtNodeLimitKeepsNewSession(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		certificates bool
@@ -224,11 +224,25 @@ func TestReplacedTransportReadFailureKeepsNewSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			events := make(chan string, 4)
 			mh := newTestHandler(tc.certificates, func(event string) { events <- event })
-			_, startOldReader, oldReadDone := dialTestWS(t, mh)
+			mh.SessionManager.NodeLimit = 1
+			_, startOldReader, oldReadDone := dialTestWS(t, mh, testNode)
 			expectEvent(t, events, model.OpConnect)
 			old, _ := mh.SessionManager.GetSession(testNode)
 
-			client, startNewReader, newReadDone := dialTestWS(t, mh)
+			other, _, _ := dialTestWS(t, mh, "another-node")
+			if err := other.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := other.ReadMessage(); err == nil {
+				t.Fatal("new node was not rejected at the node limit")
+			} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				t.Fatal("new node's transport was not closed at the node limit")
+			}
+			if _, admitted := mh.SessionManager.GetSession("another-node"); admitted {
+				t.Fatal("new node was registered at the node limit")
+			}
+
+			client, startNewReader, newReadDone := dialTestWS(t, mh, testNode)
 			expectEvent(t, events, model.OpConnect)
 			startNewReader()
 			current, exists := mh.SessionManager.GetSession(testNode)

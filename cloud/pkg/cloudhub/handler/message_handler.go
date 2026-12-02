@@ -40,12 +40,6 @@ type Handler interface {
 
 	// HandleMessage is invoked when a new message arrives.
 	HandleMessage(container *mux.MessageContainer, writer mux.ResponseWriter)
-
-	// OnEdgeNodeConnect is invoked when a new connection is established
-	OnEdgeNodeConnect(info *model.HubInfo, connection conn.Connection) error
-
-	// OnEdgeNodeDisconnect is invoked when a connection is lost
-	OnEdgeNodeDisconnect(info *model.HubInfo, connection conn.Connection)
 }
 
 func NewMessageHandler(
@@ -54,7 +48,8 @@ func NewMessageHandler(
 	reliableClient reliableclient.Interface,
 	dispatcher dispatcher.MessageDispatcher,
 	certificateSync *certsync.Controller,
-	certificateRate *rate.Limiter) Handler {
+	certificateRate *rate.Limiter,
+	certificateAccess func(conn.ConnectionState, string) func() bool) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval: KeepaliveInterval,
 		SessionManager:    manager,
@@ -62,6 +57,7 @@ func NewMessageHandler(
 		reliableClient:    reliableClient,
 		certificateSync:   certificateSync,
 		certificateRate:   certificateRate,
+		certificateAccess: certificateAccess,
 	}
 
 	// init handler that process upstream message
@@ -80,9 +76,10 @@ type messageHandler struct {
 	MessageDispatcher dispatcher.MessageDispatcher
 
 	// reliableClient
-	reliableClient  reliableclient.Interface
-	certificateSync *certsync.Controller
-	certificateRate *rate.Limiter
+	reliableClient    reliableclient.Interface
+	certificateSync   *certsync.Controller
+	certificateRate   *rate.Limiter
+	certificateAccess func(conn.ConnectionState, string) func() bool
 
 	lifecycleMu sync.Mutex
 	lifecycles  map[string]*nodeLifecycle
@@ -94,7 +91,8 @@ type nodeLifecycle struct {
 }
 
 // lockNodeLifecycle serializes membership changes and event publication for one
-// node without blocking other nodes behind a slow event consumer.
+// node. A full EdgeController module channel can backpressure publication; do
+// not drop lifecycle messages, since connect also triggers legacy snapshots.
 func (mh *messageHandler) lockNodeLifecycle(nodeID string) func() {
 	mh.lifecycleMu.Lock()
 	if mh.lifecycles == nil {
@@ -144,8 +142,8 @@ func (mh *messageHandler) HandleMessage(container *mux.MessageContainer, writer 
 
 // HandleConnection is called by viaduct before starting the transport reader.
 func (mh *messageHandler) HandleConnection(connection conn.Connection) {
-	headers := connection.ConnectionState().Headers
-	nodeID, projectID := headers.Get("node_id"), headers.Get("project_id")
+	state := connection.ConnectionState()
+	nodeID, projectID := state.Headers.Get("node_id"), state.Headers.Get("project_id")
 	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
 
 	// A connection owns its queues in both modes; replacing it can never
@@ -155,6 +153,9 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	if mh.certificateSync != nil {
 		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate)
+		if mh.certificateAccess != nil {
+			nodeSession.SetCertificateEligibility(mh.certificateAccess(state, nodeID))
+		}
 	}
 
 	readFailed := make(chan struct{})
@@ -174,10 +175,10 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 		transport.OnReadTransportErr = onReadTransportErr
 	}
 
-	go mh.serveSession(nodeInfo, connection, nodeSession, readFailed)
+	go mh.serveSession(nodeInfo, nodeSession, readFailed)
 }
 
-func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, connection conn.Connection, nodeSession sessionmanager.NodeSession, readFailed <-chan struct{}) {
+func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, nodeSession sessionmanager.NodeSession, readFailed <-chan struct{}) {
 	nodeID := nodeInfo.NodeID
 	unlock := mh.lockNodeLifecycle(nodeID)
 	select {
@@ -187,28 +188,15 @@ func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, connection conn.
 		return
 	default:
 	}
-	if mh.SessionManager.ReachLimit() {
-		// Replacing an existing opt-in session does not consume another slot.
-		if _, replacing := mh.SessionManager.GetSession(nodeID); mh.certificateSync == nil || !replacing {
-			unlock()
-			klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
-			nodeSession.Terminating()
-			return
-		}
-	}
-
 	// Make the queues discoverable before publishing: the connect event can
 	// cause EdgeController to start dispatching snapshots for this node.
-	mh.SessionManager.AddSession(nodeSession)
-	if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
-		klog.Errorf("publish connect event for node %s, err %v", nodeID, err)
-		if mh.certificateSync == nil {
-			mh.SessionManager.DeleteSession(nodeSession)
-			unlock()
-			nodeSession.Terminating()
-			return
-		}
+	if !mh.SessionManager.AddSession(nodeSession) {
+		unlock()
+		klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
+		nodeSession.Terminating()
+		return
 	}
+	mh.MessageDispatcher.Publish(common.ConstructConnectMessage(nodeInfo, true))
 	unlock()
 
 	klog.Infof("edge node %s for project %s connected", nodeID, nodeInfo.ProjectID)
@@ -220,23 +208,6 @@ func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, connection conn.
 	unlock = mh.lockNodeLifecycle(nodeID)
 	defer unlock()
 	if mh.SessionManager.DeleteSession(nodeSession) {
-		mh.OnEdgeNodeDisconnect(nodeInfo, connection)
-	}
-}
-
-func (mh *messageHandler) OnEdgeNodeConnect(info *model.HubInfo, connection conn.Connection) error {
-	err := mh.MessageDispatcher.Publish(common.ConstructConnectMessage(info, true))
-	if err != nil {
-		common.NotifyEventQueueError(connection, info.NodeID)
-		return err
-	}
-
-	return nil
-}
-
-func (mh *messageHandler) OnEdgeNodeDisconnect(info *model.HubInfo, connection conn.Connection) {
-	err := mh.MessageDispatcher.Publish(common.ConstructConnectMessage(info, false))
-	if err != nil {
-		klog.Errorf("fail to publish node disconnect event for node %s, reason %s", info.NodeID, err.Error())
+		mh.MessageDispatcher.Publish(common.ConstructConnectMessage(nodeInfo, false))
 	}
 }

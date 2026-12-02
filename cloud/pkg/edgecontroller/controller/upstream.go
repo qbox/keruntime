@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"sort"
 	"strings"
@@ -124,7 +125,7 @@ type UpstreamController struct {
 	ruleStatusChan            chan model.Message
 	createLeaseChan           chan model.Message
 	queryLeaseChan            chan model.Message
-	reportNodeConnectionChan  chan model.Message
+	nodeConnectionShards      []chan nodeConnectionEvent
 
 	// lister
 	podLister       corelisters.PodLister
@@ -191,8 +192,8 @@ func (uc *UpstreamController) Start() error {
 	for i := 0; i < int(uc.config.Load.UpdateRuleStatusWorkers); i++ {
 		go uc.updateRuleStatus()
 	}
-	for i := 0; i < int(uc.config.Load.ReportNodeConnectionStatusWorks); i++ {
-		go uc.reportNodeConnectionStatus()
+	for _, shard := range uc.nodeConnectionShards {
+		go uc.reportNodeConnectionStatus(beehiveContext.GetContext(), shard)
 	}
 	return nil
 }
@@ -247,10 +248,8 @@ func (uc *UpstreamController) dispatchMessage() {
 				uc.queryNodeChan <- msg
 			case model.UpdateOperation:
 				uc.updateNodeChan <- msg
-			case common.NodeConnectOperation:
-				uc.reportNodeConnectionChan <- msg
-			case common.NodeDisConnectOperation:
-				uc.reportNodeConnectionChan <- msg
+			case common.NodeConnectOperation, common.NodeDisConnectOperation:
+				uc.enqueueNodeConnectionEvent(beehiveContext.GetContext(), msg)
 			default:
 				klog.Errorf("message: %s, operation type: %s unsupported", msg.GetID(), msg.GetOperation())
 			}
@@ -279,43 +278,88 @@ func (uc *UpstreamController) dispatchMessage() {
 	}
 }
 
-func (uc *UpstreamController) reportNodeConnectionStatus() {
+const nodeConnectionReportTimeout = 30 * time.Second
+
+type nodeConnectionEvent struct {
+	msg    model.Message
+	nodeID string
+}
+
+func newNodeConnectionShards(workers, buffer int) []chan nodeConnectionEvent {
+	if workers < 1 {
+		// A configured zero must not leave the upstream dispatcher waiting
+		// forever for a worker. Connect also triggers config/Secret snapshots.
+		workers = 1
+	}
+	shards := make([]chan nodeConnectionEvent, workers)
+	for i := range shards {
+		size := buffer / workers
+		if i < buffer%workers {
+			size++
+		}
+		shards[i] = make(chan nodeConnectionEvent, size)
+	}
+	return shards
+}
+
+func (uc *UpstreamController) enqueueNodeConnectionEvent(ctx context.Context, msg model.Message) {
+	nodeID, err := messagelayer.GetNodeID(msg)
+	if err != nil {
+		klog.Errorf("get node id from message failed: %v", err)
+		return
+	}
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(nodeID))
+	shard := uc.nodeConnectionShards[hash.Sum32()%uint32(len(uc.nodeConnectionShards))]
+	// The single upstream dispatcher enqueues in receive order. Each node
+	// always uses the same FIFO/worker, so its next POST waits for the
+	// previous attempt to finish. A full shard applies backpressure rather
+	// than dropping connect events (which also trigger legacy snapshots).
+	select {
+	case shard <- nodeConnectionEvent{msg: msg, nodeID: nodeID}:
+	case <-ctx.Done():
+	}
+}
+
+func (uc *UpstreamController) reportNodeConnectionStatus(ctx context.Context, shard <-chan nodeConnectionEvent) {
 	for {
 		select {
-		case <-beehiveContext.Done():
-			klog.Warning("stop reportNodeConnectionStatus")
+		case <-ctx.Done():
 			return
-		case msg := <-uc.reportNodeConnectionChan:
-			content, err := msg.GetContentData()
-			if err != nil {
-				klog.Errorf("get message content data failed: %v", err)
-				continue
-			}
-			nodeId, err := messagelayer.GetNodeID(msg)
-			if err != nil {
-				klog.Errorf("get node id from message failed:%v", err)
-				continue
-			}
-			req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", nodeId)
-			if err != nil {
-				klog.Errorf("build node connection status report http request failed: %v", err)
-				continue
-			}
-			req.Header.Add("Connection", "Close")
-
-			resp, err := httpUtils.SendRequest(req, uc.httpClient)
-			if err != nil {
-				klog.Errorf("send node connection status report http request failed: %v", err)
-				continue
-			}
-			if resp.StatusCode == http.StatusOK {
-				klog.Info("report node connection status successfully!")
-			}
-			resp.Body.Close()
-
-			uc.syncConfigToEdge(content, nodeId)
+		case event := <-shard:
+			uc.reportNodeConnectionEvent(ctx, event)
 		}
 	}
+}
+
+func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, event nodeConnectionEvent) {
+	content, err := event.msg.GetContentData()
+	if err != nil {
+		klog.Errorf("get message content data failed: %v", err)
+		return
+	}
+	req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", event.nodeID)
+	if err != nil {
+		klog.Errorf("build node connection status report http request failed: %v", err)
+		return
+	}
+	req.Header.Add("Connection", "Close")
+
+	// The shared HTTP helper only sets a dial and response-header timeout,
+	// not an end-to-end deadline (e.g. the TLS handshake can stall).
+	requestCtx, cancel := context.WithTimeout(ctx, nodeConnectionReportTimeout)
+	defer cancel()
+	resp, err := httpUtils.SendRequest(req.WithContext(requestCtx), uc.httpClient)
+	if err != nil {
+		klog.Errorf("send node connection status report http request failed: %v", err)
+		return
+	}
+	if resp.StatusCode == http.StatusOK {
+		klog.Info("report node connection status successfully!")
+	}
+	resp.Body.Close()
+
+	uc.syncConfigToEdge(content, event.nodeID)
 }
 
 func (uc *UpstreamController) syncConfigToEdge(content []byte, nodeId string) {
@@ -1574,6 +1618,6 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 	uc.createLeaseChan = make(chan model.Message, config.Buffer.CreateLease)
 	uc.queryLeaseChan = make(chan model.Message, config.Buffer.QueryLease)
 	uc.ruleStatusChan = make(chan model.Message, config.Buffer.UpdateNodeStatus)
-	uc.reportNodeConnectionChan = make(chan model.Message, config.Buffer.ReportNode)
+	uc.nodeConnectionShards = newNodeConnectionShards(int(config.Load.ReportNodeConnectionStatusWorks), int(config.Buffer.ReportNode))
 	return uc, nil
 }

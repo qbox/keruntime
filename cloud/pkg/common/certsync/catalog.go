@@ -43,6 +43,14 @@ type sourceKey struct {
 	namespace, name string
 }
 
+func (k sourceKey) less(other sourceKey) bool {
+	return k.namespace < other.namespace || (k.namespace == other.namespace && k.name < other.name)
+}
+
+func (k sourceKey) id() SourceID {
+	return SourceID{Namespace: k.namespace, Name: k.name}
+}
+
 // route contains only the information needed to replay a deletion. A route
 // is independent of the Secret's UID, resource version and certificate data.
 type route struct {

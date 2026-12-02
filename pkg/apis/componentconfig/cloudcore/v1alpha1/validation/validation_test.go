@@ -60,6 +60,14 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 		{"missing allowlist", "domainCertificateSyncSourceNamespaces", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncSourceNamespaces = nil }},
 		{"invalid catalog", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncNamespace = "Bad_Namespace" }},
 		{"disabled CloudHub", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.Enable = false }},
+		{"QUIC enabled", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { q := *c.Quic; q.Enable = true; c.Quic = &q }},
+		{"WebSocket disabled", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { w := *c.WebSocket; w.Enable = false; c.WebSocket = &w }},
+		{"legacy QUIC unchanged", "", func(c *v1alpha1.CloudHub) {
+			c.DomainCertificateSyncNamespace = ""
+			q := *c.Quic
+			q.Enable = true
+			c.Quic = &q
+		}},
 		{"tiny route limit", "domainCertificateSyncMaxRoutes", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncMaxRoutes = 31 }},
 		{"negative delivery rate", "domainCertificateSyncMessagesPerSecond", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncMessagesPerSecond = -1 }},
 	} {

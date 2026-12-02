@@ -17,6 +17,7 @@ limitations under the License.
 package sessionmanager
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -90,6 +91,37 @@ func TestReplacedSessionCannotRemoveCurrentOwner(t *testing.T) {
 	}
 	if !manager.DeleteSession(current) || manager.NodeNumber != 0 {
 		t.Fatal("failed to remove the current connection")
+	}
+}
+
+type limitTestSession struct {
+	NodeSession
+	id string
+}
+
+func (s *limitTestSession) GetNodeID() string { return s.id }
+
+func TestConcurrentAdmissionsRespectNodeLimit(t *testing.T) {
+	const contenders = 32
+	manager := NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules)
+	manager.NodeLimit = 1
+	start := make(chan struct{})
+	results := make(chan bool, contenders)
+	for i := 0; i < contenders; i++ {
+		go func(i int) {
+			<-start
+			results <- manager.AddSession(&limitTestSession{id: fmt.Sprintf("node-%d", i)})
+		}(i)
+	}
+	close(start)
+	admitted := 0
+	for i := 0; i < contenders; i++ {
+		if <-results {
+			admitted++
+		}
+	}
+	if admitted != 1 || manager.NodeNumber != 1 {
+		t.Fatalf("admitted=%d, counted=%d; want one session", admitted, manager.NodeNumber)
 	}
 }
 

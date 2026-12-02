@@ -22,6 +22,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
+	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
 var DoneTLSTunnelCerts = make(chan bool, 1)
@@ -51,9 +52,15 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 
 	var certificateSync *certsync.Controller
 	var certificateRate *rate.Limiter
+	var access func(conn.ConnectionState, string) func() bool
 	monitor.DomainCertificateCatalogHealthy.Set(-1)
 	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
-		secrets := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Secrets()
+		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
+		secrets, nodes := core.Secrets(), core.Nodes()
+		nodeLister, nodesSynced := nodes.Lister(), nodes.Informer().HasSynced
+		access = func(state conn.ConnectionState, nodeID string) func() bool {
+			return certificateAccess(nodeLister, nodesSynced, hubconfig.Config.Ca, state, nodeID)
+		}
 		routeLimit, perSecond, burst := modules.CloudHub.DomainCertificateSyncMaxRoutes, modules.CloudHub.DomainCertificateSyncMessagesPerSecond, modules.CloudHub.DomainCertificateSyncBurst
 		if routeLimit == 0 {
 			routeLimit = 10000
@@ -79,7 +86,7 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, access)
 
 	ch := &cloudHub{
 		enable:          modules.CloudHub.Enable,
