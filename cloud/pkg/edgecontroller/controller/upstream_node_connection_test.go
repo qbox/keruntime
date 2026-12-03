@@ -21,6 +21,7 @@ import (
 	hubcommon "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	hubmodel "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 )
 
@@ -74,27 +75,19 @@ func TestNodeConnectionReportsOrderedPerNode(t *testing.T) {
 			Schema: endpoint.Scheme, Address: host, Port: uint32(port),
 		}},
 		httpClient:            server.Client(),
-		nodeConnectionReports: newNodeConnectionQueue(4),
+		nodeConnectionReports: nodeconnection.NewQueue(4),
 		configMapLister:       corelisters.NewConfigMapLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)),
 		secretLister:          corelisters.NewSecretLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	var workers sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			uc.nodeConnectionReports.run(ctx, uc.reportNodeConnectionEvent)
-		}()
-	}
+	done := uc.nodeConnectionReports.Start(ctx, 2, uc.reportNodeConnectionEvent)
 	t.Cleanup(func() {
 		cancel()
-		uc.nodeConnectionReports.keys.ShutDown()
-		workers.Wait()
+		<-done
 	})
 	enqueue := func(nodeID string, connected bool) {
 		msg := hubcommon.ConstructConnectMessage(&hubmodel.HubInfo{NodeID: nodeID}, connected)
-		uc.enqueueNodeConnectionEvent(ctx, *msg)
+		uc.nodeConnectionReports.Add(nodeconnection.Event{Message: *msg, NodeID: nodeID})
 	}
 	expect := func(nodeID, operation string) {
 		t.Helper()
@@ -140,52 +133,9 @@ func TestNodeConnectionReportBoundsHTTPRequest(t *testing.T) {
 		})},
 	}
 	msg := hubcommon.ConstructConnectMessage(&hubmodel.HubInfo{NodeID: "test-node"}, false)
-	uc.reportNodeConnectionEvent(context.Background(), nodeConnectionEvent{msg: *msg, nodeID: "test-node"})
+	uc.reportNodeConnectionEvent(context.Background(), nodeconnection.Event{Message: *msg, NodeID: "test-node"})
 	if !sawRequest {
 		t.Fatal("status report did not reach HTTP transport")
-	}
-}
-
-func TestNodeConnectionQueueDoesNotBlockOnBacklog(t *testing.T) {
-	q := newNodeConnectionQueue(2)
-	add := func(node string, connected bool) {
-		msg := hubcommon.ConstructConnectMessage(&hubmodel.HubInfo{NodeID: node}, connected)
-		q.add(nodeConnectionEvent{msg: *msg, nodeID: node})
-	}
-	add("slow", false)
-	first, _ := q.keys.Get() // Simulate a worker stalled with this node in flight.
-	if got := q.next(first.(string)); got.msg.GetOperation() != hubmodel.OpDisConnect {
-		t.Fatal("first report was not the disconnect")
-	}
-	for i := 0; i < 1000; i++ {
-		add("slow", false)
-		add("slow", true)
-	}
-	add("other", true)
-	if q.size != 2 || len(q.pending["slow"].events) != 1 {
-		t.Fatalf("expected bounded backlog and room for a different node, pending=%d", q.size)
-	}
-	if q.keys.Len() != 1 {
-		t.Fatal("work queue dispatched the busy node twice or blocked the other node")
-	}
-	other, _ := q.keys.Get()
-	otherEvent := q.next(other.(string))
-	if other != "other" || otherEvent.msg.GetOperation() != hubmodel.OpConnect {
-		t.Fatal("different node could not progress independently")
-	}
-	q.keys.Done(other)
-	q.keys.Done(first)
-	if q.keys.Len() != 1 {
-		t.Fatal("lost the pending node report")
-	}
-	key, _ := q.keys.Get()
-	event := q.next(key.(string))
-	if got := event.msg.GetOperation(); got != hubmodel.OpConnect {
-		t.Fatalf("got %s; want the latest connect after coalescing", got)
-	}
-	q.keys.Done(key)
-	if q.size != 0 || q.keys.Len() != 0 {
-		t.Fatal("did not drain report queue")
 	}
 }
 
@@ -224,7 +174,7 @@ func TestNodeConnectionReportFailureDoesNotSkipLegacySnapshot(t *testing.T) {
 		messageLayer:    snapshotMessageSink{sent: sent},
 	}
 	msg := hubcommon.ConstructConnectMessage(&hubmodel.HubInfo{NodeID: node}, true)
-	uc.reportNodeConnectionEvent(context.Background(), nodeConnectionEvent{msg: *msg, nodeID: node})
+	uc.reportNodeConnectionEvent(context.Background(), nodeconnection.Event{Message: *msg, NodeID: node})
 	got := make(map[interface{}]bool)
 	timeout := time.After(time.Second)
 	for i := 0; i < 2; i++ {

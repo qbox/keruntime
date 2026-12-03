@@ -1,4 +1,5 @@
-package controller
+// Package nodeconnection queues CloudHub lifecycle events for EdgeController.
+package nodeconnection
 
 import (
 	"context"
@@ -9,35 +10,40 @@ import (
 	"github.com/kubeedge/beehive/pkg/core/model"
 )
 
-type nodeConnectionEvent struct {
-	msg    model.Message
-	nodeID string
+type Event struct {
+	Message model.Message
+	NodeID  string
 }
 
 type pendingNodeReports struct {
-	events     []nodeConnectionEvent
+	events     []Event
 	coalescing bool
 }
 
-// nodeConnectionQueue keeps per-node FIFO without making the upstream
+// Queue keeps per-node FIFO without making the upstream
 // dispatcher wait for HTTP. Beyond the shared backlog budget it coalesces
 // unstarted events for a node to the latest state. A node may always enqueue
 // its first pending event, even if other nodes filled the shared budget.
-type nodeConnectionQueue struct {
+type Queue struct {
 	keys           workqueue.Interface
 	mu             sync.Mutex
 	pending        map[string]pendingNodeReports
 	size, capacity int
+	closed         bool
 }
 
-func newNodeConnectionQueue(capacity int) *nodeConnectionQueue {
-	return &nodeConnectionQueue{keys: workqueue.New(), pending: make(map[string]pendingNodeReports), capacity: capacity}
+func NewQueue(capacity int) *Queue {
+	return &Queue{keys: workqueue.New(), pending: make(map[string]pendingNodeReports), capacity: capacity}
 }
 
-func (q *nodeConnectionQueue) add(event nodeConnectionEvent) {
+// Add enqueues a lifecycle event without waiting for any consumer.
+func (q *Queue) Add(event Event) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	pending := q.pending[event.nodeID]
+	if q.closed {
+		return
+	}
+	pending := q.pending[event.NodeID]
 	if n := len(pending.events); n > 0 {
 		if pending.coalescing {
 			pending.events[0] = event
@@ -47,18 +53,18 @@ func (q *nodeConnectionQueue) add(event nodeConnectionEvent) {
 			// Collapse the backlog for this node and keep coalescing
 			// until the worker takes the latest event.
 			q.size -= n - 1
-			q.pending[event.nodeID] = pendingNodeReports{events: []nodeConnectionEvent{event}, coalescing: true}
+			q.pending[event.NodeID] = pendingNodeReports{events: []Event{event}, coalescing: true}
 			return
 		}
 	} else {
-		q.keys.Add(event.nodeID)
+		q.keys.Add(event.NodeID)
 	}
 	pending.events = append(pending.events, event)
-	q.pending[event.nodeID] = pending
+	q.pending[event.NodeID] = pending
 	q.size++
 }
 
-func (q *nodeConnectionQueue) next(node string) nodeConnectionEvent {
+func (q *Queue) next(node string) Event {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	pending := q.pending[node]
@@ -67,7 +73,7 @@ func (q *nodeConnectionQueue) next(node string) nodeConnectionEvent {
 	if len(pending.events) == 1 {
 		delete(q.pending, node)
 	} else {
-		pending.events[0] = nodeConnectionEvent{}
+		pending.events[0] = Event{}
 		pending.events = pending.events[1:]
 		q.pending[node] = pending
 		q.keys.Add(node) // A worker cannot take this key until Done.
@@ -75,20 +81,33 @@ func (q *nodeConnectionQueue) next(node string) nodeConnectionEvent {
 	return event
 }
 
-func (q *nodeConnectionQueue) start(ctx context.Context, workers int, report func(context.Context, nodeConnectionEvent)) {
+// Start begins reporting. The returned channel closes after shutdown.
+func (q *Queue) Start(ctx context.Context, workers int, report func(context.Context, Event)) <-chan struct{} {
 	if workers < 1 {
 		workers = 1 // Connect events also trigger legacy snapshots.
 	}
+	var active sync.WaitGroup
+	active.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer active.Done()
+			q.run(ctx, report)
+		}()
+	}
+	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
 		q.keys.ShutDown()
+		active.Wait()
+		close(done)
 	}()
-	for i := 0; i < workers; i++ {
-		go q.run(ctx, report)
-	}
+	return done
 }
 
-func (q *nodeConnectionQueue) run(ctx context.Context, report func(context.Context, nodeConnectionEvent)) {
+func (q *Queue) run(ctx context.Context, report func(context.Context, Event)) {
 	for ctx.Err() == nil {
 		item, shutdown := q.keys.Get()
 		if shutdown {

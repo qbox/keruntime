@@ -75,7 +75,6 @@ type MessageDispatcher interface {
 	DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo)
 
 	// Publish sends the given message to the module selected by its source.
-	Publish(msg *beehivemodel.Message)
 }
 
 type messageDispatcher struct {
@@ -475,12 +474,6 @@ func (md *messageDispatcher) Publish(msg *beehivemodel.Message) {
 		beehivecontext.Send(modules.DynamicControllerModuleName, *msg)
 	case msg.GetSource() == model.ResTwin:
 		beehivecontext.SendToGroup(modules.DeviceControllerModuleGroup, *msg)
-	case msg.GetSource() == model.SrcCloudHub && (msg.GetOperation() == model.OpConnect || msg.GetOperation() == model.OpDisConnect):
-		// The handler serializes publication for a node. Send directly to
-		// EdgeController's FIFO, then its report worker shard preserves that
-		// node's order. SendToGroup starts one goroutine per delivery and
-		// would reorder the events before they reach EdgeController.
-		beehivecontext.Send(modules.EdgeControllerModuleName, *msg)
 	default:
 		beehivecontext.SendToGroup(modules.EdgeControllerGroupName, *msg)
 	}

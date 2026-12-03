@@ -57,6 +57,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/devicecontroller/controller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/types"
@@ -124,7 +125,7 @@ type UpstreamController struct {
 	ruleStatusChan            chan model.Message
 	createLeaseChan           chan model.Message
 	queryLeaseChan            chan model.Message
-	nodeConnectionReports     *nodeConnectionQueue
+	nodeConnectionReports     *nodeconnection.Queue
 
 	// lister
 	podLister       corelisters.PodLister
@@ -191,7 +192,7 @@ func (uc *UpstreamController) Start() error {
 	for i := 0; i < int(uc.config.Load.UpdateRuleStatusWorkers); i++ {
 		go uc.updateRuleStatus()
 	}
-	uc.nodeConnectionReports.start(beehiveContext.GetContext(), int(uc.config.Load.ReportNodeConnectionStatusWorks), uc.reportNodeConnectionEvent)
+	uc.nodeConnectionReports.Start(beehiveContext.GetContext(), int(uc.config.Load.ReportNodeConnectionStatusWorks), uc.reportNodeConnectionEvent)
 	return nil
 }
 
@@ -245,8 +246,6 @@ func (uc *UpstreamController) dispatchMessage() {
 				uc.queryNodeChan <- msg
 			case model.UpdateOperation:
 				uc.updateNodeChan <- msg
-			case common.NodeConnectOperation, common.NodeDisConnectOperation:
-				uc.enqueueNodeConnectionEvent(beehiveContext.GetContext(), msg)
 			default:
 				klog.Errorf("message: %s, operation type: %s unsupported", msg.GetID(), msg.GetOperation())
 			}
@@ -277,32 +276,20 @@ func (uc *UpstreamController) dispatchMessage() {
 
 const nodeConnectionReportTimeout = 30 * time.Second
 
-func (uc *UpstreamController) enqueueNodeConnectionEvent(ctx context.Context, msg model.Message) {
-	if ctx.Err() != nil {
-		return
-	}
-	nodeID, err := messagelayer.GetNodeID(msg)
-	if err != nil {
-		klog.Errorf("get node id from message failed: %v", err)
-		return
-	}
-	uc.nodeConnectionReports.add(nodeConnectionEvent{msg: msg, nodeID: nodeID})
-}
-
-func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, event nodeConnectionEvent) {
+func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, event nodeconnection.Event) {
 	// The legacy snapshot is local and must not depend on status HTTP
 	// succeeding (or wait for the reporting deadline to expire).
-	if event.msg.GetOperation() == common.NodeConnectOperation {
-		go func() { uc.dispatchConfigMapList(event.nodeID, uc.queryConfigMapList("")) }()
-		go func() { uc.dispatchSecretList(event.nodeID, uc.querySecretList("")) }()
+	if event.Message.GetOperation() == common.NodeConnectOperation {
+		go func() { uc.dispatchConfigMapList(event.NodeID, uc.queryConfigMapList("")) }()
+		go func() { uc.dispatchSecretList(event.NodeID, uc.querySecretList("")) }()
 	}
 
-	content, err := event.msg.GetContentData()
+	content, err := event.Message.GetContentData()
 	if err != nil {
 		klog.Errorf("get message content data failed: %v", err)
 		return
 	}
-	req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", event.nodeID)
+	req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", event.NodeID)
 	if err != nil {
 		klog.Errorf("build node connection status report http request failed: %v", err)
 		return
@@ -1529,7 +1516,7 @@ func (uc *UpstreamController) getNodeConnectionReportUrl() string {
 }
 
 // NewUpstreamController create UpstreamController from config
-func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.SharedInformerFactory) (*UpstreamController, error) {
+func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.SharedInformerFactory, nodeConnections *nodeconnection.Queue) (*UpstreamController, error) {
 	uc := &UpstreamController{
 		kubeClient:   client.GetKubeClient(),
 		httpClient:   httpUtils.NewHTTPClient(),
@@ -1560,6 +1547,6 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 	uc.createLeaseChan = make(chan model.Message, config.Buffer.CreateLease)
 	uc.queryLeaseChan = make(chan model.Message, config.Buffer.QueryLease)
 	uc.ruleStatusChan = make(chan model.Message, config.Buffer.UpdateNodeStatus)
-	uc.nodeConnectionReports = newNodeConnectionQueue(int(config.Buffer.ReportNode))
+	uc.nodeConnectionReports = nodeConnections
 	return uc, nil
 }

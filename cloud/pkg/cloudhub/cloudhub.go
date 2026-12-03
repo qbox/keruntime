@@ -21,6 +21,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -39,7 +40,7 @@ type cloudHub struct {
 
 var _ core.Module = (*cloudHub)(nil)
 
-func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
+func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue) *cloudHub {
 	crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
 	// declare used informer
 	clusterObjectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
@@ -87,9 +88,13 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 		// Background repair uses at most 5% of the steady-state replica budget.
 		certificateRepairRate = rate.NewLimiter(rate.Limit(perSecond)/20, 1)
 	}
+	var enqueueNodeConnection func(nodeconnection.Event)
+	if nodeConnections != nil {
+		enqueueNodeConnection = nodeConnections.Add
+	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection)
 
 	ch := &cloudHub{
 		enable:          modules.CloudHub.Enable,
@@ -105,9 +110,9 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 	return ch
 }
 
-func Register(modules *v1alpha1.Modules) {
+func Register(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue) {
 	hubconfig.InitConfigure(modules.CloudHub, modules.CloudIdentity.ID)
-	core.Register(newCloudHub(modules))
+	core.Register(newCloudHub(modules, nodeConnections))
 }
 
 func (ch *cloudHub) Name() string {

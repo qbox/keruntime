@@ -6,6 +6,7 @@ import (
 	"github.com/kubeedge/beehive/pkg/core"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/controller"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 )
@@ -19,13 +20,13 @@ type EdgeController struct {
 
 var _ core.Module = (*EdgeController)(nil)
 
-func newEdgeController(config *v1alpha1.EdgeController) *EdgeController {
+func newEdgeController(config *v1alpha1.EdgeController, nodeConnections *nodeconnection.Queue) *EdgeController {
 	ec := &EdgeController{config: *config}
 	if !ec.Enable() {
 		return ec
 	}
 	var err error
-	ec.upstream, err = controller.NewUpstreamController(config, informers.GetInformersManager().GetKubeInformerFactory())
+	ec.upstream, err = controller.NewUpstreamController(config, informers.GetInformersManager().GetKubeInformerFactory(), nodeConnections)
 	if err != nil {
 		klog.Exitf("new upstream controller failed with error: %s", err)
 	}
@@ -37,8 +38,8 @@ func newEdgeController(config *v1alpha1.EdgeController) *EdgeController {
 	return ec
 }
 
-func Register(ec *v1alpha1.EdgeController) {
-	core.Register(newEdgeController(ec))
+func Register(ec *v1alpha1.EdgeController, nodeConnections *nodeconnection.Queue) {
+	core.Register(newEdgeController(ec, nodeConnections))
 }
 
 // Name of controller

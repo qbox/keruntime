@@ -260,8 +260,8 @@ func testCatalogCAS(t *testing.T, sourceChanged, quota bool) {
 	case quota:
 		visit(t, updated, "node-a", before.Revision(), "delete cert/app/first", "delete cert/app/"+other[1].Domain)
 	case sourceChanged:
-		visit(t, updated, "node-a", before.Revision(), "delete cert/app/first", "update cert/app/"+other[1].Domain)
+		visit(t, updated, "node-a", before.Revision(), "legacy-delete cert/app/first", "update cert/app/"+other[1].Domain)
 	default:
-		visit(t, updated, "node-a", before.Revision(), "delete cert/app/first", "delete cert/app/"+other[1].Domain, "update cert/app/"+other[0].Domain)
+		visit(t, updated, "node-a", before.Revision(), "legacy-delete cert/app/first", "legacy-delete cert/app/"+other[1].Domain, "update cert/app/"+other[0].Domain)
 	}
 }

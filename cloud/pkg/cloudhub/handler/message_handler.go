@@ -29,6 +29,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	reliableclient "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -50,7 +51,8 @@ func NewMessageHandler(
 	dispatcher dispatcher.MessageDispatcher,
 	certificateSync *certsync.Controller,
 	certificateRate, certificateRepairRate *rate.Limiter,
-	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess) Handler {
+	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
+	enqueueNodeConnection func(nodeconnection.Event)) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -60,6 +62,7 @@ func NewMessageHandler(
 		certificateRate:       certificateRate,
 		certificateRepairRate: certificateRepairRate,
 		certificateAccess:     certificateAccess,
+		enqueueNodeConnection: enqueueNodeConnection,
 	}
 
 	// init handler that process upstream message
@@ -83,6 +86,8 @@ type messageHandler struct {
 	certificateRate, certificateRepairRate *rate.Limiter
 	certificateAccess                      func(conn.ConnectionState, string) session.CertificateAccess
 
+	enqueueNodeConnection func(nodeconnection.Event)
+
 	lifecycleMu sync.Mutex
 	lifecycles  map[string]*nodeLifecycle
 }
@@ -93,8 +98,8 @@ type nodeLifecycle struct {
 }
 
 // lockNodeLifecycle serializes membership changes and event publication for one
-// node. A full EdgeController module channel can backpressure publication; do
-// not drop lifecycle messages, since connect also triggers legacy snapshots.
+// node. Publication uses a dedicated queue and does not wait for the
+// EdgeController dispatcher or HTTP reporting.
 func (mh *messageHandler) lockNodeLifecycle(nodeID string) func() {
 	mh.lifecycleMu.Lock()
 	if mh.lifecycles == nil {
@@ -209,7 +214,7 @@ func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, nodeSession sess
 		nodeSession.Terminating()
 		return
 	}
-	mh.MessageDispatcher.Publish(common.ConstructConnectMessage(nodeInfo, true))
+	mh.reportNodeConnection(nodeInfo, true)
 	unlock()
 
 	klog.Infof("edge node %s for project %s connected", nodeID, nodeInfo.ProjectID)
@@ -221,6 +226,12 @@ func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, nodeSession sess
 	unlock = mh.lockNodeLifecycle(nodeID)
 	defer unlock()
 	if mh.SessionManager.DeleteSession(nodeSession) {
-		mh.MessageDispatcher.Publish(common.ConstructConnectMessage(nodeInfo, false))
+		mh.reportNodeConnection(nodeInfo, false)
+	}
+}
+
+func (mh *messageHandler) reportNodeConnection(info *model.HubInfo, connected bool) {
+	if mh.enqueueNodeConnection != nil {
+		mh.enqueueNodeConnection(nodeconnection.Event{NodeID: info.NodeID, Message: *common.ConstructConnectMessage(info, connected)})
 	}
 }

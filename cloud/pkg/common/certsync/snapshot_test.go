@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -212,8 +214,8 @@ func TestTransportDirectedUpdateRequiresNodeBinding(t *testing.T) {
 			var got []string
 			err := plan.DeliverNodeSource(tc.node, source, tc.bound, func(msg *beehivemodel.Message) error {
 				if msg.GetOperation() == beehivemodel.DeleteOperation {
-					if body, ok := msg.GetContent().(*corev1.Secret); !ok || len(body.Data) != 0 {
-						t.Fatal("revocation carried Secret data")
+					if body, ok := msg.GetContent().(*corev1.Secret); !ok || len(body.Data) != 0 || body.Kind != "" || body.APIVersion != "" {
+						t.Fatal("retired-suffix delete must carry no data or kind when the source still applies")
 					}
 				}
 				got = append(got, msg.GetOperation()+" "+msg.GetResource())
@@ -223,5 +225,27 @@ func TestTransportDirectedUpdateRequiresNodeBinding(t *testing.T) {
 				t.Fatalf("delivery = %v, %v; want %v, %v", got, err, tc.want, tc.wantErr)
 			}
 		})
+	}
+
+	// A node may lose readiness after the historical suffix was deleted,
+	// even on a bound session. That earlier wire message must not delete
+	// the shared namespace/name row.
+	held := errors.New("node is NotReady")
+	if err := plan.DeliverNodeSource(node, source, true, func(msg *beehivemodel.Message) error {
+		if msg.GetOperation() == beehivemodel.UpdateOperation {
+			return held
+		}
+		data, err := msg.GetContentData()
+		if err != nil {
+			return err
+		}
+		// MetaServer's SQLite imitator uses this decoder. The legacy
+		// store deletes by the message resource and doesn't require kind.
+		if _, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, new(unstructured.Unstructured)); !runtime.IsMissingKind(err) {
+			t.Fatalf("meta_v2 would accept the old suffix deletion: %v", err)
+		}
+		return nil
+	}); !errors.Is(err, held) {
+		t.Fatalf("expected gated update, got %v", err)
 	}
 }

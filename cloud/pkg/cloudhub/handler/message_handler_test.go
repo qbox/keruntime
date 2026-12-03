@@ -17,6 +17,7 @@ limitations under the License.
 package handler
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -33,9 +34,9 @@ import (
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
-	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/viaduct/pkg/api"
@@ -46,20 +47,11 @@ import (
 
 const testNode = "test-edge"
 
-type lifecycleDispatcher struct {
-	dispatcher.MessageDispatcher
-	publish func(string)
-}
-
-func (d lifecycleDispatcher) Publish(msg *beehivemodel.Message) {
-	d.publish(msg.GetOperation())
-}
-
 func newTestHandler(certificateSync bool, publish func(string)) *messageHandler {
 	mh := &messageHandler{
-		KeepaliveInterval: 60,
-		SessionManager:    sessionmanager.NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules),
-		MessageDispatcher: lifecycleDispatcher{publish: publish},
+		KeepaliveInterval:     60,
+		SessionManager:        sessionmanager.NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules),
+		enqueueNodeConnection: func(event nodeconnection.Event) { publish(event.Message.GetOperation()) },
 	}
 	if certificateSync {
 		mh.certificateSync = &certsync.Controller{}
@@ -170,6 +162,49 @@ func TestReadFailureOrdersLifecyclePublication(t *testing.T) {
 	expectEvent(t, events, model.OpDisConnect)
 	if _, exists := mh.SessionManager.GetSession(testNode); exists {
 		t.Fatal("stale session remains after its transport failed")
+	}
+}
+
+func TestLifecycleQueueDoesNotDelaySessionReplacement(t *testing.T) {
+	mh := newTestHandler(false, nil)
+	q := nodeconnection.NewQueue(1)
+	mh.enqueueNodeConnection = q.Add
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := q.Start(ctx, 1, func(ctx context.Context, event nodeconnection.Event) {
+		if event.Message.GetOperation() != model.OpConnect {
+			return
+		}
+		close(started)
+		<-ctx.Done() // Simulate reporting that cannot keep up with admission.
+	})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	_, startOld, _ := dialTestWS(t, mh, testNode)
+	startOld()
+	waitSignal(t, started)
+	old, ok := mh.SessionManager.GetSession(testNode)
+	if !ok {
+		t.Fatal("first session not registered")
+	}
+
+	_, startNew, _ := dialTestWS(t, mh, testNode)
+	startNew()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(5 * time.Second)
+	for {
+		if latest, ok := mh.SessionManager.GetSession(testNode); ok && latest != old &&
+			old.GetNodeMessagePool().AckMessageQueue.ShuttingDown() {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal("blocked reporting delayed replacement")
+		}
 	}
 }
 

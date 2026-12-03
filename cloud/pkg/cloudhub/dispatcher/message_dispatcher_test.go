@@ -20,20 +20,15 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/golang/mock/gomock"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
-	beehivecommon "github.com/kubeedge/beehive/pkg/common"
-	beehivecontext "github.com/kubeedge/beehive/pkg/core/context"
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
-	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	tf "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/testing"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
-	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	v1a "github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/apis/reliablesyncs/v1alpha1"
@@ -405,38 +400,4 @@ func TestDownstreamUsesOnlyCurrentLocalSessionPool(t *testing.T) {
 	replacement.Terminating()
 	send() // A disconnect cannot leave an unowned pool behind.
 	checkLen(replacement, 1)
-}
-
-func TestPublishDeliversLifecycleEventsToEdgeControllerInOrder(t *testing.T) {
-	beehivecontext.InitContext([]string{beehivecommon.MsgCtxTypeChannel})
-	beehivecontext.AddModule(&beehivecommon.ModuleInfo{
-		ModuleName: modules.EdgeControllerModuleName,
-		ModuleType: beehivecommon.MsgCtxTypeChannel,
-	})
-	t.Cleanup(func() { beehivecontext.Cleanup(modules.EdgeControllerModuleName) })
-
-	// No group is registered: lifecycle messages must target the controller's
-	// FIFO directly, not the asynchronous group fan-out.
-	md := &messageDispatcher{}
-	info := &model.HubInfo{NodeID: tf.TestNodeID}
-	md.Publish(common.ConstructConnectMessage(info, true))
-	md.Publish(common.ConstructConnectMessage(info, false))
-
-	ops := make(chan string, 2)
-	go func() {
-		for i := 0; i < 2; i++ {
-			msg, _ := beehivecontext.Receive(modules.EdgeControllerModuleName)
-			ops <- msg.GetOperation()
-		}
-	}()
-	for _, want := range []string{model.OpConnect, model.OpDisConnect} {
-		select {
-		case got := <-ops:
-			if got != want {
-				t.Fatalf("received operation %q, want %q", got, want)
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("timed out waiting for operation %q", want)
-		}
-	}
 }

@@ -45,6 +45,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/devicecontroller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/dynamiccontroller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller"
@@ -155,8 +156,12 @@ kubernetes controller which manages devices so that the device metadata/status d
 
 // registerModules register all the modules started in cloudcore
 func registerModules(c *v1alpha1.CloudCoreConfig) {
-	cloudhub.Register(c.Modules)
-	edgecontroller.Register(c.Modules.EdgeController)
+	var nodeConnections *nodeconnection.Queue
+	if edge := c.Modules.EdgeController; edge.Enable {
+		nodeConnections = nodeconnection.NewQueue(int(edge.Buffer.ReportNode))
+	}
+	cloudhub.Register(c.Modules, nodeConnections)
+	edgecontroller.Register(c.Modules.EdgeController, nodeConnections)
 	devicecontroller.Register(c.Modules.DeviceController)
 	nodeupgradejobcontroller.Register(c.Modules.NodeUpgradeJobController)
 	synccontroller.Register(c.Modules.SyncController)

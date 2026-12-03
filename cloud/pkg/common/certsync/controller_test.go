@@ -115,11 +115,32 @@ func revise(t *testing.T, client *fake.Clientset, store cache.Store, s *corev1.S
 	}
 }
 
+// visitMutableSecrets is a test adapter over the production transport path.
+// Decode update bodies to verify them without relying on shared mutable data.
+func visitMutableSecrets(s *Snapshot, node string, since uint64, send func(*beehivemodel.Message) error) error {
+	return s.VisitNodeSources(node, since, s.Revision(), SourceID{}, func(id SourceID) error {
+		return s.DeliverNodeSource(node, id, true, func(msg *beehivemodel.Message) error {
+			if msg.GetOperation() == beehivemodel.UpdateOperation {
+				body, err := msg.GetContentData()
+				if err != nil {
+					return err
+				}
+				var secret corev1.Secret
+				if err := json.Unmarshal(body, &secret); err != nil {
+					return err
+				}
+				msg.FillBody(&secret)
+			}
+			return send(msg)
+		})
+	})
+}
+
 func visit(t *testing.T, s *Snapshot, node string, since uint64, want ...string) []*beehivemodel.Message {
 	t.Helper()
 	var messages []*beehivemodel.Message
 	var got []string
-	err := s.Visit(node, since, func(m *beehivemodel.Message) error {
+	err := visitMutableSecrets(s, node, since, func(m *beehivemodel.Message) error {
 		messages = append(messages, m)
 		if m.GetSource() != modules.EdgeControllerModuleName || m.GetGroup() != constants.GroupResource {
 			t.Errorf("unexpected route: %v", m.Router)
@@ -277,7 +298,7 @@ func TestScopeAndSameNameReassignment(t *testing.T) {
 		t.Fatal(err)
 	}
 	reassigned := refresh(t, c)
-	messages := visit(t, reassigned, "node-a", 0, "delete cert/app/old", "update cert/app/new")
+	messages := visit(t, reassigned, "node-a", 0, "legacy-delete cert/app/old", "update cert/app/new")
 	if messages[1].GetContent().(*corev1.Secret).UID != recreated.UID {
 		t.Fatal("replacement UID not delivered")
 	}
@@ -292,15 +313,15 @@ func TestScopeAndSameNameReassignment(t *testing.T) {
 	revise(t, client, store, certificate("cert", "app", "new", "replacement", "205", "node-b"))
 	moved := refresh(t, c)
 	visit(t, moved, "node-a", empty.Revision(), "delete cert/app/new", "delete cert/app/old")
-	visit(t, moved, "node-b", 0, "delete cert/app/old", "update cert/app/new")
+	visit(t, moved, "node-b", 0, "legacy-delete cert/app/old", "update cert/app/new")
 
 	stop := errors.New("stop visit")
 	calls := 0
-	err := moved.Visit("node-b", 0, func(*beehivemodel.Message) error { calls++; return stop })
+	err := visitMutableSecrets(moved, "node-b", 0, func(*beehivemodel.Message) error { calls++; return stop })
 	if err != stop || calls != 1 {
 		t.Fatalf("Visit did not stop on first send error (err=%v, calls=%d)", err, calls)
 	}
-	visit(t, moved, "node-b", 0, "delete cert/app/old", "update cert/app/new")
+	visit(t, moved, "node-b", 0, "legacy-delete cert/app/old", "update cert/app/new")
 }
 
 func TestStartupListsEachSourceNamespaceOnceAcrossCASRetry(t *testing.T) {
@@ -643,7 +664,7 @@ func TestCatalogWriteFailureKeepsLastPlan(t *testing.T) {
 	}
 	visit(t, c.Snapshot(), "node-a", 0, "update cert/app/old")
 	block = false
-	visit(t, refresh(t, c), "node-a", first.Revision(), "delete cert/app/old", "update cert/app/new")
+	visit(t, refresh(t, c), "node-a", first.Revision(), "legacy-delete cert/app/old", "update cert/app/new")
 }
 
 func TestRunWaitsForInformerAndRefreshesOnEvent(t *testing.T) {

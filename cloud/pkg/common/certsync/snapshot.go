@@ -106,20 +106,6 @@ func (s *Snapshot) VisitNodeSources(node string, since, through uint64, after So
 	return nil
 }
 
-// Visit delivers the latest desired state of all sources changed after since,
-// stopping on the first error. Replaying the same plan is safe.
-func (s *Snapshot) Visit(node string, since uint64, send func(*beehivemodel.Message) error) error {
-	return s.VisitNodeSources(node, since, s.revision, SourceID{}, func(id SourceID) error {
-		return s.DeliverSource(node, id, send)
-	})
-}
-
-// DeliverSource sends the ordered operations for a single Secret. The callback
-// may retain or mutate its Secret body without affecting other deliveries.
-func (s *Snapshot) DeliverSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
-	return s.deliverSource(node, id, false, true, send)
-}
-
 // ErrDirectedUpdateWithheld means all applicable tombstones were handled, but
 // the live key requires a connection with a verified node identity.
 var ErrDirectedUpdateWithheld = errors.New("directed certificate update requires a verified node identity")
@@ -128,10 +114,6 @@ var ErrDirectedUpdateWithheld = errors.New("directed certificate update requires
 // session transport. Directed updates require a verified node identity.
 // Tombstones carry no certificate data and retain their usual routing.
 func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, send func(*beehivemodel.Message) error) error {
-	return s.deliverSource(node, id, true, nodeBound, send)
-}
-
-func (s *Snapshot) deliverSource(node string, id SourceID, wire, allowDirected bool, send func(*beehivemodel.Message) error) error {
 	p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
 	if node == "" || p == nil {
 		return nil
@@ -143,16 +125,16 @@ func (s *Snapshot) deliverSource(node string, id SourceID, wire, allowDirected b
 		if !r.matches(node) || (upsert && r.sameSuffix(current)) || r.sameSuffix(lastDeleted) {
 			continue
 		}
-		// The legacy edge store uses the full suffix, but meta_v2 uses
-		// only namespace/name. All exact old suffix deletes must run
-		// before the live update so they cannot delete its meta_v2 row.
+		// The legacy store keys certificates by full suffix. meta_v2
+		// only knows namespace/name, so type a tombstone only if that
+		// row is no longer desired on this node. A live update might
+		// be gated by readiness/binding, superseded or never ACKed.
+		// An untyped body still clears the exact legacy key, without
+		// touching a live managed row or an unmanaged replacement.
 		tombstone := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: p.key.namespace, Name: p.key.name}}
-		if !p.state.exists || p.state.managed {
+		if !upsert && (!p.state.exists || p.state.managed) {
 			tombstone.TypeMeta = secretTypeMeta()
 		}
-		// If this name now belongs to a non-managed Secret, do not
-		// touch its ns/name row in meta_v2. The untyped body is ignored
-		// by meta_v2 but the full route still clears legacy app metadata.
 		if err := sendSecret(node, r, beehivemodel.DeleteOperation, "", tombstone, send); err != nil {
 			return err // Do not follow a failed tombstone with the live update.
 		}
@@ -164,18 +146,10 @@ func (s *Snapshot) deliverSource(node string, id SourceID, wire, allowDirected b
 	if !upsert {
 		return nil
 	}
-	if current.NodeScoped && !allowDirected {
+	if current.NodeScoped && !nodeBound {
 		return ErrDirectedUpdateWithheld
 	}
-	if wire {
-		return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, p.live, send)
-	}
-	// Provide the legacy/public callback an independent, mutable Secret.
-	var secret corev1.Secret
-	if err := json.Unmarshal([]byte(p.live), &secret); err != nil {
-		return fmt.Errorf("decode certificate source Secret %s/%s: %w", id.Namespace, id.Name, err)
-	}
-	return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, &secret, send)
+	return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, p.live, send)
 }
 
 // secretWireBody holds an immutable encoding shared across recipients. It

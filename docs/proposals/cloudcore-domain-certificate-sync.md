@@ -38,10 +38,13 @@ DynamicController is required. Both the catalog namespace
 and source namespaces must be DNS-1123 labels; the source list must be nonempty
 and must not contain duplicates. `domainCertificateSyncMaxRoutes` must be `0`
 (use the default of 10000) or at least 32. Set the same fields under
-`cloudCore.modules.cloudHub` in Helm values. CloudCore needs `get/list/watch` on
-the source Secrets, `list/watch` on Nodes, and `list/create/update` on ConfigMaps
-in the catalog namespace. The standard CloudCore role already
-includes these privileges. Use an existing dedicated namespace and restrict
+`cloudCore.modules.cloudHub` in Helm values. CloudCore uses the shared
+cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
+and `get` on the allowlisted source Secrets. Do not restrict Secret
+`list/watch` to the allowlist or the shared informer and legacy Secret
+delivery will fail. It also needs `list/watch` on Nodes and
+`list/create/update` on ConfigMaps in the catalog namespace. The standard
+CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
 ConfigMap writes there to CloudCore and trusted operators. A writer can create a
 malformed marked shard that prevents refresh from publishing new rotations or
 revocations. The chart does not create the namespace or narrow the standard
@@ -136,6 +139,11 @@ for that node, even after an EdgeCore restart or redeployment. Retired keys
 are retained without a TTL: a removed key might still be present on an edge
 that has been offline for an arbitrary duration. A same-key replacement wins
 over an older deletion, and changing a route retires the old exact suffix.
+When a live source still applies to the same node, old suffix deletions clear
+only legacy keys. They do not touch the shared `meta_v2` namespace/name row
+even if the live update is delayed or withheld. If the source is fully
+revoked on that node and has no unmanaged replacement, deletions also clear
+that row.
 This is eventual reconciliation, not a cross-connection write fence. An ACK
 confirms edge metadata handling, not application reload.
 
@@ -196,9 +204,11 @@ Upgrading changes connection reporting even with certificate sync disabled.
 A reconnect that replaces an existing session does not consume an additional
 node slot. Internal connect publication failure is logged and does not close
 the session. HTTP status reports start in order for each node within a replica
-and use a 30-second deadline. Above the shared `edgeController.buffer.reportNode`
-backlog threshold, unstarted reports for the same node can be coalesced to the
-latest state without blocking the upstream dispatcher. A processed connect
+and use a 30-second deadline. Lifecycle events go directly to a dedicated
+reporting queue, so upstream message backpressure does not delay session start
+or replacement. Above the shared `edgeController.buffer.reportNode` backlog
+threshold, unstarted reports for the same node can be coalesced to the latest
+state. A processed connect
 triggers the legacy ConfigMap and Secret snapshots independently of the HTTP
 result. This does not order the snapshot goroutines, reports from different
 CloudCore replicas, or remote effects after a timeout.
