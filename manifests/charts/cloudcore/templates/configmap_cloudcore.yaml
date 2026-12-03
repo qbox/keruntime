@@ -1,3 +1,6 @@
+{{- if and .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace .Values.cloudCore.modules.dynamicController.enable }}
+{{- fail "cloudCore.modules.dynamicController.enable must be false when domain certificate sync is enabled" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -26,6 +29,7 @@ data:
         {{- if .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace }}
         domainCertificateSyncNamespace: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace | quote }}
         domainCertificateSyncSourceNamespaces: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces | toJson }}
+        domainCertificateSyncNodeKeyPins: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNodeKeyPins | toJson }}
         domainCertificateSyncMaxRoutes: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes }}
         domainCertificateSyncMessagesPerSecond: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMessagesPerSecond }}
         domainCertificateSyncBurst: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncBurst }}

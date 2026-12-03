@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,76 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 				}
 			} else if len(errs) != 1 || errs[0].Field != "modules.cloudHub."+tc.field {
 				t.Fatalf("want one error for %s, got %v", tc.field, errs)
+			}
+		})
+	}
+}
+
+func TestDomainCertificateSyncExcludesDynamicController(t *testing.T) {
+	for _, tc := range []struct {
+		certificates, dynamic, blocked bool
+	}{
+		{true, true, true},
+		{true, false, false},
+		{false, true, false},
+		{false, false, false},
+	} {
+		cfg := v1alpha1.NewDefaultCloudCoreConfig()
+		dir := t.TempDir()
+		cfg.Modules.CloudHub.UnixSocket.Address = "unix://" + filepath.Join(dir, "cloudhub.sock")
+		cfg.KubeAPIConfig.KubeConfig = filepath.Join(dir, "kubeconfig")
+		if err := os.WriteFile(cfg.KubeAPIConfig.KubeConfig, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if tc.certificates {
+			cfg.Modules.CloudHub.DomainCertificateSyncNamespace = "cert-catalog"
+			cfg.Modules.CloudHub.DomainCertificateSyncSourceNamespaces = []string{"app-certs"}
+		}
+		cfg.Modules.DynamicController.Enable = tc.dynamic
+		errs := ValidateCloudCoreConfiguration(cfg)
+		if tc.blocked {
+			if len(errs) != 1 || errs[0].Field != "modules.dynamicController.enable" || errs[0].Type != field.ErrorTypeForbidden {
+				t.Fatalf("expected mutually exclusive config to be rejected, got %v", errs)
+			}
+		} else if len(errs) != 0 {
+			t.Fatalf("unrelated configurations should still be accepted, got %v", errs)
+		}
+	}
+}
+
+func TestValidateCertificateNodeKeyPins(t *testing.T) {
+	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	cfg := *v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	cfg.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	cfg.DomainCertificateSyncNamespace = "cert-catalog"
+	cfg.DomainCertificateSyncSourceNamespaces = []string{"app-certs"}
+	for _, tc := range []struct {
+		name      string
+		pins      map[string][]string
+		wantError string
+	}{
+		{"none", nil, ""},
+		{"overlapping rotation on one node", map[string][]string{"node-a": {first, second}}, ""},
+		{"same key across nodes", map[string][]string{"node-a": {first}, "node-b": {first}}, "already pinned"},
+		{"duplicate key on one node", map[string][]string{"node-a": {first, first}}, "Duplicate value"},
+		{"empty key list", map[string][]string{"node-a": nil}, "at least one"},
+		{"invalid node", map[string][]string{"Not_A_Node": {first}}, "subdomain"},
+		{"invalid hash", map[string][]string{"node-a": {strings.Repeat("z", 64)}}, "lowercase hex"},
+		{"uppercase hash", map[string][]string{"node-a": {strings.ToUpper(first)}}, "lowercase hex"},
+		{"short hash", map[string][]string{"node-a": {first[:63]}}, "lowercase hex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.DomainCertificateSyncNodeKeyPins = tc.pins
+			errs := ValidateModuleCloudHub(cfg)
+			if tc.wantError == "" {
+				if len(errs) != 0 {
+					t.Fatalf("valid pin config rejected: %v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !strings.HasPrefix(errs[0].Field, "modules.cloudHub.domainCertificateSyncNodeKeyPins") ||
+				!strings.Contains(errs[0].Error(), tc.wantError) {
+				t.Fatalf("expected pin config error containing %q, got %v", tc.wantError, errs)
 			}
 		})
 	}

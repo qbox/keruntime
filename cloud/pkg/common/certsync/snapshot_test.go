@@ -142,7 +142,7 @@ func TestTransportLiveBodyPreservesWireFormatAndIsolatesRecipients(t *testing.T)
 	var wireBodies [][]byte
 	for _, node := range []string{"node-a", "node-b"} {
 		var count int
-		if err := s.DeliverNodeSource(node, stateOf(live).route.source().id(), func(msg *beehivemodel.Message) error {
+		if err := s.DeliverNodeSource(node, stateOf(live).route.source().id(), false, func(msg *beehivemodel.Message) error {
 			count++
 			if msg.GetResourceVersion() != live.ResourceVersion || msg.GetOperation() != beehivemodel.UpdateOperation {
 				t.Fatalf("unexpected live message metadata: %v", msg)
@@ -184,5 +184,44 @@ func TestTransportLiveBodyPreservesWireFormatAndIsolatesRecipients(t *testing.T)
 		if !bytes.Equal(wire, want) {
 			t.Fatalf("recipient %d did not get the same Secret JSON as public Visit", i)
 		}
+	}
+}
+
+func TestTransportDirectedUpdateRequiresNodeBinding(t *testing.T) {
+	const node = "node-a"
+	retired := certificate("cert", "app", "old", "uid", "1", node)
+	client := fake.NewSimpleClientset(retired)
+	c, store := testController(client, retired)
+	refresh(t, c)
+	current := certificate("cert", "app", "current", "uid", "2", node)
+	revise(t, client, store, current)
+	plan := refresh(t, c)
+	source := stateOf(current).route.source().id()
+
+	for _, tc := range []struct {
+		node, name string
+		bound      bool
+		want       []string
+		wantErr    error
+	}{
+		{node, "unbound target receives only the retired key", false, []string{"delete node/node-a/certificates/secret/cert/app/old"}, ErrDirectedUpdateWithheld},
+		{node, "bound target receives deletion before live update", true, []string{"delete node/node-a/certificates/secret/cert/app/old", "update node/node-a/certificates/secret/cert/app/current"}, nil},
+		{"node-b", "another bound node receives neither", true, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			err := plan.DeliverNodeSource(tc.node, source, tc.bound, func(msg *beehivemodel.Message) error {
+				if msg.GetOperation() == beehivemodel.DeleteOperation {
+					if body, ok := msg.GetContent().(*corev1.Secret); !ok || len(body.Data) != 0 {
+						t.Fatal("revocation carried Secret data")
+					}
+				}
+				got = append(got, msg.GetOperation()+" "+msg.GetResource())
+				return nil
+			})
+			if !errors.Is(err, tc.wantErr) || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("delivery = %v, %v; want %v, %v", got, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }

@@ -81,7 +81,7 @@ func WithSourceNamespaces(namespaces []string) Option {
 	return func(c *Controller) { c.sourceNamespaces = allowed }
 }
 
-// WithRouteLimit applies a total catalog route limit divided among shard buckets.
+// WithRouteLimit applies a total catalog route limit divided among hash buckets.
 // All replicas writing the same catalog must use the same limit. A nonpositive
 // limit leaves the catalog unlimited.
 func WithRouteLimit(limit int) Option {

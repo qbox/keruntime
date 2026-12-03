@@ -177,7 +177,10 @@ type CloudHub struct {
 	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
 	// DomainCertificateSyncSourceNamespaces is a nonempty allowlist of distinct DNS-1123 namespaces for AppSD certificate Secrets.
 	DomainCertificateSyncSourceNamespaces []string `json:"domainCertificateSyncSourceNamespaces,omitempty"`
-	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per shard. Zero uses 10000; otherwise at least 32.
+	// DomainCertificateSyncNodeKeyPins maps node names to lowercase hex SHA-256 digests of their client public keys (DER SPKI).
+	// Only pinned nodes can receive directed certificate updates. Connections claiming a pinned name must present a matching, valid certificate.
+	DomainCertificateSyncNodeKeyPins map[string][]string `json:"domainCertificateSyncNodeKeyPins,omitempty"`
+	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per hash bucket (32 buckets). Zero uses 10000; otherwise at least 32.
 	DomainCertificateSyncMaxRoutes int `json:"domainCertificateSyncMaxRoutes,omitempty"`
 	// DomainCertificateSyncMessagesPerSecond is the rate shared by all certificate sessions on a CloudCore. Zero uses 1000.
 	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`

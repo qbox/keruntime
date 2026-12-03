@@ -4,8 +4,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -55,7 +58,14 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 		return cert, key
 	}
 	ca, key := issue(&x509.Certificate{BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign}, nil, nil)
-	client, clientKey := issue(&x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, ca, key)
+	client, clientKey := issue(&x509.Certificate{
+		Subject: pkix.Name{CommonName: "edge"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca, key)
+	otherClient, otherClientKey := issue(&x509.Certificate{
+		Subject: pkix.Name{CommonName: "edge"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca, key)
+	digest := sha256.Sum256(client.RawSubjectPublicKeyInfo)
+	pins := []string{hex.EncodeToString(digest[:])}
 	serverOnly, _ := issue(&x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, ca, key)
 	expired, _ := issue(&x509.Certificate{NotAfter: now.Add(-time.Minute), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, ca, key)
 	untrusted, _ := issue(&x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, nil, nil)
@@ -63,19 +73,19 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	lister := corev1listers.NewNodeLister(store)
 	synced := false
-	access := func(node string, cert *x509.Certificate) func() session.CertificateAccessStatus {
+	access := func(node string, cert *x509.Certificate, nodePins ...string) session.CertificateAccess {
 		state := conn.ConnectionState{}
 		if cert != nil {
 			state.PeerCertificates = []*x509.Certificate{cert}
 		}
-		return certificateAccess(lister, func() bool { return synced }, ca.Raw, state, node)
+		return certificateAccess(lister, func() bool { return synced }, ca.Raw, state, node, nodePins)
 	}
 	for name, rejected := range map[string]*x509.Certificate{"missing": nil, "wrong CA": untrusted, "server-only": serverOnly, "expired": expired} {
-		if access("edge", rejected) != nil {
+		if a := access("edge", rejected); a.Check != nil || a.RejectConnection || a.NodeBound {
 			t.Fatalf("accepted %s client certificate", name)
 		}
 	}
-	eligible := access("edge", client)
+	eligible := access("edge", client).Check
 	if eligible == nil || eligible() != session.CertificateNodeIneligible {
 		t.Fatal("trusted certificate must obtain a predicate; unsynced cache must deny")
 	}
@@ -97,8 +107,19 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	if err := store.Update(edge); err != nil {
 		t.Fatal(err)
 	}
-	if eligible() != session.CertificateNodeReady || access("other", client)() != session.CertificateNodeIneligible {
+	if eligible() != session.CertificateNodeReady || access("other", client).Check() != session.CertificateNodeIneligible {
 		t.Fatal("did not distinguish a Ready edge node from an unknown name")
+	}
+	for name, rejected := range map[string]*x509.Certificate{"missing": nil, "wrong CA": untrusted, "same subject with another key": otherClient} {
+		if a := access("edge", rejected, pins...); !a.RejectConnection || a.Check != nil || a.NodeBound {
+			t.Fatalf("pinned node accepted %s", name)
+		}
+	}
+	if a := access("edge", client, pins...); a.RejectConnection || !a.NodeBound || a.Check() != session.CertificateNodeReady {
+		t.Fatal("did not establish node identity for the pinned key")
+	}
+	if a := access("edge", client); a.RejectConnection || a.NodeBound || a.Check() != session.CertificateNodeReady {
+		t.Fatal("unconfigured node should be eligible for broadcast but not node-bound")
 	}
 	// Exercise the actual Viaduct WebSocket handshake: PeerCertificates must
 	// come from TLS, not from a field supplied in the upgrade headers.
@@ -114,10 +135,18 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	listener.StartTLS()
 	defer listener.Close()
 	url := "wss" + strings.TrimPrefix(listener.URL, "https") + "/test-cert-stream"
-	for _, authenticated := range []bool{false, true} {
+	for _, tc := range []struct {
+		cert  *x509.Certificate
+		key   *ecdsa.PrivateKey
+		bound bool
+	}{
+		{},
+		{otherClient, otherClientKey, false},
+		{client, clientKey, true},
+	} {
 		dialer := websocket.Dialer{TLSClientConfig: listener.Client().Transport.(*http.Transport).TLSClientConfig.Clone()}
-		if authenticated {
-			dialer.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{client.Raw}, PrivateKey: clientKey}}
+		if tc.cert != nil {
+			dialer.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{tc.cert.Raw}, PrivateKey: tc.key}}
 		}
 		headers := http.Header{}
 		headers.Set("node_id", "edge")
@@ -128,9 +157,9 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 		_ = peer.Close()
 		select {
 		case state := <-states:
-			check := certificateAccess(lister, func() bool { return synced }, ca.Raw, state, state.Headers.Get("node_id"))
-			if (check != nil && check() == session.CertificateNodeReady) != authenticated {
-				t.Fatalf("unexpected eligibility after handshake with authenticated=%v", authenticated)
+			a := certificateAccess(lister, func() bool { return synced }, ca.Raw, state, state.Headers.Get("node_id"), pins)
+			if a.NodeBound != tc.bound || a.RejectConnection == tc.bound || (a.Check != nil && a.Check() == session.CertificateNodeReady) != tc.bound {
+				t.Fatalf("unexpected node binding after handshake: bound=%t rejected=%t", a.NodeBound, a.RejectConnection)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing WebSocket connection notification")

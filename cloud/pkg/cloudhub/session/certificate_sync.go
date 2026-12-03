@@ -36,11 +36,19 @@ func (s CertificateAccessStatus) canRevoke() bool {
 	return s == CertificateNodeReady || s == CertificateNodeNotReady
 }
 
+// CertificateAccess is established once from the TLS connection. Check
+// revalidates stream eligibility as the connection and Node state change.
+type CertificateAccess struct {
+	Check            func() CertificateAccessStatus
+	NodeBound        bool
+	RejectConnection bool
+}
+
 type certificateStream struct {
 	catalog     *certsync.Controller
 	limit       *rate.Limiter
 	repairLimit *rate.Limiter
-	access      func() CertificateAccessStatus
+	access      CertificateAccess
 }
 
 // WithCertificateSync must be called before publishing or starting the session.
@@ -49,15 +57,15 @@ func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit, 
 }
 
 // SetCertificateAccess installs the session's authorization check before it starts.
-func (ns *NodeSession) SetCertificateAccess(access func() CertificateAccessStatus) {
+func (ns *NodeSession) SetCertificateAccess(access CertificateAccess) {
 	ns.certificateSync.access = access
 }
 
 func (s *certificateStream) status() CertificateAccessStatus {
-	if s.access == nil {
+	if s.access.Check == nil {
 		return CertificateUnauthenticated
 	}
-	return s.access()
+	return s.access.Check()
 }
 
 // A new connection starts at zero: neither reconnecting nor reusing a node
@@ -79,7 +87,7 @@ func (ns *NodeSession) syncCertificates() {
 		}
 	}
 	defer setStatus("")
-	if stream.access == nil {
+	if stream.access.Check == nil {
 		setStatus(CertificateUnauthenticated)
 		klog.Warningf("domain certificate sync disabled for node %s on this connection: no verified client certificate", ns.nodeID)
 		<-ns.ctx.Done()
@@ -99,7 +107,7 @@ func (ns *NodeSession) syncCertificates() {
 		if status.canRevoke() {
 			if plan := stream.catalog.Snapshot(); plan != nil {
 				err := replay.reconcile(ns.ctx, ns.nodeID, plan, time.Now, status == CertificateNodeReady, func(id certsync.SourceID, repair bool) error {
-					return plan.DeliverNodeSource(ns.nodeID, id, func(msg *beehivemodel.Message) error {
+					err := plan.DeliverNodeSource(ns.nodeID, id, stream.access.NodeBound, func(msg *beehivemodel.Message) error {
 						err := ns.deliverCertificate(msg, id, plan.Revision(), repair)
 						// A large replay can take much longer than a poll. Reflect
 						// delivery authorization changes without waiting for it.
@@ -108,6 +116,11 @@ func (ns *NodeSession) syncCertificates() {
 						}
 						return err
 					})
+					if errors.Is(err, certsync.ErrDirectedUpdateWithheld) {
+						monitor.DomainCertificateNodeBindingRejections.WithLabelValues("directed_update").Inc()
+						return nil // A different, node-bound connection gets a fresh replay.
+					}
+					return err
 				}, func() {
 					klog.Warningf("domain certificate sync for node %s: retry capacity or attempt budget exceeded; scheduled background repair", ns.nodeID)
 				})

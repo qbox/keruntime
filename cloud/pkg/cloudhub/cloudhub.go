@@ -53,14 +53,14 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 
 	var certificateSync *certsync.Controller
 	var certificateRate, certificateRepairRate *rate.Limiter
-	var access func(conn.ConnectionState, string) func() session.CertificateAccessStatus
+	var access func(conn.ConnectionState, string) session.CertificateAccess
 	monitor.DomainCertificateCatalogHealthy.Set(-1)
 	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
 		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
 		secrets, nodes := core.Secrets(), core.Nodes()
 		nodeLister, nodesSynced := nodes.Lister(), nodes.Informer().HasSynced
-		access = func(state conn.ConnectionState, nodeID string) func() session.CertificateAccessStatus {
-			return certificateAccess(nodeLister, nodesSynced, hubconfig.Config.Ca, state, nodeID)
+		access = func(state conn.ConnectionState, nodeID string) session.CertificateAccess {
+			return certificateAccess(nodeLister, nodesSynced, hubconfig.Config.Ca, state, nodeID, hubconfig.Config.DomainCertificateSyncNodeKeyPins[nodeID])
 		}
 		routeLimit, perSecond, burst := modules.CloudHub.DomainCertificateSyncMaxRoutes, modules.CloudHub.DomainCertificateSyncMessagesPerSecond, modules.CloudHub.DomainCertificateSyncBurst
 		if routeLimit == 0 {

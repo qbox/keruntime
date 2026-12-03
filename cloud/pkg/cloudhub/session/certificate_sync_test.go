@@ -29,7 +29,7 @@ func TestCertificateDeliveryUsesEdgeACKWithoutObjectSync(t *testing.T) {
 			conn := mockconn.NewMockConnection(gomock.NewController(t))
 			ns := NewNodeSession(node, "project", "cloud", conn, time.Minute, common.InitNodeMessagePool(node), kubeSync)
 			ns.WithCertificateSync(nil, nil, nil) // exercising the delivery path, not the plan poller
-			ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeReady })
+			ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeReady }})
 			conn.EXPECT().Close().Return(nil)
 			defer ns.Terminating()
 			resource := "default/secret/domain-cert/app/example.com"
@@ -63,7 +63,7 @@ func TestCertificateWriteErrorClosesSession(t *testing.T) {
 	conn := mockconn.NewMockConnection(gomock.NewController(t))
 	ns := NewNodeSession("edge-1", "project", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
 	ns.WithCertificateSync(nil, nil, nil)
-	ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeReady })
+	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeReady }})
 	msg := beehivemodel.NewMessage("").FillBody(&corev1.Secret{})
 	writeErr := errors.New("transport closed")
 	conn.EXPECT().WriteMessageAsync(msg).Return(writeErr)
@@ -84,7 +84,7 @@ func TestCertificateWithholdsWireWriteWhileIneligible(t *testing.T) {
 	limiter := rate.NewLimiter(rate.Every(time.Hour), 1)
 	ns.WithCertificateSync(nil, limiter, rate.NewLimiter(rate.Every(time.Hour), 1))
 	for _, status := range []CertificateAccessStatus{CertificateUnauthenticated, CertificateExpired, CertificateNodeIneligible, CertificateNodeNotReady} {
-		ns.SetCertificateAccess(func() CertificateAccessStatus { return status })
+		ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return status }})
 		for _, operation := range []string{beehivemodel.UpdateOperation, beehivemodel.DeleteOperation} {
 			msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge-1/default/secret/cert/app/domain", operation)
 			want := errCertificateIneligible
@@ -102,7 +102,7 @@ func TestCertificateWithholdsWireWriteWhileIneligible(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ns.ctx, time.Second)
 	defer cancel()
 	ns.ctx = ctx // The authorized revocation must still have the one available rate token.
-	ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeNotReady })
+	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeNotReady }})
 	msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge-1/default/secret/cert/app/domain", beehivemodel.DeleteOperation)
 	conn.EXPECT().WriteMessageAsync(msg).DoAndReturn(func(sent *beehivemodel.Message) error {
 		ns.ReceiveMessageAck(sent.GetID())

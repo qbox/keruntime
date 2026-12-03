@@ -49,6 +49,10 @@ var (
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_blocked_sessions",
 		Help: "Active CloudHub sessions currently blocked from receiving managed certificate updates, by reason.",
 	}, []string{"reason"})
+	DomainCertificateNodeBindingRejections = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_node_binding_rejections_total",
+		Help: "Pinned-node connections and directed certificate updates rejected for lack of verified node identity.",
+	}, []string{"action"})
 	ConnectedNodes = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: metricNamespace,
@@ -65,7 +69,7 @@ var registerOnce sync.Once
 func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
-			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions,
+			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
 		)
 	})
 }
@@ -88,6 +92,7 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(ConnectedNodes).
 			Collector(DomainCertificateCatalogHealthy).
 			Collector(DomainCertificateBlockedSessions).
+			Collector(DomainCertificateNodeBindingRejections).
 			Grouping("instance", mikunode.GetNodeId()).
 			Add()
 		if err != nil {

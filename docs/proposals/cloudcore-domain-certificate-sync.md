@@ -13,7 +13,7 @@ scopes.
 
 Use a dedicated, existing namespace for the route catalog. All CloudCore
 replicas serving the same set of nodes must use the same catalog namespace,
-source allowlist and route limit:
+source allowlist, route limit and node key pins:
 
 ```yaml
 modules:
@@ -23,12 +23,18 @@ modules:
     domainCertificateSyncMaxRoutes: 10000
     domainCertificateSyncMessagesPerSecond: 1000
     domainCertificateSyncBurst: 100
+  dynamicController:
+    enable: false
 ```
 
 Omit `domainCertificateSyncNamespace` (or set it to an empty string) to keep
 legacy sync. Enable CloudHub and WebSocket, and disable QUIC: the bundled
 QUIC transport cannot authenticate the client certificate for this stream.
-Leave the feature disabled in deployments that still require QUIC. Both the catalog namespace
+DynamicController must also be disabled. Its edge-facing MetaServer API
+forwards Kubernetes operations as CloudCore, including writes and reads that
+could bypass the managed Secret restrictions. CloudCore rejects configurations
+that enable both. Leave certificate sync disabled where QUIC or
+DynamicController is required. Both the catalog namespace
 and source namespaces must be DNS-1123 labels; the source list must be nonempty
 and must not contain duplicates. `domainCertificateSyncMaxRoutes` must be `0`
 (use the default of 10000) or at least 32. Set the same fields under
@@ -47,8 +53,9 @@ The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
 `native`, and both `appName` and `domain` are non-empty. `nodeName` absent means
-all connected edge nodes; present and non-empty means only that node; present
-and empty targets no node. These Secrets are pushed to the existing AppSD cache
+all eligible connected edge nodes. A non-empty `nodeName` limits updates to
+that node and requires the client key binding described below. An explicitly
+empty `nodeName` targets no node. These Secrets are pushed to the existing AppSD cache
 and no longer served through the legacy edge Secret query. Audit this label set
 inside the allowlisted namespaces before enabling; do not use it for Secrets
 that also need to be mounted by Pods or queried through the legacy path. Secrets
@@ -60,7 +67,8 @@ CA and an existing Kubernetes Node with the edge role label. Only updates
 carrying keys also require `Ready=True`. Authenticated NotReady/Unknown nodes
 still receive revocations. When a node becomes Ready on the same connection,
 CloudHub resumes the withheld updates without replaying every unchanged source.
-These checks do not change legacy connection admission.
+These readiness and role checks do not change connection admission.
+Admission for pinned names is described below.
 
 CloudHub must receive the client certificate on its own TLS connection. Use
 TLS passthrough if a proxy stands in front of it. Terminating TLS before
@@ -72,16 +80,43 @@ Watch `KeRuntime_CloudHub_domain_certificate_blocked_sessions` by `reason` for
 missing or unverified certificates, expired certificates, ineligible nodes, and
 NotReady nodes. Catalog health can still be healthy when delivery is blocked.
 
-**`nodeName` is a routing hint, not a confidentiality boundary.** Existing
-EdgeCore certificates establish membership in the CA's trust domain, but do not
-authenticate the `node_id` or `project_id` header. A holder of a valid
-client certificate under that CA can claim another Ready edge node's name and
-receive its directed certificates, including private keys. Only enable this
-feature among mutually trusted nodes and projects within the same CA trust
-domain. Protect enrollment and client credentials. Do not use directed routes
-for isolation between nodes or projects that do not trust one another. Binding
-a certificate to a node requires enrollment to authorize the node name before
-signing, not just comparing the header with a CSR-supplied subject.
+### Node-bound directed delivery
+
+By default the stream withholds directed certificate updates. A CloudHub CA
+certificate alone authorizes only broadcast updates, subject to the checks
+above. Its CSR-controlled subject is not proof of a node or project identity.
+
+For each node that needs directed updates, put the SHA-256 fingerprint of that
+node's TLS client public key (DER SubjectPublicKeyInfo, lowercase hex without a
+prefix) in `domainCertificateSyncNodeKeyPins` under `modules.cloudHub`. Use
+the same map under `cloudCore.modules.cloudHub` in Helm values. Obtain the
+public certificate through trusted provisioning or inventory, not via an
+unverified connection claiming that node name. For a known certificate file,
+the last command prints the fingerprint to copy:
+
+```sh
+openssl x509 -in edge.crt -pubkey -noout |
+  openssl pkey -pubin -outform DER |
+  openssl dgst -sha256
+```
+
+A connection claiming a pinned node name must present a currently valid client
+certificate from the CloudHub CA with one of the configured keys. A mismatch
+is rejected before it can replace the node's session. Keys must be unique to
+each node. Treat the pin map as trusted CloudCore configuration and deploy the
+same version on all replicas before enabling directed sources. This binds the
+node name, not a project ID, and does not change broadcast confidentiality.
+
+A pin survives certificate renewal with the same public key. The built-in
+EdgeCore rotation normally creates a new key, so coordinate rotation for
+pinned nodes. For a planned key change, add the next key on all CloudCore
+replicas before the edge switches, then remove the old key after verifying
+reconnect. Do not obtain new pins from self-reported node identities. Without
+a matching pin, unconfigured nodes still get eligible broadcasts and
+key-free tombstones, but never directed private-key updates. This does not
+erase keys already on edges from earlier delivery. Watch
+`KeRuntime_CloudHub_domain_certificate_node_binding_rejections_total` with
+`action=connection` or `action=directed_update` for binding failures.
 
 ## Delivery and recovery
 
@@ -105,9 +140,23 @@ This is eventual reconciliation, not a cross-connection write fence. An ACK
 confirms edge metadata handling, not application reload.
 
 The catalog scales with active and historical **distinct routes**, and is shared
-across CloudCore replicas. Full replay still sends one message per applicable
-certificate or retired key to each reconnecting node. The stream rate-limits
-writes per CloudCore; stage large reconnect batches. The route limit is divided
+across CloudCore replicas. A new connection replays all applicable historical
+deletes as well as current certificates. For a reconnect wave, estimate
+`M_i` as the applicable deletes and updates for node `i` (broadcast
+history counts for every node). Count one send for each distinct retired
+suffix after per-source deduplication. Two optimistic lower bounds are
+`sum(M_i) / available_messages_per_second` per CloudCore replica and
+`max(M_i * effective_ACK_time_i)` across its nodes, since each session has
+one certificate message in flight. Take the larger bound and allow headroom
+for other sends, failures, and edge database work. For example, 1,000 nodes
+reconnecting to one replica, each with 5,000 applicable historical deletes,
+generate about 5 million messages. At 1,000 messages/s that is at least
+83 minutes for the replica. At 50 ms per ACK a single node needs at least
+4 minutes for this history even without competition for tokens. Use observed
+ACK times and history counts to size canary batches. Replay intentionally has
+no TTL, compression, or window of parallel writes across sources yet.
+
+The route limit is divided
 across 32 hash buckets, so a bucket can fill before reaching the total. When a
 bucket is full, new routes in that bucket are withheld. If the configured limit
 is lowered so that any bucket's existing history exceeds its new share,

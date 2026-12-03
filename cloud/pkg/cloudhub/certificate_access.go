@@ -1,7 +1,9 @@
 package cloudhub
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,18 +14,17 @@ import (
 	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
-// certificateAccess gates the private-key stream independently of legacy
-// CloudHub admission. The edge client certificates authenticate membership in
-// the CA's trust domain; their generic subject does not authenticate node_id
-// or project_id. The named Ready Edge Node check is additional authorization,
-// not a substitute for certificate verification.
-func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDER []byte, state conn.ConnectionState, nodeID string) func() session.CertificateAccessStatus {
+// certificateAccess verifies trust-domain membership, and proves node identity
+// only when the verified TLS leaf's public key is pinned by a CloudCore operator.
+// CSR-controlled CN/SAN fields and the node_id header are not identity proofs.
+func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDER []byte, state conn.ConnectionState, nodeID string, pins []string) session.CertificateAccess {
+	denied := session.CertificateAccess{RejectConnection: len(pins) != 0}
 	if nodeID == "" || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
-		return nil
+		return denied
 	}
 	ca, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		return nil
+		return denied
 	}
 	roots, intermediates := x509.NewCertPool(), x509.NewCertPool()
 	roots.AddCert(ca)
@@ -38,7 +39,21 @@ func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDE
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	})
 	if err != nil {
-		return nil
+		return denied
+	}
+	var bound bool
+	if len(pins) != 0 {
+		digest := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		fingerprint := hex.EncodeToString(digest[:])
+		for _, pin := range pins {
+			if pin == fingerprint {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			return denied
+		}
 	}
 	// Record the longest verified chain validity, then avoid any crypto work
 	// when checking eligibility for every outgoing certificate.
@@ -54,7 +69,7 @@ func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDE
 			expires = until
 		}
 	}
-	return func() session.CertificateAccessStatus {
+	check := func() session.CertificateAccessStatus {
 		if !time.Now().Before(expires) {
 			return session.CertificateExpired
 		}
@@ -75,4 +90,5 @@ func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDE
 		}
 		return session.CertificateNodeNotReady
 	}
+	return session.CertificateAccess{Check: check, NodeBound: bound}
 }

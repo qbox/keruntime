@@ -28,6 +28,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	reliableclient "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -49,7 +50,7 @@ func NewMessageHandler(
 	dispatcher dispatcher.MessageDispatcher,
 	certificateSync *certsync.Controller,
 	certificateRate, certificateRepairRate *rate.Limiter,
-	certificateAccess func(conn.ConnectionState, string) func() session.CertificateAccessStatus) Handler {
+	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -80,7 +81,7 @@ type messageHandler struct {
 	reliableClient                         reliableclient.Interface
 	certificateSync                        *certsync.Controller
 	certificateRate, certificateRepairRate *rate.Limiter
-	certificateAccess                      func(conn.ConnectionState, string) func() session.CertificateAccessStatus
+	certificateAccess                      func(conn.ConnectionState, string) session.CertificateAccess
 
 	lifecycleMu sync.Mutex
 	lifecycles  map[string]*nodeLifecycle
@@ -145,6 +146,19 @@ func (mh *messageHandler) HandleMessage(container *mux.MessageContainer, writer 
 func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	state := connection.ConnectionState()
 	nodeID, projectID := state.Headers.Get("node_id"), state.Headers.Get("project_id")
+	var access session.CertificateAccess
+	if mh.certificateAccess != nil {
+		access = mh.certificateAccess(state, nodeID)
+		if access.RejectConnection {
+			// Protect pinned sessions before allocating queues or replacing the
+			// current connection. Viaduct may still start its reader on the
+			// closed socket, but no session or lifecycle event was published.
+			monitor.DomainCertificateNodeBindingRejections.WithLabelValues("connection").Inc()
+			klog.Warningf("rejecting connection for pinned node %q: client certificate could not verify its identity", nodeID)
+			_ = connection.Close()
+			return
+		}
+	}
 	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
 
 	// A connection owns its queues in both modes; replacing it can never
@@ -154,9 +168,7 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	if mh.certificateSync != nil {
 		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate)
-		if mh.certificateAccess != nil {
-			nodeSession.SetCertificateAccess(mh.certificateAccess(state, nodeID))
-		}
+		nodeSession.SetCertificateAccess(access)
 	}
 
 	readFailed := make(chan struct{})

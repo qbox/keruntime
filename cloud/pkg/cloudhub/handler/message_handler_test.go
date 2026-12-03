@@ -27,17 +27,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/gorilla/websocket"
 	"github.com/lucas-clemente/quic-go"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/viaduct/pkg/api"
 	"github.com/kubeedge/viaduct/pkg/conn"
+	mockconn "github.com/kubeedge/viaduct/pkg/conn/testing"
 	"github.com/kubeedge/viaduct/pkg/lane"
 )
 
@@ -168,6 +171,48 @@ func TestReadFailureOrdersLifecyclePublication(t *testing.T) {
 	if _, exists := mh.SessionManager.GetSession(testNode); exists {
 		t.Fatal("stale session remains after its transport failed")
 	}
+}
+
+func TestRejectedPinnedNodeConnectionDoesNotReplaceSession(t *testing.T) {
+	events := make(chan string, 4)
+	mh := newTestHandler(true, func(event string) { events <- event })
+	var reject int32
+	mh.certificateAccess = func(conn.ConnectionState, string) session.CertificateAccess {
+		if atomic.LoadInt32(&reject) != 0 {
+			return session.CertificateAccess{RejectConnection: true}
+		}
+		return session.CertificateAccess{NodeBound: true, Check: func() session.CertificateAccessStatus {
+			return session.CertificateNodeReady
+		}}
+	}
+	client, startRead, readDone := dialTestWS(t, mh, testNode)
+	startRead()
+	expectEvent(t, events, model.OpConnect)
+	original, ok := mh.SessionManager.GetSession(testNode)
+	if !ok {
+		t.Fatal("verified session was not registered")
+	}
+
+	atomic.StoreInt32(&reject, 1)
+	candidate := mockconn.NewMockConnection(gomock.NewController(t))
+	candidate.EXPECT().ConnectionState().Return(conn.ConnectionState{Headers: http.Header{"Node_id": {testNode}}})
+	candidate.EXPECT().Close().Return(nil)
+	mh.HandleConnection(candidate)
+	if current, ok := mh.SessionManager.GetSession(testNode); !ok || current != original {
+		t.Fatal("failed node binding replaced the verified session")
+	}
+	if original.GetNodeMessagePool().AckMessageQueue.ShuttingDown() {
+		t.Fatal("rejected connection shut down the verified session")
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("rejected connection published a lifecycle event: %s", event)
+	default:
+	}
+
+	_ = client.Close()
+	waitSignal(t, readDone)
+	expectEvent(t, events, model.OpDisConnect)
 }
 
 type failedQUICSession struct {

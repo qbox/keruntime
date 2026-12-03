@@ -17,11 +17,14 @@ limitations under the License.
 package validation
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -44,6 +47,10 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 	allErrs = append(allErrs, ValidateModuleDeviceController(*c.Modules.DeviceController)...)
 	allErrs = append(allErrs, ValidateModuleSyncController(*c.Modules.SyncController)...)
 	allErrs = append(allErrs, ValidateModuleDynamicController(*c.Modules.DynamicController)...)
+	if c.Modules.CloudHub.DomainCertificateSyncNamespace != "" && c.Modules.DynamicController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+			"must be disabled with domain certificate sync: its edge-facing Kubernetes API can bypass managed Secret delivery restrictions"))
+	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
 }
@@ -107,8 +114,9 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			}
 			seen[source] = true
 		}
+		allErrs = append(allErrs, validateCertificateNodeKeyPins(c.DomainCertificateSyncNodeKeyPins, hubPath.Child("domainCertificateSyncNodeKeyPins"))...)
 		if n := c.DomainCertificateSyncMaxRoutes; n != 0 && n < 32 {
-			allErrs = append(allErrs, field.Invalid(hubPath.Child("domainCertificateSyncMaxRoutes"), n, "must be at least 32 (one slot per shard), or zero to use the default"))
+			allErrs = append(allErrs, field.Invalid(hubPath.Child("domainCertificateSyncMaxRoutes"), n, "must be at least 32 (one slot per hash bucket), or zero to use the default"))
 		}
 		for _, knob := range []struct {
 			name  string
@@ -170,6 +178,42 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			c.TokenRefreshDuration, "TokenRefreshDuration must be positive"))
 	}
 	return allErrs
+}
+
+func validateCertificateNodeKeyPins(pins map[string][]string, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	nodes := make([]string, 0, len(pins))
+	for node := range pins {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
+	owners := make(map[string]string)
+	for _, node := range nodes {
+		nodePath := path.Key(node)
+		for _, reason := range kubevalidation.IsDNS1123Subdomain(node) {
+			errs = append(errs, field.Invalid(nodePath, node, reason))
+		}
+		if len(pins[node]) == 0 {
+			errs = append(errs, field.Required(nodePath, "provide at least one trusted client public-key fingerprint"))
+		}
+		for i, pin := range pins[node] {
+			pinPath := nodePath.Index(i)
+			if key, err := hex.DecodeString(pin); err != nil || len(key) != sha256.Size || strings.ToLower(pin) != pin {
+				errs = append(errs, field.Invalid(pinPath, pin, "must be a lowercase hex SHA-256 digest of the DER SubjectPublicKeyInfo"))
+				continue
+			}
+			if owner, ok := owners[pin]; ok {
+				if owner == node {
+					errs = append(errs, field.Duplicate(pinPath, pin))
+				} else {
+					errs = append(errs, field.Invalid(pinPath, pin, fmt.Sprintf("public key already pinned to node %q", owner)))
+				}
+			} else {
+				owners[pin] = node
+			}
+		}
+	}
+	return errs
 }
 
 // ValidateModuleEdgeController validates `e` and returns an errorList if it is invalid

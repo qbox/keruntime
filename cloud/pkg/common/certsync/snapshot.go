@@ -2,6 +2,7 @@ package certsync
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -116,16 +117,21 @@ func (s *Snapshot) Visit(node string, since uint64, send func(*beehivemodel.Mess
 // DeliverSource sends the ordered operations for a single Secret. The callback
 // may retain or mutate its Secret body without affecting other deliveries.
 func (s *Snapshot) DeliverSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
-	return s.deliverSource(node, id, false, send)
+	return s.deliverSource(node, id, false, true, send)
 }
+
+// ErrDirectedUpdateWithheld means all applicable tombstones were handled, but
+// the live key requires a connection with a verified node identity.
+var ErrDirectedUpdateWithheld = errors.New("directed certificate update requires a verified node identity")
 
 // DeliverNodeSource sends the ordered operations for a single Secret to the
-// session transport. The live body is immutable JSON, not a *corev1.Secret.
-func (s *Snapshot) DeliverNodeSource(node string, id SourceID, send func(*beehivemodel.Message) error) error {
-	return s.deliverSource(node, id, true, send)
+// session transport. Directed updates require a verified node identity.
+// Tombstones carry no certificate data and retain their usual routing.
+func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, send func(*beehivemodel.Message) error) error {
+	return s.deliverSource(node, id, true, nodeBound, send)
 }
 
-func (s *Snapshot) deliverSource(node string, id SourceID, wire bool, send func(*beehivemodel.Message) error) error {
+func (s *Snapshot) deliverSource(node string, id SourceID, wire, allowDirected bool, send func(*beehivemodel.Message) error) error {
 	p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
 	if node == "" || p == nil {
 		return nil
@@ -152,8 +158,14 @@ func (s *Snapshot) deliverSource(node string, id SourceID, wire bool, send func(
 		}
 		lastDeleted = r
 	}
+	// Keep the live suffix out of the tombstones even when this connection
+	// cannot receive its update. An unbound peer must not turn a live route
+	// into a revocation just by connecting.
 	if !upsert {
 		return nil
+	}
+	if current.NodeScoped && !allowDirected {
+		return ErrDirectedUpdateWithheld
 	}
 	if wire {
 		return sendSecret(node, current, beehivemodel.UpdateOperation, p.state.version, p.live, send)
