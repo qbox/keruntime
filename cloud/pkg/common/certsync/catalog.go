@@ -27,16 +27,21 @@ const (
 )
 
 // CatalogName reports whether a name uses the catalog's reserved prefix.
-// Use CatalogObject when deciding whether to exclude a ConfigMap from delivery.
+// Use CatalogObjectInNamespace when deciding whether to exclude a ConfigMap from delivery.
 func CatalogName(name string) bool {
 	return strings.HasPrefix(name, catalogPrefix)
 }
 
-// CatalogObject reports whether a ConfigMap is marked as a route catalog
+// isCatalogObject reports whether a ConfigMap is marked as a route catalog
 // shard. An ordinary ConfigMap with the same name prefix remains eligible for
 // normal delivery. Malformed marked shards are still internal objects.
-func CatalogObject(cm *corev1.ConfigMap) bool {
+func isCatalogObject(cm *corev1.ConfigMap) bool {
 	return cm != nil && CatalogName(cm.Name) && cm.Labels[catalogLabel] == catalogVersion
+}
+
+// CatalogObjectInNamespace identifies internal ConfigMaps only in the active catalog namespace.
+func CatalogObjectInNamespace(cm *corev1.ConfigMap, namespace string) bool {
+	return namespace != "" && cm != nil && cm.Namespace == namespace && isCatalogObject(cm)
 }
 
 type sourceKey struct {
@@ -118,7 +123,7 @@ func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, pr
 	unchanged := previous != nil
 	for i := range list.Items {
 		cm := &list.Items[i]
-		if !CatalogObject(cm) {
+		if !isCatalogObject(cm) {
 			continue
 		}
 		if _, exists := c.byName[cm.Name]; exists {
@@ -217,25 +222,39 @@ type registration struct {
 	overfull bool
 }
 
+type routeQuota struct {
+	limit     int
+	available [catalogBuckets]int
+	overfull  bool
+}
+
+func (c *catalog) quota(limit int) routeQuota {
+	q := routeQuota{limit: limit}
+	if limit > 0 {
+		for bucket, pages := range c.pages {
+			q.available[bucket] = limit / catalogBuckets
+			if bucket < limit%catalogBuckets {
+				q.available[bucket]++
+			}
+			if last := len(pages) - 1; last >= 0 {
+				q.available[bucket] -= last*catalogPageSize + len(pages[last].routes)
+				q.overfull = q.overfull || q.available[bucket] < 0
+			}
+		}
+	}
+	return q
+}
+
+func (q routeQuota) blocks(bucket, pending int) bool {
+	return q.limit > 0 && (q.overfull || pending >= q.available[bucket])
+}
+
 // register appends routes in bounded batches. Existing pages are updated with
 // the resourceVersion read by readCatalog (CAS). Full pages never change. Each
 // bucket has a fixed share of the total limit, so replicas with the same limit
 // cannot oversubscribe it by concurrently appending to different buckets.
-func (c *catalog) register(ctx context.Context, client corev1client.ConfigMapInterface, pending []route, limit int) (registration, error) {
-	var available [catalogBuckets]int
-	result := registration{}
-	if limit > 0 {
-		for bucket, pages := range c.pages {
-			available[bucket] = limit / catalogBuckets
-			if bucket < limit%catalogBuckets {
-				available[bucket]++
-			}
-			if last := len(pages) - 1; last >= 0 {
-				available[bucket] -= last*catalogPageSize + len(pages[last].routes)
-				result.overfull = result.overfull || available[bucket] < 0
-			}
-		}
-	}
+func (c *catalog) register(ctx context.Context, client corev1client.ConfigMapInterface, pending []route, quota routeQuota) (registration, error) {
+	result := registration{overfull: quota.overfull}
 
 	var additions [catalogBuckets][]route
 	seen := make(map[route]struct{}, len(pending))
@@ -253,7 +272,7 @@ func (c *catalog) register(ctx context.Context, client corev1client.ConfigMapInt
 		bucket := r.bucket()
 		// If the configured limit was lowered around existing history, retain
 		// that history but do not admit any further routes.
-		if limit > 0 && (result.overfull || len(additions[bucket]) >= available[bucket]) {
+		if quota.blocks(bucket, len(additions[bucket])) {
 			result.blocked++
 			continue
 		}

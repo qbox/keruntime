@@ -44,11 +44,11 @@ func TestCatalogObject(t *testing.T) {
 		if tt.label != "" {
 			cm.Labels = map[string]string{catalogLabel: tt.label}
 		}
-		if got := CatalogObject(cm); got != tt.want {
-			t.Errorf("CatalogObject(%q, label=%q) = %t, want %t", tt.name, tt.label, got, tt.want)
+		if got := isCatalogObject(cm); got != tt.want {
+			t.Errorf("isCatalogObject(%q, label=%q) = %t, want %t", tt.name, tt.label, got, tt.want)
 		}
 	}
-	if CatalogObject(nil) {
+	if isCatalogObject(nil) {
 		t.Error("nil ConfigMap marked as catalog")
 	}
 }
@@ -66,7 +66,7 @@ func TestCatalogOnlyDecodesChangedShardsAndRejectsLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := empty.register(ctx, configMaps, []route{base, other}, 0); err != nil {
+	if _, err := empty.register(ctx, configMaps, []route{base, other}, routeQuota{}); err != nil {
 		t.Fatal(err)
 	}
 	for i, r := range []route{base, other} {
@@ -138,7 +138,7 @@ func TestCatalogShardingAndNoDuplicateRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cat.register(ctx, configMaps, append(routes, routes[0]), 0); err != nil {
+	if _, err := cat.register(ctx, configMaps, append(routes, routes[0]), routeQuota{}); err != nil {
 		t.Fatal(err)
 	}
 	persisted, err := readCatalog(ctx, configMaps, nil)
@@ -150,7 +150,7 @@ func TestCatalogShardingAndNoDuplicateRoutes(t *testing.T) {
 		t.Fatal("routes not sharded or deduplicated as expected")
 	}
 	firstPage := pages[0].object.Data[catalogDataKey]
-	if _, err := persisted.register(ctx, configMaps, []route{base}, 0); err != nil {
+	if _, err := persisted.register(ctx, configMaps, []route{base}, routeQuota{}); err != nil {
 		t.Fatal(err)
 	}
 	persisted, err = readCatalog(ctx, configMaps, nil)

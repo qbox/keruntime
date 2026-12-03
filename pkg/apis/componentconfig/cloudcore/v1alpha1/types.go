@@ -339,8 +339,8 @@ type EdgeControllerBuffer struct {
 	// ServiceAccount indicates the buffer of service account token
 	// default 1024
 	ServiceAccountToken int32 `json:"serviceAccountToken,omitempty"`
-	// ReportNode indicates the buffer of report node connection status
-	// default 1024
+	// ReportNode is the shared backlog threshold above which unstarted status
+	// events for the same node are coalesced. Default 1024.
 	ReportNode int32 `json:"reportNode,omitempty"`
 }
 

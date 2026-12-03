@@ -11,6 +11,7 @@ import (
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 )
 
 const certificateSyncPollInterval = 5 * time.Second
@@ -18,57 +19,102 @@ const certificateSyncPollInterval = 5 * time.Second
 var (
 	errCertificateSuperseded = errors.New("certificate delivery superseded by a newer source state")
 	errCertificateIneligible = errors.New("connection not eligible for domain certificate sync")
+	errCertificateNotReady   = errors.New("connection eligible for domain certificate revocation only")
 )
 
+type CertificateAccessStatus string
+
+const (
+	CertificateUnauthenticated CertificateAccessStatus = "no_verified_client_certificate"
+	CertificateExpired         CertificateAccessStatus = "client_certificate_expired"
+	CertificateNodeIneligible  CertificateAccessStatus = "node_ineligible"
+	CertificateNodeNotReady    CertificateAccessStatus = "node_not_ready"
+	CertificateNodeReady       CertificateAccessStatus = "node_ready"
+)
+
+func (s CertificateAccessStatus) canRevoke() bool {
+	return s == CertificateNodeReady || s == CertificateNodeNotReady
+}
+
 type certificateStream struct {
-	catalog  *certsync.Controller
-	limit    *rate.Limiter
-	eligible func() bool
+	catalog     *certsync.Controller
+	limit       *rate.Limiter
+	repairLimit *rate.Limiter
+	access      func() CertificateAccessStatus
 }
 
 // WithCertificateSync must be called before publishing or starting the session.
-func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit *rate.Limiter) {
-	ns.certificateSync = &certificateStream{catalog: catalog, limit: limit}
+func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit, repairLimit *rate.Limiter) {
+	ns.certificateSync = &certificateStream{catalog: catalog, limit: limit, repairLimit: repairLimit}
 }
 
-// SetCertificateEligibility supplies the authorization check for this connection.
-// A nil check leaves certificate delivery disabled. Set before starting the session.
-func (ns *NodeSession) SetCertificateEligibility(eligible func() bool) {
-	ns.certificateSync.eligible = eligible
+// SetCertificateAccess installs the session's authorization check before it starts.
+func (ns *NodeSession) SetCertificateAccess(access func() CertificateAccessStatus) {
+	ns.certificateSync.access = access
 }
 
-// syncCertificates starts each eligible connection from zero: neither a new
-// session nor a reused node name proves that the edge database was wiped.
+func (s *certificateStream) status() CertificateAccessStatus {
+	if s.access == nil {
+		return CertificateUnauthenticated
+	}
+	return s.access()
+}
+
+// A new connection starts at zero: neither reconnecting nor reusing a node
+// name proves that its edge database was wiped. Within a connection, NotReady
+// pauses private-key delivery only, and authorization changes never reset progress.
 func (ns *NodeSession) syncCertificates() {
 	stream := ns.certificateSync
-	if stream.eligible == nil {
+	var reported CertificateAccessStatus
+	setStatus := func(status CertificateAccessStatus) {
+		if status == reported {
+			return
+		}
+		if reported != "" && reported != CertificateNodeReady {
+			monitor.DomainCertificateBlockedSessions.WithLabelValues(string(reported)).Dec()
+		}
+		reported = status
+		if reported != "" && reported != CertificateNodeReady {
+			monitor.DomainCertificateBlockedSessions.WithLabelValues(string(reported)).Inc()
+		}
+	}
+	defer setStatus("")
+	if stream.access == nil {
+		setStatus(CertificateUnauthenticated)
 		klog.Warningf("domain certificate sync disabled for node %s on this connection: no verified client certificate", ns.nodeID)
+		<-ns.ctx.Done()
 		return
 	}
 	var replay certificateReplay
 	ticker := time.NewTicker(certificateSyncPollInterval)
 	defer ticker.Stop()
-	for {
-		if ns.ctx.Err() != nil {
+	for ns.ctx.Err() == nil {
+		status := stream.status()
+		setStatus(status)
+		if status == CertificateExpired {
+			// An established connection cannot present a replacement certificate.
+			<-ns.ctx.Done()
 			return
 		}
-		if stream.eligible() {
+		if status.canRevoke() {
 			if plan := stream.catalog.Snapshot(); plan != nil {
-				err := replay.reconcile(ns.ctx, ns.nodeID, plan, time.Now, func(id certsync.SourceID) error {
+				err := replay.reconcile(ns.ctx, ns.nodeID, plan, time.Now, status == CertificateNodeReady, func(id certsync.SourceID, repair bool) error {
 					return plan.DeliverNodeSource(ns.nodeID, id, func(msg *beehivemodel.Message) error {
-						return ns.deliverCertificate(msg, id, plan.Revision())
+						err := ns.deliverCertificate(msg, id, plan.Revision(), repair)
+						// A large replay can take much longer than a poll. Reflect
+						// delivery authorization changes without waiting for it.
+						if reported != CertificateNodeReady || errors.Is(err, errCertificateNotReady) || errors.Is(err, errCertificateIneligible) {
+							setStatus(stream.status())
+						}
+						return err
 					})
 				}, func() {
 					klog.Warningf("domain certificate sync for node %s: retry capacity or attempt budget exceeded; scheduled background repair", ns.nodeID)
 				})
-				if errors.Is(err, errCertificateIneligible) {
-					replay = certificateReplay{} // Resume from current state when eligibility returns.
-				} else if err != nil {
+				if err != nil && !errors.Is(err, errCertificateIneligible) {
 					return
 				}
 			}
-		} else {
-			replay = certificateReplay{}
 		}
 		select {
 		case <-ns.ctx.Done():
@@ -78,28 +124,47 @@ func (ns *NodeSession) syncCertificates() {
 	}
 }
 
-func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source certsync.SourceID, revision uint64) error {
+func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source certsync.SourceID, revision uint64, repair bool) error {
 	common.TrimMessage(msg)
-	beforeWrite := func(ctx context.Context) error {
-		if limit := ns.certificateSync.limit; limit != nil {
-			if err := limit.Wait(ctx); err != nil {
-				return err
-			}
-		}
-		if eligible := ns.certificateSync.eligible; eligible == nil || !eligible() {
-			return errCertificateIneligible
-		}
-		if catalog := ns.certificateSync.catalog; catalog != nil {
-			// A large initial replay may still be in progress when one source
-			// changes. Do not send that source's known stale writes or retries.
+	stream := ns.certificateSync
+	check := func() error {
+		if catalog := stream.catalog; catalog != nil {
+			// Initial replay may still be in progress when one source changes.
 			if current := catalog.Snapshot(); current != nil && current.SourceChangedAfter(source.Namespace, source.Name, revision) {
 				return errCertificateSuperseded
 			}
 		}
+		status := stream.status()
+		if !status.canRevoke() {
+			return errCertificateIneligible
+		}
+		if msg.GetOperation() != beehivemodel.DeleteOperation && status != CertificateNodeReady {
+			return errCertificateNotReady
+		}
 		return nil
 	}
-	// An ACK is still required after the edge writes/deletes the Secret. The
-	// shared route catalog, not ObjectSync, is responsible for offline recovery.
+	beforeWrite := func(ctx context.Context) error {
+		// Discard stale or unauthorized messages before spending rate tokens.
+		if err := check(); err != nil {
+			return err
+		}
+		if repair && stream.repairLimit != nil {
+			if err := stream.repairLimit.Wait(ctx); err != nil {
+				return err
+			}
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		if stream.limit != nil {
+			if err := stream.limit.Wait(ctx); err != nil {
+				return err
+			}
+		}
+		// State can change while waiting for either limiter.
+		return check()
+	}
+	// An ACK is still required after the edge writes/deletes the Secret.
 	err := ns.writeWithAck(msg, beforeWrite, 1)
 	if err == errCertificateSuperseded {
 		return nil // The newer plan will deliver this source at its own revision.

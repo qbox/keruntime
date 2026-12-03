@@ -48,16 +48,17 @@ func NewMessageHandler(
 	reliableClient reliableclient.Interface,
 	dispatcher dispatcher.MessageDispatcher,
 	certificateSync *certsync.Controller,
-	certificateRate *rate.Limiter,
-	certificateAccess func(conn.ConnectionState, string) func() bool) Handler {
+	certificateRate, certificateRepairRate *rate.Limiter,
+	certificateAccess func(conn.ConnectionState, string) func() session.CertificateAccessStatus) Handler {
 	messageHandler := &messageHandler{
-		KeepaliveInterval: KeepaliveInterval,
-		SessionManager:    manager,
-		MessageDispatcher: dispatcher,
-		reliableClient:    reliableClient,
-		certificateSync:   certificateSync,
-		certificateRate:   certificateRate,
-		certificateAccess: certificateAccess,
+		KeepaliveInterval:     KeepaliveInterval,
+		SessionManager:        manager,
+		MessageDispatcher:     dispatcher,
+		reliableClient:        reliableClient,
+		certificateSync:       certificateSync,
+		certificateRate:       certificateRate,
+		certificateRepairRate: certificateRepairRate,
+		certificateAccess:     certificateAccess,
 	}
 
 	// init handler that process upstream message
@@ -76,10 +77,10 @@ type messageHandler struct {
 	MessageDispatcher dispatcher.MessageDispatcher
 
 	// reliableClient
-	reliableClient    reliableclient.Interface
-	certificateSync   *certsync.Controller
-	certificateRate   *rate.Limiter
-	certificateAccess func(conn.ConnectionState, string) func() bool
+	reliableClient                         reliableclient.Interface
+	certificateSync                        *certsync.Controller
+	certificateRate, certificateRepairRate *rate.Limiter
+	certificateAccess                      func(conn.ConnectionState, string) func() session.CertificateAccessStatus
 
 	lifecycleMu sync.Mutex
 	lifecycles  map[string]*nodeLifecycle
@@ -152,9 +153,9 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	if mh.certificateSync != nil {
-		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate)
+		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate)
 		if mh.certificateAccess != nil {
-			nodeSession.SetCertificateEligibility(mh.certificateAccess(state, nodeID))
+			nodeSession.SetCertificateAccess(mh.certificateAccess(state, nodeID))
 		}
 	}
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -27,8 +28,8 @@ func TestCertificateDeliveryUsesEdgeACKWithoutObjectSync(t *testing.T) {
 			kubeSync := syncclient.NewSimpleClientset()
 			conn := mockconn.NewMockConnection(gomock.NewController(t))
 			ns := NewNodeSession(node, "project", "cloud", conn, time.Minute, common.InitNodeMessagePool(node), kubeSync)
-			ns.WithCertificateSync(nil, nil) // exercising the delivery path, not the plan poller
-			ns.SetCertificateEligibility(func() bool { return true })
+			ns.WithCertificateSync(nil, nil, nil) // exercising the delivery path, not the plan poller
+			ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeReady })
 			conn.EXPECT().Close().Return(nil)
 			defer ns.Terminating()
 			resource := "default/secret/domain-cert/app/example.com"
@@ -48,7 +49,7 @@ func TestCertificateDeliveryUsesEdgeACKWithoutObjectSync(t *testing.T) {
 				done.Wait()
 				return nil
 			})
-			if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1); err != nil {
+			if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1, false); err != nil {
 				t.Fatal(err)
 			}
 			if actions := kubeSync.Actions(); len(actions) != 0 {
@@ -61,13 +62,13 @@ func TestCertificateDeliveryUsesEdgeACKWithoutObjectSync(t *testing.T) {
 func TestCertificateWriteErrorClosesSession(t *testing.T) {
 	conn := mockconn.NewMockConnection(gomock.NewController(t))
 	ns := NewNodeSession("edge-1", "project", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
-	ns.WithCertificateSync(nil, nil)
-	ns.SetCertificateEligibility(func() bool { return true })
+	ns.WithCertificateSync(nil, nil, nil)
+	ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeReady })
 	msg := beehivemodel.NewMessage("").FillBody(&corev1.Secret{})
 	writeErr := errors.New("transport closed")
 	conn.EXPECT().WriteMessageAsync(msg).Return(writeErr)
 	conn.EXPECT().Close().Return(nil)
-	if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1); !errors.Is(err, writeErr) {
+	if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1, false); !errors.Is(err, writeErr) {
 		t.Fatalf("got %v, want transport error", err)
 	}
 	if ns.ctx.Err() == nil || ns.GetTerminateErr() != TransportErr {
@@ -80,13 +81,35 @@ func TestCertificateWithholdsWireWriteWhileIneligible(t *testing.T) {
 	ns := NewNodeSession("edge-1", "p", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
 	conn.EXPECT().Close().Return(nil)
 	defer ns.Terminating()
-	ns.WithCertificateSync(nil, nil)
-	for _, eligible := range []func() bool{nil, func() bool { return false }} {
-		ns.SetCertificateEligibility(eligible)
-		msg := beehivemodel.NewMessage("").FillBody(&corev1.Secret{})
-		if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1); !errors.Is(err, errCertificateIneligible) {
-			t.Fatalf("got %v, want ineligible", err)
+	limiter := rate.NewLimiter(rate.Every(time.Hour), 1)
+	ns.WithCertificateSync(nil, limiter, rate.NewLimiter(rate.Every(time.Hour), 1))
+	for _, status := range []CertificateAccessStatus{CertificateUnauthenticated, CertificateExpired, CertificateNodeIneligible, CertificateNodeNotReady} {
+		ns.SetCertificateAccess(func() CertificateAccessStatus { return status })
+		for _, operation := range []string{beehivemodel.UpdateOperation, beehivemodel.DeleteOperation} {
+			msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge-1/default/secret/cert/app/domain", operation)
+			want := errCertificateIneligible
+			if status == CertificateNodeNotReady {
+				if operation == beehivemodel.DeleteOperation {
+					continue // Covered after checks that nothing spent the limiter token.
+				}
+				want = errCertificateNotReady
+			}
+			if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1, true); !errors.Is(err, want) {
+				t.Fatalf("status=%v operation=%v: got %v, want %v", status, operation, err, want)
+			}
 		}
+	}
+	ctx, cancel := context.WithTimeout(ns.ctx, time.Second)
+	defer cancel()
+	ns.ctx = ctx // The authorized revocation must still have the one available rate token.
+	ns.SetCertificateAccess(func() CertificateAccessStatus { return CertificateNodeNotReady })
+	msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge-1/default/secret/cert/app/domain", beehivemodel.DeleteOperation)
+	conn.EXPECT().WriteMessageAsync(msg).DoAndReturn(func(sent *beehivemodel.Message) error {
+		ns.ReceiveMessageAck(sent.GetID())
+		return nil
+	})
+	if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1, true); err != nil {
+		t.Fatalf("NotReady node did not receive revocation: %v", err)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/httpserver"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/udsserver"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
@@ -51,14 +52,14 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 		clusterObjectSyncInformer.Lister(), client.GetCRDClient())
 
 	var certificateSync *certsync.Controller
-	var certificateRate *rate.Limiter
-	var access func(conn.ConnectionState, string) func() bool
+	var certificateRate, certificateRepairRate *rate.Limiter
+	var access func(conn.ConnectionState, string) func() session.CertificateAccessStatus
 	monitor.DomainCertificateCatalogHealthy.Set(-1)
 	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
 		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
 		secrets, nodes := core.Secrets(), core.Nodes()
 		nodeLister, nodesSynced := nodes.Lister(), nodes.Informer().HasSynced
-		access = func(state conn.ConnectionState, nodeID string) func() bool {
+		access = func(state conn.ConnectionState, nodeID string) func() session.CertificateAccessStatus {
 			return certificateAccess(nodeLister, nodesSynced, hubconfig.Config.Ca, state, nodeID)
 		}
 		routeLimit, perSecond, burst := modules.CloudHub.DomainCertificateSyncMaxRoutes, modules.CloudHub.DomainCertificateSyncMessagesPerSecond, modules.CloudHub.DomainCertificateSyncBurst
@@ -83,10 +84,12 @@ func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
 			}))
 		// Bound the per-CloudCore load when many edges reconnect together.
 		certificateRate = rate.NewLimiter(rate.Limit(perSecond), burst)
+		// Background repair uses at most 5% of the steady-state replica budget.
+		certificateRepairRate = rate.NewLimiter(rate.Limit(perSecond)/20, 1)
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, access)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access)
 
 	ch := &cloudHub{
 		enable:          modules.CloudHub.Enable,

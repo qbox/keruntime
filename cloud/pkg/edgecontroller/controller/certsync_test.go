@@ -85,8 +85,8 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	hubconfig.Config = hubconfig.Configure{}
 	uc.dispatchSecretList("node", secrets)
 	uc.dispatchConfigMapList("node", configMaps)
-	if got, want := len(layer.sent), len(secrets)+2; got != want || layer.sent[got-1].GetContent() != prefixOnly {
-		t.Errorf("disabled feature: expected all Secrets, ordinary ConfigMap and the prefix-only ConfigMap, got %d messages", got)
+	if got, want := len(layer.sent), len(secrets)+len(configMaps); got != want || layer.sent[got-1].GetContent() != prefixOnly {
+		t.Errorf("disabled feature: expected all Secrets and ConfigMaps, got %d messages", got)
 	}
 
 	hubconfig.Config.DomainCertificateSyncNamespace = catalogNamespace
@@ -94,7 +94,7 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	layer.sent = nil
 	uc.dispatchSecretList("node", secrets)
 	uc.dispatchConfigMapList("node", configMaps)
-	if len(layer.sent) != 4 || layer.sent[0].GetContent() != ordinary || layer.sent[1].GetContent() != outsideSource || layer.sent[2].GetContent() != ordinaryConfigMap || layer.sent[3].GetContent() != prefixOnly {
+	if len(layer.sent) != 5 || layer.sent[0].GetContent() != ordinary || layer.sent[1].GetContent() != outsideSource || layer.sent[2].GetContent() != otherNamespace || layer.sent[3].GetContent() != ordinaryConfigMap || layer.sent[4].GetContent() != prefixOnly {
 		t.Errorf("enabled feature: expected only unmanaged Secrets and non-catalog ConfigMaps, got %d messages", len(layer.sent))
 	}
 
@@ -110,7 +110,7 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 		{"catalog prefix without label", "node", prefixOnly.Namespace, model.ResourceTypeConfigmap, prefixOnly.Name, false},
 		{"ordinary Secret", "node", ordinary.Namespace, model.ResourceTypeSecret, ordinary.Name, false},
 		{"internal catalog", "node", catalog.Namespace, model.ResourceTypeConfigmap, catalog.Name, true},
-		{"same catalog name outside internal namespace", "node", otherNamespace.Namespace, model.ResourceTypeConfigmap, otherNamespace.Name, true},
+		{"same catalog name outside internal namespace", "node", otherNamespace.Namespace, model.ResourceTypeConfigmap, otherNamespace.Name, false},
 		{"ordinary ConfigMap in catalog namespace", "node", ordinaryConfigMap.Namespace, model.ResourceTypeConfigmap, ordinaryConfigMap.Name, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,8 +149,8 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 		}
 	}
 	for _, cm := range []*v1.ConfigMap{catalog, otherNamespace} {
-		if _, err := kubeClientGet(uc, cm.Namespace, cm.Name, model.ResourceTypeConfigmap, model.Message{}); !errors.IsNotFound(err) {
-			t.Errorf("disabled feature exposed catalog ConfigMap %s/%s: %v", cm.Namespace, cm.Name, err)
+		if obj, err := kubeClientGet(uc, cm.Namespace, cm.Name, model.ResourceTypeConfigmap, model.Message{}); err != nil || obj != cm {
+			t.Errorf("disabled feature excluded ConfigMap %s/%s: %v", cm.Namespace, cm.Name, err)
 		}
 	}
 }

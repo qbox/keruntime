@@ -20,6 +20,15 @@ type replayTestPlan struct {
 }
 
 func (p replayTestPlan) Revision() uint64 { return p.rev }
+func (p replayTestPlan) SourceRevision(id certsync.SourceID) uint64 {
+	for _, source := range p.sources {
+		if source.name == id.Name {
+			return source.changed
+		}
+	}
+	return 0
+}
+
 func (p replayTestPlan) VisitNodeSources(_ string, since, through uint64, after certsync.SourceID, visit func(certsync.SourceID) error) error {
 	for _, source := range p.sources {
 		if source.changed > since && source.changed <= through && source.name > after.Name {
@@ -40,7 +49,7 @@ func TestCertificateReplayIsolatesFailureAndBacksOff(t *testing.T) {
 		t.Helper()
 		now = now.Add(advance)
 		got = nil
-		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(id certsync.SourceID) error {
+		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, true, func(id certsync.SourceID, repair bool) error {
 			got = append(got, id.Name)
 			if id.Name == "b" && broken {
 				return ErrWaitTimeout
@@ -72,12 +81,15 @@ func TestCertificateReplayContinuesWhenFullAndRepairsOverflow(t *testing.T) {
 	}
 	first.sources = append(first.sources, testSource{"healthy", 1})
 	wantDisruption := 0
-	var got []string
+	var got, repaired []string
 	run := func(plan replayTestPlan, heal bool) {
 		t.Helper()
 		got = nil
-		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(id certsync.SourceID) error {
+		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, true, func(id certsync.SourceID, repair bool) error {
 			got = append(got, id.Name)
+			if repair {
+				repaired = append(repaired, id.Name)
+			}
 			if !heal && id.Name < "healthy" {
 				return ErrWaitTimeout
 			}
@@ -107,7 +119,7 @@ func TestCertificateReplayContinuesWhenFullAndRepairsOverflow(t *testing.T) {
 			foundOverflow = foundOverflow || name == overflow
 		}
 	}
-	if !foundOverflow || replay.recoverUntil != 0 {
+	if !foundOverflow || !reflect.DeepEqual(repaired, []string{overflow}) || replay.repair.active.through != 0 {
 		t.Fatalf("overflow source was not retried: %+v", replay)
 	}
 }
@@ -118,7 +130,7 @@ func TestCertificateReplayMovesExhaustedSourceToRepair(t *testing.T) {
 	plan := replayTestPlan{rev: 1, sources: []testSource{{"broken", 1}}}
 	attempts, degraded := 0, 0
 	for i := 0; i < maxCertificateAttemptsPerSource; i++ {
-		if err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, func(certsync.SourceID) error {
+		if err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, true, func(certsync.SourceID, bool) error {
 			attempts++
 			return ErrWaitTimeout
 		}, func() { degraded++ }); err != nil {
@@ -126,7 +138,42 @@ func TestCertificateReplayMovesExhaustedSourceToRepair(t *testing.T) {
 		}
 		now = now.Add(certificateRetryMax)
 	}
-	if attempts != maxCertificateAttemptsPerSource || len(replay.failed) != 0 || degraded != 1 || replay.recoverAt.IsZero() {
+	if attempts != maxCertificateAttemptsPerSource || len(replay.failed) != 0 || degraded != 1 || replay.repairAt.IsZero() {
 		t.Fatalf("retry attempt budget not enforced: attempts=%d alerts=%d replay=%+v", attempts, degraded, replay)
+	}
+}
+
+func TestCertificateReplayPreservesProgressAcrossReadinessAndAuthorizationChanges(t *testing.T) {
+	var replay certificateReplay
+	plan := replayTestPlan{1, []testSource{{"a", 1}, {"b", 1}}}
+	now := time.Now()
+	var got []string
+	blocked := map[string]error{}
+	run := func(ready bool, wantErr error, want ...string) {
+		t.Helper()
+		got = nil
+		err := replay.reconcile(context.Background(), "edge", plan, func() time.Time { return now }, ready, func(id certsync.SourceID, _ bool) error {
+			got = append(got, id.Name)
+			return blocked[id.Name]
+		}, func() { t.Error("eligibility changes are not repair failures") })
+		if err != wantErr || !reflect.DeepEqual(got, want) {
+			t.Fatalf("delivery = %v, %v; want %v, %v", got, err, want, wantErr)
+		}
+	}
+	blocked["b"] = errCertificateIneligible
+	run(true, errCertificateIneligible, "a", "b")
+	delete(blocked, "b")
+	run(true, nil, "b")
+	// While NotReady, a live update is held, but a later deletion still runs.
+	plan = replayTestPlan{2, []testSource{{"a", 1}, {"b", 1}, {"live", 2}, {"revoked", 2}}}
+	blocked["live"] = errCertificateNotReady
+	run(false, nil, "live", "revoked")
+	run(false, nil)
+	delete(blocked, "live")
+	run(true, nil, "live")
+	run(false, nil)
+	run(true, nil)
+	if replay.scanned != 2 || len(replay.failed) != 0 {
+		t.Fatalf("readiness transition lost replay progress: %+v", replay)
 	}
 }

@@ -31,7 +31,6 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"hash/fnv"
 	"net/http"
 	"sort"
 	"strings"
@@ -125,7 +124,7 @@ type UpstreamController struct {
 	ruleStatusChan            chan model.Message
 	createLeaseChan           chan model.Message
 	queryLeaseChan            chan model.Message
-	nodeConnectionShards      []chan nodeConnectionEvent
+	nodeConnectionReports     *nodeConnectionQueue
 
 	// lister
 	podLister       corelisters.PodLister
@@ -192,9 +191,7 @@ func (uc *UpstreamController) Start() error {
 	for i := 0; i < int(uc.config.Load.UpdateRuleStatusWorkers); i++ {
 		go uc.updateRuleStatus()
 	}
-	for _, shard := range uc.nodeConnectionShards {
-		go uc.reportNodeConnectionStatus(beehiveContext.GetContext(), shard)
-	}
+	uc.nodeConnectionReports.start(beehiveContext.GetContext(), int(uc.config.Load.ReportNodeConnectionStatusWorks), uc.reportNodeConnectionEvent)
 	return nil
 }
 
@@ -280,59 +277,26 @@ func (uc *UpstreamController) dispatchMessage() {
 
 const nodeConnectionReportTimeout = 30 * time.Second
 
-type nodeConnectionEvent struct {
-	msg    model.Message
-	nodeID string
-}
-
-func newNodeConnectionShards(workers, buffer int) []chan nodeConnectionEvent {
-	if workers < 1 {
-		// A configured zero must not leave the upstream dispatcher waiting
-		// forever for a worker. Connect also triggers config/Secret snapshots.
-		workers = 1
-	}
-	shards := make([]chan nodeConnectionEvent, workers)
-	for i := range shards {
-		size := buffer / workers
-		if i < buffer%workers {
-			size++
-		}
-		shards[i] = make(chan nodeConnectionEvent, size)
-	}
-	return shards
-}
-
 func (uc *UpstreamController) enqueueNodeConnectionEvent(ctx context.Context, msg model.Message) {
+	if ctx.Err() != nil {
+		return
+	}
 	nodeID, err := messagelayer.GetNodeID(msg)
 	if err != nil {
 		klog.Errorf("get node id from message failed: %v", err)
 		return
 	}
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(nodeID))
-	shard := uc.nodeConnectionShards[hash.Sum32()%uint32(len(uc.nodeConnectionShards))]
-	// The single upstream dispatcher enqueues in receive order. Each node
-	// always uses the same FIFO/worker, so its next POST waits for the
-	// previous attempt to finish. A full shard applies backpressure rather
-	// than dropping connect events (which also trigger legacy snapshots).
-	select {
-	case shard <- nodeConnectionEvent{msg: msg, nodeID: nodeID}:
-	case <-ctx.Done():
-	}
-}
-
-func (uc *UpstreamController) reportNodeConnectionStatus(ctx context.Context, shard <-chan nodeConnectionEvent) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case event := <-shard:
-			uc.reportNodeConnectionEvent(ctx, event)
-		}
-	}
+	uc.nodeConnectionReports.add(nodeConnectionEvent{msg: msg, nodeID: nodeID})
 }
 
 func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, event nodeConnectionEvent) {
+	// The legacy snapshot is local and must not depend on status HTTP
+	// succeeding (or wait for the reporting deadline to expire).
+	if event.msg.GetOperation() == common.NodeConnectOperation {
+		go func() { uc.dispatchConfigMapList(event.nodeID, uc.queryConfigMapList("")) }()
+		go func() { uc.dispatchSecretList(event.nodeID, uc.querySecretList("")) }()
+	}
+
 	content, err := event.msg.GetContentData()
 	if err != nil {
 		klog.Errorf("get message content data failed: %v", err)
@@ -358,28 +322,6 @@ func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, eve
 		klog.Info("report node connection status successfully!")
 	}
 	resp.Body.Close()
-
-	uc.syncConfigToEdge(content, event.nodeID)
-}
-
-func (uc *UpstreamController) syncConfigToEdge(content []byte, nodeId string) {
-	body := make(map[string]interface{})
-	err := json.Unmarshal(content, &body)
-	if err != nil {
-		klog.Errorf("json unmarshal node connection messsage body failed: %v", err)
-		return
-	}
-	if body["eventType"] == common.NodeConnectOperation {
-		go func() {
-			configMapList := uc.queryConfigMapList("")
-			uc.dispatchConfigMapList(nodeId, configMapList)
-		}()
-
-		go func() {
-			secretList := uc.querySecretList("")
-			uc.dispatchSecretList(nodeId, secretList)
-		}()
-	}
 }
 
 func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList []*v1.ConfigMap) {
@@ -387,7 +329,7 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 		return
 	}
 	for _, configMap := range configMapList {
-		if certsync.CatalogObject(configMap) {
+		if certsync.CatalogObjectInNamespace(configMap, hubconfig.Config.DomainCertificateSyncNamespace) {
 			continue
 		}
 		appName, _ := parseNativeLabels(configMap.Labels)
@@ -819,7 +761,7 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	case model.ResourceTypeConfigmap:
 		var cm *v1.ConfigMap
 		cm, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
-		if err == nil && certsync.CatalogObject(cm) {
+		if err == nil && certsync.CatalogObjectInNamespace(cm, hubconfig.Config.DomainCertificateSyncNamespace) {
 			return nil, errors.NewNotFound(v1.Resource("configmaps"), name)
 		}
 		obj = cm
@@ -1618,6 +1560,6 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 	uc.createLeaseChan = make(chan model.Message, config.Buffer.CreateLease)
 	uc.queryLeaseChan = make(chan model.Message, config.Buffer.QueryLease)
 	uc.ruleStatusChan = make(chan model.Message, config.Buffer.UpdateNodeStatus)
-	uc.nodeConnectionShards = newNodeConnectionShards(int(config.Load.ReportNodeConnectionStatusWorks), int(config.Buffer.ReportNode))
+	uc.nodeConnectionReports = newNodeConnectionQueue(int(config.Buffer.ReportNode))
 	return uc, nil
 }

@@ -57,7 +57,10 @@ type Controller struct {
 	reportStatus     func(bool)
 	dirty            chan struct{}
 
-	catalog  *catalog // Only accessed by the reconciliation goroutine.
+	// Only accessed by the reconciliation goroutine. Keep no Secret data for
+	// quota-blocked sources across refreshes.
+	catalog  *catalog
+	blocked  map[sourceKey]confirmation
 	mu       sync.RWMutex
 	snapshot *Snapshot
 }
@@ -392,6 +395,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
 
+	quota := catalog.quota(c.routeLimit)
 	inputs := make([]sourceInput, len(keys))
 	var needed []*sourceInput
 	for i, key := range keys {
@@ -403,6 +407,15 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		if old := input.old; old != nil && old.state == input.cached && equalRoutes(old.routes, input.routes) &&
 			(!old.state.managed || old.live != "") {
 			input.state, input.live = old.state, old.live
+		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && equalRoutes(blocked.routes, input.routes) &&
+			quota.blocks(blocked.state.route.bucket(), 0) {
+			if _, admitted := catalog.routes[blocked.state.route]; !admitted {
+				input.state = blocked.state
+				continue
+			}
+			// Even when the bucket is full, a remotely admitted route needs
+			// a fresh confirmation to obtain its live body.
+			needed = append(needed, input)
 		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes) {
 			input.state, input.live = verified.state, verified.live
 		} else {
@@ -441,7 +454,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	// Register before making any live Secret or tombstone visible to sessions.
 	// Failed writes leave the last plan intact. Quota rejects only new routes:
 	// rotations and deletions of previously admitted routes still proceed.
-	registered, err := catalog.register(ctx, configMaps, pending, c.routeLimit)
+	registered, err := catalog.register(ctx, configMaps, pending, quota)
 	if err != nil {
 		return err
 	}
@@ -453,6 +466,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		next.revision = previous.revision + 1
 	}
 	changed := previous == nil
+	var blocked map[sourceKey]confirmation
 	for _, input := range inputs {
 		routes, live := input.routes, input.live
 		if input.state.managed {
@@ -462,6 +476,13 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 				sortRoutes(routes)
 			} else if _, exists := catalog.routes[r]; !exists {
 				live = ""
+				// If the informer is behind, do not cache the mismatch.
+				if input.state == input.cached {
+					if blocked == nil {
+						blocked = make(map[sourceKey]confirmation)
+					}
+					blocked[input.key] = confirmation{cached: input.cached, state: input.state, routes: routes}
+				}
 			}
 		}
 		if len(routes) == 0 {
@@ -474,6 +495,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		changed = true
 		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision})
 	}
+	c.blocked = blocked
 	if changed {
 		next.indexRecipients()
 		c.mu.Lock()

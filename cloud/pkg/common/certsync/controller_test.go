@@ -543,22 +543,77 @@ func TestRouteQuotaPreservesRotationsRevocationsAndStatus(t *testing.T) {
 	if err := store.Delete(rotated); err != nil {
 		t.Fatal(err)
 	}
+	client.ClearActions()
 	if err := c.refresh(ctx); err == nil || !strings.Contains(err.Error(), "1 new routes blocked") {
 		t.Fatalf("expected unchanged quota rejection: %v", err)
 	}
+	for _, action := range client.Actions() {
+		if action.GetResource().Resource == "secrets" {
+			name, _ := action.(k8stesting.GetAction)
+			if name == nil || name.GetName() == blocked.Name {
+				t.Fatalf("unchanged quota rejection re-read the blocked Secret: %v", action)
+			}
+		}
+	}
 	visit(t, c.Snapshot(), "node-a", rotatedPlan.Revision(), "delete active/app/domain")
+	updatedBlocked := blocked.DeepCopy()
+	updatedBlocked.ResourceVersion = "2"
+	revise(t, client, store, updatedBlocked)
+	client.ClearActions()
+	if err := c.refresh(ctx); err == nil {
+		t.Fatal("unchanged route should still hit quota")
+	}
+	if got := c.blocked[sourceKey{namespace: blocked.Namespace, name: blocked.Name}]; got.state.version != "2" || got.live != "" {
+		t.Fatalf("expected changed Secret to be reconfirmed and cached without a body, got version %q, has body %t", got.state.version, got.live != "")
+	}
 	if err := client.CoreV1().Secrets(blocked.Namespace).Delete(ctx, blocked.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Delete(blocked); err != nil {
+	if err := store.Delete(updatedBlocked); err != nil {
 		t.Fatal(err)
 	}
 	refresh(t, c)
-	if want := []bool{false, true, false, false, true}; !reflect.DeepEqual(health, want) {
+	if want := []bool{false, true, false, false, false, true}; !reflect.DeepEqual(health, want) {
 		t.Fatalf("health = %v, want %v", health, want)
 	}
 	if len(c.catalog.routes) != 1 {
 		t.Fatalf("blocked route was persisted: %d total catalog routes", len(c.catalog.routes))
+	}
+}
+
+func TestQuotaCacheReconfirmsBeforeAdmission(t *testing.T) {
+	ctx := context.Background()
+	active := certificate("active", "app", "domain", "active-uid", "1")
+	waiting := certificate("waiting", "app", "domain", "waiting-uid", "1")
+	for i := 0; stateOf(waiting).route.bucket() != stateOf(active).route.bucket(); i++ {
+		waiting.Labels[constants.Domain] = fmt.Sprintf("waiting-%d", i)
+	}
+	client := fake.NewSimpleClientset(active)
+	c, store := testControllerWithOptions(client, []Option{WithRouteLimit(catalogBuckets)}, active)
+	refresh(t, c)
+	if _, err := client.CoreV1().Secrets(waiting.Namespace).Create(ctx, waiting, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(waiting); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.refresh(ctx); err == nil || !strings.Contains(err.Error(), "1 new routes blocked") {
+		t.Fatalf("expected a blocked route, got %v", err)
+	}
+	// The authority has advanced but the informer has not seen it yet. If
+	// there is space again, a negative cache hit must not register stale state.
+	current := waiting.DeepCopy()
+	current.ResourceVersion = "2"
+	current.Labels[constants.Domain] = "replacement"
+	if _, err := client.CoreV1().Secrets(current.Namespace).Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.routeLimit = 2 * catalogBuckets
+	previous := c.Snapshot().Revision()
+	plan := refresh(t, c)
+	messages := visit(t, plan, "node-a", previous, "update waiting/app/replacement")
+	if messages[0].GetResourceVersion() != current.ResourceVersion || len(c.blocked) != 0 {
+		t.Fatal("quota recovery did not use the current authoritative Secret")
 	}
 }
 

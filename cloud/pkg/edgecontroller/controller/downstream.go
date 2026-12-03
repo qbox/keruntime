@@ -109,7 +109,7 @@ func (dc *DownstreamController) syncConfigMap() {
 				klog.Warningf("object type: %T unsupported", e.Object)
 				continue
 			}
-			if certsync.CatalogObject(configMap) {
+			if certsync.CatalogObjectInNamespace(configMap, hubconfig.Config.DomainCertificateSyncNamespace) {
 				if e.Type == watch.Deleted {
 					dc.lc.DeleteConfigMap(configMap.Namespace, configMap.Name)
 				}

@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/viaduct/pkg/conn"
 )
@@ -16,7 +17,7 @@ import (
 // the CA's trust domain; their generic subject does not authenticate node_id
 // or project_id. The named Ready Edge Node check is additional authorization,
 // not a substitute for certificate verification.
-func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDER []byte, state conn.ConnectionState, nodeID string) func() bool {
+func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDER []byte, state conn.ConnectionState, nodeID string) func() session.CertificateAccessStatus {
 	if nodeID == "" || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
 		return nil
 	}
@@ -53,22 +54,25 @@ func certificateAccess(lister corev1listers.NodeLister, synced func() bool, caDE
 			expires = until
 		}
 	}
-	return func() bool {
-		if !synced() || !time.Now().Before(expires) {
-			return false
+	return func() session.CertificateAccessStatus {
+		if !time.Now().Before(expires) {
+			return session.CertificateExpired
+		}
+		if !synced() {
+			return session.CertificateNodeIneligible
 		}
 		node, err := lister.Get(nodeID)
 		if err != nil || node.DeletionTimestamp != nil {
-			return false
+			return session.CertificateNodeIneligible
 		}
 		if _, edge := node.Labels[constants.EdgeNodeLabel]; !edge {
-			return false
+			return session.CertificateNodeIneligible
 		}
 		for _, condition := range node.Status.Conditions {
-			if condition.Type == corev1.NodeReady {
-				return condition.Status == corev1.ConditionTrue
+			if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
+				return session.CertificateNodeReady
 			}
 		}
-		return false
+		return session.CertificateNodeNotReady
 	}
 }

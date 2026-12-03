@@ -35,9 +35,15 @@ and must not contain duplicates. `domainCertificateSyncMaxRoutes` must be `0`
 `cloudCore.modules.cloudHub` in Helm values. CloudCore needs `get/list/watch` on
 the source Secrets, `list/watch` on Nodes, and `list/create/update` on ConfigMaps
 in the catalog namespace. The standard CloudCore role already
-includes these privileges. Only ConfigMaps with both the reserved
+includes these privileges. Use an existing dedicated namespace and restrict
+ConfigMap writes there to CloudCore and trusted operators. A writer can create a
+malformed marked shard that prevents refresh from publishing new rotations or
+revocations. The chart does not create the namespace or narrow the standard
+CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
+configured catalog namespace and only with both the reserved
 `kubeedge-certsync-routes-` prefix and the `certsync.kubeedge.io/catalog=routes-v1`
-label are excluded from legacy watch, replay and query, even after disabling sync.
+label. When the feature is disabled, those ConfigMaps follow ordinary rules.
+The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
 `native`, and both `appName` and `domain` are non-empty. `nodeName` absent means
@@ -49,20 +55,33 @@ that also need to be mounted by Pods or queried through the legacy path. Secrets
 outside the allowlist and ordinary Secrets, ConfigMaps and Pods
 remain on their legacy paths. Neither EdgeCore nor AppSD needs an upgrade.
 
-The managed stream (updates and tombstones) requires a valid client-auth
-certificate from the CloudCore CA and an existing Kubernetes Node with the edge
-role label and `Ready=True`. CloudHub requests the existing EdgeCore TLS client
-certificate without changing admission for ordinary traffic. It waits for the
-Node cache to sync and rechecks membership and readiness before each send. A
-node that regains eligibility receives a fresh replay. Verify certificate
-issuance, renewal and readiness on canary nodes before rollout.
+The managed stream requires a valid client-auth certificate from the CloudCore
+CA and an existing Kubernetes Node with the edge role label. Only updates
+carrying keys also require `Ready=True`. Authenticated NotReady/Unknown nodes
+still receive revocations. When a node becomes Ready on the same connection,
+CloudHub resumes the withheld updates without replaying every unchanged source.
+These checks do not change legacy connection admission.
 
-Existing EdgeCore client certificates establish membership in the CA's trust
-domain, but do not cryptographically bind the `node_id` or `project_id` header.
-The node lookup is not proof of identity, and this stream does **not** provide
-isolation between projects sharing a CA/CloudHub. Only enable it on a trusted
-edge network within a single trust domain; keep certificate enrollment and
-client credentials protected. Do not enable it for mutually untrusted projects.
+CloudHub must receive the client certificate on its own TLS connection. Use
+TLS passthrough if a proxy stands in front of it. Terminating TLS before
+CloudHub without passing the original TLS connection can leave edges connected
+but without managed updates or deletes. After client certificate expiry or CA
+rotation, verify that EdgeCore reconnects with a currently trusted certificate.
+Reloading a renewed certificate alone cannot change an already-open connection.
+Watch `KeRuntime_CloudHub_domain_certificate_blocked_sessions` by `reason` for
+missing or unverified certificates, expired certificates, ineligible nodes, and
+NotReady nodes. Catalog health can still be healthy when delivery is blocked.
+
+**`nodeName` is a routing hint, not a confidentiality boundary.** Existing
+EdgeCore certificates establish membership in the CA's trust domain, but do not
+authenticate the `node_id` or `project_id` header. A holder of a valid
+client certificate under that CA can claim another Ready edge node's name and
+receive its directed certificates, including private keys. Only enable this
+feature among mutually trusted nodes and projects within the same CA trust
+domain. Protect enrollment and client credentials. Do not use directed routes
+for isolation between nodes or projects that do not trust one another. Binding
+a certificate to a node requires enrollment to authorize the node name before
+signing, not just comparing the header with a CSR-supplied subject.
 
 ## Delivery and recovery
 
@@ -72,22 +91,18 @@ requires ACKs within each source; a missing ACK backs off only that source
 and lets other sources proceed. Each connection retains up to 32 active retry
 sources. When the set fills or a source exhausts five attempts, CloudCore logs
 that background repair was scheduled. New revisions continue to be delivered;
-small batched repair scans of current desired state revisit deferred sources.
-Repair may resend already-applied operations but does not forget pending
-revocations. Operations on the same source remain ordered. On any new connection it replays
-current certificates and retired keys for that node; it
-does not assume an EdgeCore restart or redeployment cleared SQLite. Retired keys
+small batched scans revisit the affected source and revision ranges. A single
+exhausted source does not trigger a full replay. A range can include already
+applied sources. Background scan traffic uses a separate limiter capped at 5%
+of the configured per-replica message rate and also counts against the overall
+limit. Repair does not forget pending revocations. Operations on the same source
+remain ordered. A new connection replays current certificates and retired keys
+for that node, even after an EdgeCore restart or redeployment. Retired keys
 are retained without a TTL: a removed key might still be present on an edge
 that has been offline for an arbitrary duration. A same-key replacement wins
 over an older deletion, and changing a route retires the old exact suffix.
 This is eventual reconciliation, not a cross-connection write fence. An ACK
-confirms edge metadata handling, not application reload. One worker per shard
-starts a node's HTTP status reports in lifecycle order within a CloudCore
-replica, with a 30-second deadline per request. Full queues still apply
-backpressure rather than dropping connect events (which also trigger legacy
-snapshots). This does not order legacy snapshot goroutines, remote effects after
-a timeout, or reports sent by different CloudCore replicas. A reconnect that
-replaces a session does not consume a second node slot in either sync mode.
+confirms edge metadata handling, not application reload.
 
 The catalog scales with active and historical **distinct routes**, and is shared
 across CloudCore replicas. Full replay still sends one message per applicable
@@ -108,9 +123,11 @@ managed certificate routes are withheld until a valid plan is published. Watch
 `KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-1` disabled, `0`
 initializing/degraded, `1` healthy) and the catalog error logs. After startup a
 failed refresh retains the last valid plan. Initial and large reconciliations
-request complete Secret objects only for `configType=native`; unmatched
-known names are confirmed via targeted GETs or a paged metadata-only LIST, so
-unrelated Secret `.data` fields are not returned as part of the bulk scan.
+list complete Secret objects with `configType=native`, including native Secrets
+not managed by certificate sync. Unmatched known names use targeted full GETs
+for small sets or a paged metadata-only LIST for larger sets. The latter does
+not return Secret `.data`. Stable quota rejections reuse confirmed metadata,
+not Secret bodies, until the observed Secret or applicable catalog state changes.
 Check the namespace, access, quota and shard integrity before restarting
 affected CloudCore replicas.
 
@@ -125,6 +142,17 @@ namespace to the legacy path. Do not prune historical routes without proof that
 no edge cache can still hold the old keys, even if a Node object was removed.
 
 ## Rollout and legacy ObjectSync cleanup
+
+Upgrading changes connection reporting even with certificate sync disabled.
+A reconnect that replaces an existing session does not consume an additional
+node slot. Internal connect publication failure is logged and does not close
+the session. HTTP status reports start in order for each node within a replica
+and use a 30-second deadline. Above the shared `edgeController.buffer.reportNode`
+backlog threshold, unstarted reports for the same node can be coalesced to the
+latest state without blocking the upstream dispatcher. A processed connect
+triggers the legacy ConfigMap and Secret snapshots independently of the HTTP
+result. This does not order the snapshot goroutines, reports from different
+CloudCore replicas, or remote effects after a timeout.
 
 1. Audit certificate labels, dedicated usage, namespace/RBAC and existing
    reconciliation health. Existing ObjectSync caches still need to list the

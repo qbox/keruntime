@@ -42,7 +42,9 @@ cloudCore:
       dnsNames:
         - ""
       nodeLimit: "1000"
-      # Use an existing catalog namespace and explicitly allowlist certificate Secret namespaces to opt in.
+      # To opt in, use an existing, restricted catalog namespace and allowlist the certificate Secret namespaces.
+      # Requires websocket.enable=true, quic.enable=false and clients presenting a trusted client certificate.
+      # nodeName is routing only, not isolation from other holders of certificates under the same CA.
       domainCertificateSyncNamespace: ""
       domainCertificateSyncSourceNamespaces: []
       domainCertificateSyncMaxRoutes: 10000

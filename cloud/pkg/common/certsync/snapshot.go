@@ -47,8 +47,15 @@ func (s *Snapshot) Revision() uint64 {
 // SourceChangedAfter reports whether this Secret has a newer desired state
 // than the revision a session is currently replaying.
 func (s *Snapshot) SourceChangedAfter(namespace, name string, revision uint64) bool {
-	p := s.bySource[sourceKey{namespace: namespace, name: name}]
-	return p != nil && p.changed > revision
+	return s.SourceRevision(SourceID{Namespace: namespace, Name: name}) > revision
+}
+
+// SourceRevision returns the revision of a source's last change, or zero if absent.
+func (s *Snapshot) SourceRevision(id SourceID) uint64 {
+	if p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]; p != nil {
+		return p.changed
+	}
+	return 0
 }
 
 // SourceID identifies a certificate source across snapshot revisions.

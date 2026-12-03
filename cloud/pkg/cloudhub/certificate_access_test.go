@@ -19,6 +19,7 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/viaduct/pkg/api"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -62,7 +63,7 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	lister := corev1listers.NewNodeLister(store)
 	synced := false
-	access := func(node string, cert *x509.Certificate) func() bool {
+	access := func(node string, cert *x509.Certificate) func() session.CertificateAccessStatus {
 		state := conn.ConnectionState{}
 		if cert != nil {
 			state.PeerCertificates = []*x509.Certificate{cert}
@@ -75,11 +76,11 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 		}
 	}
 	eligible := access("edge", client)
-	if eligible == nil || eligible() {
+	if eligible == nil || eligible() != session.CertificateNodeIneligible {
 		t.Fatal("trusted certificate must obtain a predicate; unsynced cache must deny")
 	}
 	synced = true
-	if eligible() {
+	if eligible() != session.CertificateNodeIneligible {
 		t.Fatal("authorized unknown node")
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "edge"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
@@ -88,7 +89,7 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	if err := store.Add(node); err != nil {
 		t.Fatal(err)
 	}
-	if eligible() {
+	if eligible() != session.CertificateNodeIneligible {
 		t.Fatal("authorized node without the edge role")
 	}
 	edge := node.DeepCopy()
@@ -96,7 +97,7 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	if err := store.Update(edge); err != nil {
 		t.Fatal(err)
 	}
-	if !eligible() || access("other", client)() {
+	if eligible() != session.CertificateNodeReady || access("other", client)() != session.CertificateNodeIneligible {
 		t.Fatal("did not distinguish a Ready edge node from an unknown name")
 	}
 	// Exercise the actual Viaduct WebSocket handshake: PeerCertificates must
@@ -128,7 +129,7 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 		select {
 		case state := <-states:
 			check := certificateAccess(lister, func() bool { return synced }, ca.Raw, state, state.Headers.Get("node_id"))
-			if (check != nil && check()) != authenticated {
+			if (check != nil && check() == session.CertificateNodeReady) != authenticated {
 				t.Fatalf("unexpected eligibility after handshake with authenticated=%v", authenticated)
 			}
 		case <-time.After(5 * time.Second):
@@ -140,13 +141,13 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 	if err := store.Update(notReady); err != nil {
 		t.Fatal(err)
 	}
-	if eligible() {
-		t.Fatal("authorized node after Ready=False")
+	if eligible() != session.CertificateNodeNotReady {
+		t.Fatal("NotReady edge should be allowed revocation only")
 	}
 	if err := store.Delete(notReady); err != nil {
 		t.Fatal(err)
 	}
-	if eligible() {
+	if eligible() != session.CertificateNodeIneligible {
 		t.Fatal("authorized node after deletion")
 	}
 }
