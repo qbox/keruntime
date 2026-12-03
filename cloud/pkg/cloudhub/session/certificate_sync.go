@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -175,7 +177,16 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source cert
 			}
 		}
 		// State can change while waiting for either limiter.
-		return check()
+		if err := check(); err != nil {
+			return err
+		}
+		if stream.catalog != nil && msg.GetOperation() == beehivemodel.DeleteOperation {
+			if tombstone, ok := msg.GetContent().(*corev1.Secret); ok && tombstone.Kind == "Secret" &&
+				stream.catalog.ProtectUnmanagedReplacement(source) {
+				tombstone.TypeMeta = metav1.TypeMeta{}
+			}
+		}
+		return nil
 	}
 	// An ACK is still required after the edge writes/deletes the Secret.
 	err := ns.writeWithAck(msg, beforeWrite, 1)

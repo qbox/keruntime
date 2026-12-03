@@ -123,13 +123,7 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 	if c.reportStatus != nil {
 		c.reportStatus(false)
 	}
-	managedEvent := func(obj interface{}) bool {
-		if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-			obj = tombstone.Obj
-		}
-		secret, _ := obj.(*corev1.Secret)
-		return Managed(secret) && c.ownsNamespace(secret.Namespace)
-	}
+
 	signal := func() {
 		select {
 		case c.dirty <- struct{}{}:
@@ -138,22 +132,53 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 	}
 	c.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			if managedEvent(obj) {
+			if c.sourceEvent(obj) {
 				signal()
 			}
 		},
 		UpdateFunc: func(old, new interface{}) {
-			if managedEvent(old) || managedEvent(new) {
+			if c.sourceEvent(old) || c.sourceEvent(new) {
 				signal()
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
-			if managedEvent(obj) {
+			if c.sourceEvent(obj) {
 				signal()
 			}
 		},
 	})
 	return c
+}
+
+// sourceEvent also watches otherwise unmanaged replacements at known
+// historical names. A change there can change the type of a tombstone.
+func (c *Controller) sourceEvent(obj interface{}) bool {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		if _, typed := tombstone.Obj.(*corev1.Secret); !typed {
+			namespace, name, err := cache.SplitMetaNamespaceKey(tombstone.Key)
+			return err == nil && c.hasHistory(namespace, name)
+		}
+		obj = tombstone.Obj
+	}
+	secret, ok := obj.(*corev1.Secret)
+	return ok && secret != nil && ((Managed(secret) && c.ownsNamespace(secret.Namespace)) || c.hasHistory(secret.Namespace, secret.Name))
+}
+
+func (c *Controller) hasHistory(namespace, name string) bool {
+	if plan := c.Snapshot(); plan != nil {
+		return plan.bySource[sourceKey{namespace: namespace, name: name}] != nil
+	}
+	return false
+}
+
+// ProtectUnmanagedReplacement consults the same informer used by the legacy
+// delivery path. It guards pending typed deletes while refresh is debouncing.
+func (c *Controller) ProtectUnmanagedReplacement(id SourceID) bool {
+	if c.lister == nil {
+		return false
+	}
+	secret, err := c.lister.Secrets(id.Namespace).Get(id.Name)
+	return err == nil && !Managed(secret)
 }
 
 // Run waits for the Secret informer and reconciles until ctx is canceled.
@@ -254,14 +279,15 @@ type refreshAttempt struct {
 }
 
 type confirmation struct {
-	cached sourceState
-	routes []route
-	state  sourceState
-	live   secretWireBody
+	cached  sourceState
+	binding binding
+	routes  []route
+	state   sourceState
+	live    secretWireBody
 }
 
-func (f confirmation) covers(cached sourceState, routes []route) bool {
-	if f.cached != cached {
+func (f confirmation) covers(cached sourceState, routes []route, active binding) bool {
+	if f.cached != cached || f.binding != active {
 		return false
 	}
 	if equalRoutes(f.routes, routes) {
@@ -376,6 +402,9 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		// The last snapshot may include successful appends that aren't yet in
 		// the decoded read cache. Do not silently lose any of their tombstones.
 		for _, p := range previous.plans {
+			if p.binding != (binding{}) && catalog.bindings.bySource[p.key] == (binding{}) {
+				return lostCatalogBinding(p.key)
+			}
 			for _, r := range p.routes {
 				if _, ok := catalog.routes[r]; !ok {
 					return lostCatalogRoute(p.key)
@@ -401,13 +430,14 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	for i, key := range keys {
 		input := &inputs[i]
 		input.key, input.cached, input.routes = key, observed[key], catalog.bySource[key]
+		input.binding = catalog.bindings.bySource[key]
 		if previous != nil {
 			input.old = previous.bySource[key]
 		}
-		if old := input.old; old != nil && old.state == input.cached && equalRoutes(old.routes, input.routes) &&
+		if old := input.old; old != nil && old.state == input.cached && old.binding == input.binding && equalRoutes(old.routes, input.routes) &&
 			(!old.state.managed || old.live != "") {
 			input.state, input.live = old.state, old.live
-		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && equalRoutes(blocked.routes, input.routes) &&
+		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && blocked.binding == input.binding && equalRoutes(blocked.routes, input.routes) &&
 			quota.blocks(blocked.state.route.bucket(), 0) {
 			if _, admitted := catalog.routes[blocked.state.route]; !admitted {
 				input.state = blocked.state
@@ -416,7 +446,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			// Even when the bucket is full, a remotely admitted route needs
 			// a fresh confirmation to obtain its live body.
 			needed = append(needed, input)
-		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes) {
+		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes, input.binding) {
 			input.state, input.live = verified.state, verified.live
 		} else {
 			needed = append(needed, input)
@@ -467,33 +497,59 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	}
 	changed := previous == nil
 	var blocked map[sourceKey]confirmation
+	var bindingUpdates []binding
 	for _, input := range inputs {
 		routes, live := input.routes, input.live
+		active := input.binding
+		var preserved route
+		var rejected bool
 		if input.state.managed {
 			r := input.state.route
 			if _, added := registered.added[r]; added {
 				routes = append(append([]route(nil), routes...), r)
 				sortRoutes(routes)
 			} else if _, exists := catalog.routes[r]; !exists {
+				rejected = true
 				live = ""
-				// If the informer is behind, do not cache the mismatch.
-				if input.state == input.cached {
-					if blocked == nil {
-						blocked = make(map[sourceKey]confirmation)
-					}
-					blocked[input.key] = confirmation{cached: input.cached, state: input.state, routes: routes}
-				}
 			}
+		}
+		if live != "" && input.state.uid != "" {
+			active = binding{Route: input.state.route, UID: input.state.uid}
+		} else if rejected && active.preserves(input.state) {
+			// The same Secret and recipient scope still apply. Leave the
+			// previous key at the edge without replaying old key material.
+			preserved = active.Route
+		} else {
+			// True removals and scope/UID changes still revoke old keys.
+			// Retire the durable pointer before publishing any deletes.
+			active = active.inactive()
+		}
+		if active != input.binding {
+			bindingUpdates = append(bindingUpdates, active)
+		}
+		if rejected && input.state == input.cached {
+			if blocked == nil {
+				blocked = make(map[sourceKey]confirmation)
+			}
+			blocked[input.key] = confirmation{cached: input.cached, state: input.state, routes: routes, binding: active}
 		}
 		if len(routes) == 0 {
 			continue
 		}
-		if old := input.old; old != nil && old.state == input.state && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") {
+		if old := input.old; old != nil && old.state == input.state && old.binding == active &&
+			old.preserved == preserved && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") {
 			next.add(old)
 			continue
 		}
 		changed = true
-		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision})
+		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision,
+			binding: active, preserved: preserved})
+	}
+	if err := catalog.bindings.update(ctx, configMaps, bindingUpdates); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.blocked = blocked
 	if changed {

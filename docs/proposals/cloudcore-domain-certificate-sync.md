@@ -3,11 +3,11 @@
 Native domain certificates can fan out to every edge node. Tracking each
 successful push as an ObjectSync creates one Kubernetes object per node and
 certificate. The opt-in certificate stream instead records **one entry per
-historical certificate route**, grouped into ConfigMap shards. Active sessions
-remember a scan cursor and a bounded retry set, not a per-certificate
-checkpoint. Certificate material remains in the original Kubernetes Secret;
-the route catalog stores only namespaces, names, app/domain suffixes and target
-scopes.
+historical certificate route**, grouped into ConfigMap shards, plus one
+last-admitted route slot per registered source. Sessions remember a scan cursor
+and a bounded retry set, not per-node certificate checkpoints. Certificate
+material remains in the Kubernetes Secret. The catalog stores route metadata
+and the source UID for the last admitted route, never old key material.
 
 ## Enablement and scope
 
@@ -50,8 +50,8 @@ malformed marked shard that prevents refresh from publishing new rotations or
 revocations. The chart does not create the namespace or narrow the standard
 CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
 configured catalog namespace and only with both the reserved
-`kubeedge-certsync-routes-` prefix and the `certsync.kubeedge.io/catalog=routes-v1`
-label. When the feature is disabled, those ConfigMaps follow ordinary rules.
+`kubeedge-certsync-routes-` prefix and a `certsync.kubeedge.io/catalog` label
+of `routes-v1` or `bindings-v1`. When the feature is disabled, those ConfigMaps follow ordinary rules.
 The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
@@ -143,7 +143,9 @@ When a live source still applies to the same node, old suffix deletions clear
 only legacy keys. They do not touch the shared `meta_v2` namespace/name row
 even if the live update is delayed or withheld. If the source is fully
 revoked on that node and has no unmanaged replacement, deletions also clear
-that row.
+that row. Unmanaged replacements at historical names trigger refresh. A
+pending typed delete is also downgraded to a legacy-only delete if the shared
+Secret cache has already observed such a replacement before the write.
 This is eventual reconciliation, not a cross-connection write fence. An ACK
 confirms edge metadata handling, not application reload.
 
@@ -169,9 +171,24 @@ across 32 hash buckets, so a bucket can fill before reaching the total. When a
 bucket is full, new routes in that bucket are withheld. If the configured limit
 is lowered so that any bucket's existing history exceeds its new share,
 **all** new routes are withheld until the limit is raised above the existing
-usage in each bucket. In both cases, already registered routes can still rotate
-or be revoked. Keep writes to allowlisted source namespaces and the catalog
-restricted to trusted producers. Do not change the quota or allowlist
+usage in each bucket. An already registered route can still update its key
+data or be revoked. Changing `appName` or `domain` needs a new route slot
+unless that exact route was registered before. If quota blocks a relabel with
+the same Secret UID and unchanged recipient scope, the last admitted suffix
+and its shared `meta_v2` row are left alone. CloudCore does not send the blocked
+update or replay any old private key. Old keys stay usable only where already
+cached, subject to their usual validity. Once the route is admitted, snapshots
+retire the old suffix and send the new key. Deletion, replacing the Secret UID,
+and changing recipient scope still retire the old routes even at quota.
+
+The last admitted route is persisted before use so replicas agree which
+suffix to leave alone. If upgrading from a catalog without these checkpoints,
+allow a successful refresh with the current routes before attempting relabels.
+Without a known active route CloudCore cannot preserve any particular old
+suffix. To migrate without changing a serving Secret in place, create the new
+Secret under a different name, verify it was delivered, then remove the old
+one. Keep writes to allowlisted source namespaces and the catalog restricted
+to trusted producers. Do not change the quota or allowlist
 independently on different replicas.
 
 CloudHub admits connections while the certificate catalog initializes or is
@@ -202,8 +219,10 @@ no edge cache can still hold the old keys, even if a Node object was removed.
 
 Upgrading changes connection reporting even with certificate sync disabled.
 A reconnect that replaces an existing session does not consume an additional
-node slot. Internal connect publication failure is logged and does not close
-the session. HTTP status reports start in order for each node within a replica
+node slot. Each session owns its message pool. Downstream messages arriving
+without a current local session are dropped with a warning instead of
+creating an orphan queue. EdgeController reports no connection events when
+disabled. HTTP status reports start in order for each node within a replica
 and use a 30-second deadline. Lifecycle events go directly to a dedicated
 reporting queue, so upstream message backpressure does not delay session start
 or replacement. Above the shared `edgeController.buffer.reportNode` backlog

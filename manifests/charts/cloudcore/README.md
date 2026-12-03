@@ -31,7 +31,7 @@ helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-names
 - `cloudCore.modules.cloudHub.domainCertificateSyncNamespace`, an existing catalog namespace. Leave empty (default) to disable native domain certificate sync.
 - `cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces`, explicit allowlist of source Secret namespaces, required when enabled.
 - `cloudCore.modules.cloudHub.domainCertificateSyncNodeKeyPins`, a map from node names to lists of lowercase SHA-256 DER SPKI fingerprints. Required for each node receiving directed updates.
-- `cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes`, total retained route quota split among 32 hash buckets. Default 10000.
+- `cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes`, total retained route quota split among 32 hash buckets. Use at least 32, or 0 for the default of 10000.
 - `cloudCore.modules.cloudHub.domainCertificateSyncMessagesPerSecond`, per-replica send rate. Default 1000.
 - `cloudCore.modules.cloudHub.domainCertificateSyncBurst`, per-replica send burst. Default 100.
 - `cloudCore.modules.cloudHub.websocket.enable`, default `true`.

@@ -35,6 +35,7 @@ func TestCatalogObject(t *testing.T) {
 		want        bool
 	}{
 		{shardName(0, 0), catalogVersion, true},
+		{bindingPageName(0, 0), bindingVersion, true},
 		{catalogPrefix + "malformed-shard", catalogVersion, true},
 		{shardName(0, 0), "", false},
 		{shardName(0, 0), "other", false},
@@ -197,8 +198,11 @@ func testCatalogCAS(t *testing.T, sourceChanged, quota bool) {
 	}
 	calls := 0
 	client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		calls++
 		proposed := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if proposed.Name != name {
+			return false, nil, nil
+		}
+		calls++
 		if calls > 1 {
 			if proposed.ResourceVersion != "101" {
 				t.Errorf("retry used stale resourceVersion %q", proposed.ResourceVersion)
@@ -258,7 +262,7 @@ func testCatalogCAS(t *testing.T, sourceChanged, quota bool) {
 	}
 	switch {
 	case quota:
-		visit(t, updated, "node-a", before.Revision(), "delete cert/app/first", "delete cert/app/"+other[1].Domain)
+		visit(t, updated, "node-a", before.Revision(), "legacy-delete cert/app/"+other[1].Domain)
 	case sourceChanged:
 		visit(t, updated, "node-a", before.Revision(), "legacy-delete cert/app/first", "update cert/app/"+other[1].Domain)
 	default:

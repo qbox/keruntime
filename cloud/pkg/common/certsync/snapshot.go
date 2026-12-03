@@ -28,11 +28,13 @@ type Snapshot struct {
 }
 
 type sourcePlan struct {
-	key     sourceKey
-	routes  []route
-	state   sourceState
-	live    secretWireBody
-	changed uint64
+	key       sourceKey
+	routes    []route
+	state     sourceState
+	live      secretWireBody
+	changed   uint64
+	binding   binding
+	preserved route // Current edge cache to leave untouched on rejected relabel; never replayed.
 }
 
 func (s *Snapshot) add(p *sourcePlan) {
@@ -120,9 +122,14 @@ func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, s
 	}
 	current := p.state.route
 	upsert := p.live != "" && current.matches(node)
+	keep := upsert
+	keptRoute := current
+	if !upsert && p.preserved.AppName != "" && p.preserved.matches(node) {
+		keep, keptRoute = true, p.preserved
+	}
 	var lastDeleted route
 	for _, r := range p.routes {
-		if !r.matches(node) || (upsert && r.sameSuffix(current)) || r.sameSuffix(lastDeleted) {
+		if !r.matches(node) || (keep && r.sameSuffix(keptRoute)) || r.sameSuffix(lastDeleted) {
 			continue
 		}
 		// The legacy store keys certificates by full suffix. meta_v2
@@ -132,7 +139,7 @@ func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, s
 		// An untyped body still clears the exact legacy key, without
 		// touching a live managed row or an unmanaged replacement.
 		tombstone := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: p.key.namespace, Name: p.key.name}}
-		if !upsert && (!p.state.exists || p.state.managed) {
+		if !keep && (!p.state.exists || p.state.managed) {
 			tombstone.TypeMeta = secretTypeMeta()
 		}
 		if err := sendSecret(node, r, beehivemodel.DeleteOperation, "", tombstone, send); err != nil {

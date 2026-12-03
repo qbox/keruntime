@@ -173,7 +173,7 @@ type CloudHub struct {
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
 	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
-	// Empty disables sync; a non-empty value requires CloudHub with only WebSocket enabled for edge connections.
+	// Empty disables sync. Otherwise CloudHub and WebSocket must be enabled and QUIC and DynamicController disabled.
 	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
 	// DomainCertificateSyncSourceNamespaces is a nonempty allowlist of distinct DNS-1123 namespaces for AppSD certificate Secrets.
 	DomainCertificateSyncSourceNamespaces []string `json:"domainCertificateSyncSourceNamespaces,omitempty"`

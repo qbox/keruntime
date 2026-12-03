@@ -36,7 +36,7 @@ func CatalogName(name string) bool {
 // shard. An ordinary ConfigMap with the same name prefix remains eligible for
 // normal delivery. Malformed marked shards are still internal objects.
 func isCatalogObject(cm *corev1.ConfigMap) bool {
-	return cm != nil && CatalogName(cm.Name) && cm.Labels[catalogLabel] == catalogVersion
+	return cm != nil && CatalogName(cm.Name) && (cm.Labels[catalogLabel] == catalogVersion || cm.Labels[catalogLabel] == bindingVersion)
 }
 
 // CatalogObjectInNamespace identifies internal ConfigMaps only in the active catalog namespace.
@@ -106,6 +106,7 @@ type catalog struct {
 	byName   map[string]catalogPage
 	routes   map[route]struct{}
 	bySource map[sourceKey][]route
+	bindings bindings
 }
 
 func shardName(bucket int, page uint32) string {
@@ -115,15 +116,33 @@ func shardName(bucket int, page uint32) string {
 func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, previous *catalog) (*catalog, error) {
 	// Leave ResourceVersion unset so the list is a most-recent read. A list
 	// served from an arbitrarily stale cache could hide another writer's route.
-	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: catalogLabel + "=" + catalogVersion})
+	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: catalogLabel + " in (" + catalogVersion + "," + bindingVersion + ")"})
 	if err != nil {
 		return nil, fmt.Errorf("list certificate route catalog: %w", err)
 	}
-	c := &catalog{byName: make(map[string]catalogPage, len(list.Items))}
+	c := &catalog{byName: make(map[string]catalogPage, len(list.Items)), bindings: bindings{byName: make(map[string]bindingPage)}}
 	unchanged := previous != nil
 	for i := range list.Items {
 		cm := &list.Items[i]
 		if !isCatalogObject(cm) {
+			continue
+		}
+		if cm.Labels[catalogLabel] == bindingVersion {
+			if _, exists := c.bindings.byName[cm.Name]; exists {
+				return nil, fmt.Errorf("duplicate certificate binding shard %q", cm.Name)
+			}
+			if previous != nil && cm.ResourceVersion != "" && cm.UID != "" {
+				if old, ok := previous.bindings.byName[cm.Name]; ok && old.object.UID == cm.UID && old.object.ResourceVersion == cm.ResourceVersion {
+					c.bindings.byName[cm.Name] = old
+					continue
+				}
+			}
+			unchanged = false
+			page, err := decodeBindingPage(cm)
+			if err != nil {
+				return nil, err
+			}
+			c.bindings.byName[cm.Name] = page
 			continue
 		}
 		if _, exists := c.byName[cm.Name]; exists {
@@ -142,7 +161,7 @@ func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, pr
 		}
 		c.byName[cm.Name] = page
 	}
-	if unchanged && len(c.byName) == len(previous.byName) {
+	if unchanged && len(c.byName) == len(previous.byName) && len(c.bindings.byName) == len(previous.bindings.byName) {
 		return previous, nil
 	}
 
@@ -177,6 +196,13 @@ func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, pr
 				return nil, lostCatalogRoute(r.source())
 			}
 		}
+	}
+	var previousBindings *bindings
+	if previous != nil {
+		previousBindings = &previous.bindings
+	}
+	if err := c.bindings.index(c.bySource, c.routes, previousBindings); err != nil {
+		return nil, err
 	}
 	for _, routes := range c.bySource {
 		sortRoutes(routes)

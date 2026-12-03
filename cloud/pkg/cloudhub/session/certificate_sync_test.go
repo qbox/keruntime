@@ -11,6 +11,8 @@ import (
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
@@ -127,5 +129,65 @@ func TestACKWaitStopsOnSessionCancellation(t *testing.T) {
 	}
 	if _, pending := ns.ackMessageCache.Load(msg.GetID()); pending {
 		t.Fatal("canceled delivery leaked a pending ACK")
+	}
+}
+
+func TestCertificatePendingTombstoneProtectsUnmanagedReplacement(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+	informer := factory.Core().V1().Secrets()
+	ctl := certsync.New("catalog", client, informer)
+	id := certsync.SourceID{Namespace: "default", Name: "cert"}
+	replacement := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: id.Namespace, Name: id.Name}}
+	if err := informer.Informer().GetStore().Add(replacement); err != nil {
+		t.Fatal(err)
+	}
+	c := mockconn.NewMockConnection(gomock.NewController(t))
+	ns := NewNodeSession("edge", "project", "cloud", c, time.Minute, common.InitNodeMessagePool("edge"), nil)
+	ns.WithCertificateSync(ctl, nil, nil)
+	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeReady }})
+	c.EXPECT().Close().Return(nil)
+	defer ns.Terminating()
+
+	tombstone := &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: replacement.ObjectMeta}
+	msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge/default/secret/cert/app/old", beehivemodel.DeleteOperation).FillBody(tombstone)
+	c.EXPECT().WriteMessageAsync(msg).DoAndReturn(func(sent *beehivemodel.Message) error {
+		if tombstone.TypeMeta != (metav1.TypeMeta{}) {
+			t.Fatal("late typed delete would erase the legacy replacement")
+		}
+		if sent.GetResource() != "default/secret/cert/app/old" {
+			t.Fatalf("lost exact legacy delete route: %q", sent.GetResource())
+		}
+		ns.ReceiveMessageAck(sent.GetID())
+		return nil
+	})
+	if err := ns.deliverCertificate(msg, id, 1, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyACKCancellationIsNotATransportError(t *testing.T) {
+	c := mockconn.NewMockConnection(gomock.NewController(t))
+	pool := common.InitNodeMessagePool("edge")
+	ns := NewNodeSession("edge", "project", "cloud", c, time.Minute, pool, nil)
+	c.EXPECT().Close().Return(nil)
+	defer ns.Terminating()
+	msg := beehivemodel.NewMessage("").SetResourceVersion("5").
+		BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource, "node/edge/default/configmap/test", beehivemodel.UpdateOperation).
+		FillBody(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test", UID: "configmap-uid"}})
+	key, err := common.AckMessageKeyFunc(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.AckMessageStore.Add(msg); err != nil {
+		t.Fatal(err)
+	}
+	pool.AckMessageQueue.Add(key)
+	c.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(*beehivemodel.Message) error {
+		ns.cancelFunc()
+		return nil
+	})
+	if exit, err := ns.syncAckMessage(); !exit || err != nil || ns.GetTerminateErr() == TransportErr {
+		t.Fatalf("normal ACK cancellation: exit=%v error=%v reason=%v", exit, err, ns.GetTerminateErr())
 	}
 }

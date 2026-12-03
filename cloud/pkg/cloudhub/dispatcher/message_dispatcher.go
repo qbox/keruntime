@@ -134,7 +134,7 @@ func (md *messageDispatcher) dispatchDownstreamMessage(msg *beehivemodel.Message
 	}
 
 	if !model.IsToEdge(msg) {
-		klog.Warningf("skip message not to edge node %s: %+v, content %s", nodeID, msg)
+		klog.Warningf("skip message %s not addressed to edge node %s", msg.GetID(), nodeID)
 		return
 	}
 

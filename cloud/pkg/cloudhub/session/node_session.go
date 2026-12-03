@@ -340,6 +340,9 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 		ns.nodeMessagePool.AckMessageQueue.Forget(key)
 		return false, nil
 
+	case errors.Is(err, context.Canceled) && ns.ctx.Err() != nil:
+		return true, nil // The session has already stopped or been replaced.
+
 	case err == ErrWaitTimeout:
 		// if err is timeout err, we will add the message to queue again
 		ns.nodeMessagePool.AckMessageQueue.AddRateLimited(key)

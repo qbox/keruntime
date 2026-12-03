@@ -233,24 +233,28 @@ func TestDeletionAfterRestartAndDurableMetadataOnly(t *testing.T) {
 		t.Fatalf("could not read catalog: %v", err)
 	}
 	for _, cm := range catalogObjects.Items {
-		var records []map[string]interface{}
-		if !CatalogName(cm.Name) || cm.Namespace != testCatalogNamespace || len(cm.Data) != 1 ||
-			len(cm.BinaryData) != 0 || json.Unmarshal([]byte(cm.Data[catalogDataKey]), &records) != nil || len(records) == 0 {
+		if !CatalogName(cm.Name) || cm.Namespace != testCatalogNamespace || len(cm.Data) != 1 || len(cm.BinaryData) != 0 {
 			t.Fatal("invalid catalog schema or namespace")
 		}
-		for _, record := range records {
-			for field := range record {
-				switch field {
-				case "namespace", "name", "appName", "domain", "nodeName", "nodeScoped":
-				default:
-					t.Errorf("unexpected field %q in persisted route", field)
-				}
+		switch cm.Labels[catalogLabel] {
+		case catalogVersion:
+			if _, err := decodeCatalogPage(&cm); err != nil {
+				t.Fatal(err)
+			}
+		case bindingVersion:
+			if _, err := decodeBindingPage(&cm); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("unexpected persisted catalog kind")
+		}
+		for _, data := range cm.Data {
+			if strings.Contains(data, "test-private-key") || strings.Contains(data, "test-cert") {
+				t.Fatal("certificate material persisted")
 			}
 		}
-		if strings.Contains(cm.Data[catalogDataKey], "test-private-key") || strings.Contains(cm.Data[catalogDataKey], "test-cert") {
-			t.Fatal("certificate material persisted")
-		}
 	}
+
 	for _, s := range []*corev1.Secret{broadcast, directed} {
 		if err := client.CoreV1().Secrets(s.Namespace).Delete(ctx, s.Name, metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
@@ -638,6 +642,97 @@ func TestQuotaCacheReconfirmsBeforeAdmission(t *testing.T) {
 	}
 }
 
+func TestQuotaBlockedRelabelPreservesOnlyLastAdmittedKeyAcrossReplicas(t *testing.T) {
+	ctx := context.Background()
+	original := certificate("cert", "app", "original", "uid", "1")
+	next := moreRoutes(stateOf(original).route, 2)
+	renamed := certificate("cert", next[0].AppName, next[0].Domain, "uid", "2")
+	blocked := certificate("cert", next[1].AppName, next[1].Domain, "uid", "3")
+	client := fake.NewSimpleClientset(original)
+	limits := []Option{WithRouteLimit(2 * catalogBuckets)}
+	writer, store := testControllerWithOptions(client, limits, original)
+	refresh(t, writer)
+	revise(t, client, store, renamed)
+	before := refresh(t, writer)
+	revise(t, client, store, blocked)
+
+	assertBlocked := func(ctl *Controller, since uint64) {
+		t.Helper()
+		if err := ctl.refresh(ctx); err == nil || !strings.Contains(err.Error(), "1 new routes blocked") {
+			t.Fatalf("expected quota degradation, got %v", err)
+		}
+		for _, node := range []string{"edge-a", "edge-b"} {
+			visit(t, ctl.Snapshot(), node, since, "legacy-delete cert/app/original")
+		}
+	}
+	assertBlocked(writer, before.Revision())
+	fresh, freshStore := testControllerWithOptions(client, limits, blocked)
+	assertBlocked(fresh, 0) // Rebuild from the catalog, with no previous snapshot.
+	// Raising quota admits the new key and retires both old exact suffixes.
+	fresh.routeLimit = 3 * catalogBuckets
+	after := refresh(t, fresh)
+	visit(t, after, "edge-a", 0, "legacy-delete cert/app/"+renamed.Labels[constants.Domain],
+		"legacy-delete cert/app/original", "update cert/app/"+blocked.Labels[constants.Domain])
+	// Deleting the source still revokes all matching history.
+	if err := client.CoreV1().Secrets(blocked.Namespace).Delete(ctx, blocked.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := freshStore.Delete(blocked); err != nil {
+		t.Fatal(err)
+	}
+	deleted := refresh(t, fresh)
+	visit(t, deleted, "edge-a", after.Revision(), "delete cert/app/"+renamed.Labels[constants.Domain],
+		"delete cert/app/"+blocked.Labels[constants.Domain], "delete cert/app/original")
+}
+
+func TestQuotaBlockedScopeChangeRetiresBinding(t *testing.T) {
+	ctx := context.Background()
+	original := certificate("cert", "app", "original", "uid", "1")
+	bucket := stateOf(original).route.bucket()
+	client := fake.NewSimpleClientset(original)
+	limits := []Option{WithRouteLimit(catalogBuckets)}
+	c, store := testControllerWithOptions(client, limits, original)
+	refresh(t, c)
+	narrow := certificate("cert", "app", "narrow", "uid", "2", "edge-a")
+	for i := 0; stateOf(narrow).route.bucket() != bucket; i++ {
+		narrow.Labels[constants.Domain] = fmt.Sprintf("narrow-%d", i)
+	}
+	revise(t, client, store, narrow)
+	if err := c.refresh(ctx); err == nil {
+		t.Fatal("expected blocked narrowing")
+	}
+	visit(t, c.Snapshot(), "edge-b", 0, "delete cert/app/original")
+	broadAgain := certificate("cert", "app", moreRoutes(stateOf(original).route, 1)[0].Domain, "uid", "3")
+	revise(t, client, store, broadAgain)
+	restarted, _ := testControllerWithOptions(client, limits, broadAgain)
+	if err := restarted.refresh(ctx); err == nil {
+		t.Fatal("expected blocked broadening")
+	}
+	visit(t, restarted.Snapshot(), "edge-b", 0, "delete cert/app/original")
+}
+
+func TestQuotaBlockedReplacementDoesNotKeepOldUID(t *testing.T) {
+	ctx := context.Background()
+	old := certificate("cert", "app", "old", "old-uid", "1")
+	client := fake.NewSimpleClientset(old)
+	limits := []Option{WithRouteLimit(catalogBuckets)}
+	writer, _ := testControllerWithOptions(client, limits, old)
+	refresh(t, writer)
+	api := client.CoreV1().Secrets(old.Namespace)
+	if err := api.Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := certificate("cert", "app", moreRoutes(stateOf(old).route, 1)[0].Domain, "new-uid", "2")
+	if _, err := api.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reader, _ := testControllerWithOptions(client, limits, replacement)
+	if err := reader.refresh(ctx); err == nil {
+		t.Fatal("expected quota rejection for the replacement")
+	}
+	visit(t, reader.Snapshot(), "edge-a", 0, "delete cert/app/old")
+}
+
 func TestCatalogWriteFailureKeepsLastPlan(t *testing.T) {
 	initial := certificate("cert", "app", "old", "u1", "1")
 	client := fake.NewSimpleClientset(initial)
@@ -700,6 +795,26 @@ func TestRunWaitsForInformerAndRefreshesOnEvent(t *testing.T) {
 		t.Fatal("managed informer event did not trigger refresh")
 	}
 	visit(t, c.Snapshot(), "node-a", initialRevision, "update cert/app/domain")
+	updateRevision := c.Snapshot().Revision()
+	api := client.CoreV1().Secrets(secret.Namespace)
+	if err := api.Delete(ctx, secret.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (bool, error) { return c.Snapshot().Revision() > updateRevision, nil }); err != nil {
+		t.Fatal("managed delete did not trigger refresh")
+	}
+	visit(t, c.Snapshot(), "node-a", updateRevision, "delete cert/app/domain")
+	deleteRevision := c.Snapshot().Revision()
+	replacement := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: secret.Namespace, Name: secret.Name, UID: "u2", ResourceVersion: "2",
+	}}
+	if _, err := api.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (bool, error) { return c.Snapshot().Revision() > deleteRevision, nil }); err != nil {
+		t.Fatal("unmanaged replacement at a historical name did not trigger refresh")
+	}
+	visit(t, c.Snapshot(), "node-a", deleteRevision, "legacy-delete cert/app/domain")
 	cancel()
 	select {
 	case <-done:
