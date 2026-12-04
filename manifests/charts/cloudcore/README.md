@@ -49,7 +49,8 @@ helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-names
 - `cloudCore.service.annotations`, defines the annotations for service.
 
 Domain certificate sync requires WebSocket and disables coexistence with QUIC
-and DynamicController. See the [domain certificate sync proposal](../../../docs/proposals/cloudcore-domain-certificate-sync.md) for permissions, node pinning, and rollout.
+and DynamicController. EdgeCore must present a CloudCore CA client-auth certificate
+directly to CloudHub. Use TLS passthrough for a proxy or load balancer. See the [domain certificate sync proposal](../../../docs/proposals/cloudcore-domain-certificate-sync.md) for permissions, node pinning, and rollout.
 
 ### iptables-manager
 - `iptablesManager.enable`,  default `true`

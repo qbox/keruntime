@@ -194,8 +194,8 @@ independently on different replicas.
 CloudHub admits connections while the certificate catalog initializes or is
 unhealthy. Existing non-certificate traffic still follows its normal path; new
 managed certificate routes are withheld until a valid plan is published. Watch
-`KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-1` disabled, `0`
-initializing/degraded, `1` healthy) and the catalog error logs. After startup a
+`KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-2` CloudHub disabled,
+`-1` certificate sync disabled, `0` initializing/degraded, `1` healthy) and the catalog error logs. After startup a
 failed refresh retains the last valid plan. Initial and large reconciliations
 list complete Secret objects with `configType=native`, including native Secrets
 not managed by certificate sync. Unmatched known names use targeted full GETs
@@ -221,8 +221,9 @@ Upgrading changes connection reporting even with certificate sync disabled.
 A reconnect that replaces an existing session does not consume an additional
 node slot. Each session owns its message pool. Downstream messages arriving
 without a current local session are dropped with a warning instead of
-creating an orphan queue. EdgeController reports no connection events when
-disabled. HTTP status reports start in order for each node within a replica
+creating an orphan queue. A transport read failure now ends only the session
+attached to that connection, not a replacement for the same node.
+EdgeController reports no connection events when disabled. HTTP status reports start in order for each node within a replica
 and use a 30-second deadline. Lifecycle events go directly to a dedicated
 reporting queue, so upstream message backpressure does not delay session start
 or replacement. Above the shared `edgeController.buffer.reportNode` backlog
@@ -257,6 +258,20 @@ CloudCore replicas, or remote effects after a timeout.
    registration, recover its old route from trusted inventory or verify the
    affected edge caches before retiring the legacy record. Never delete all
    Secret ObjectSyncs by resource kind alone.
+
+Before the rollout, run `hack/verify-cloudcore.sh` and, with Helm installed,
+`hack/verify-cloudcore-chart.sh`. The standalone Go check covers CloudCore
+packages, shared unit tests and the Viaduct packages loaded from staging;
+it does not provision Kubernetes for the separate cluster integration suites.
+
+For the feature-off canary, leave `domainCertificateSyncNamespace` empty
+and reconnect a controlled batch of existing edges without resetting their
+local databases. Compare connected-node counts and connection reports with
+the previous build. Check that ordinary ConfigMap and Secret updates and
+deletes converge after reconnect, and that replacement connections do not
+leave stale sessions. Record the build and observations before extending the
+rollout. A passing loopback TLS test does not validate a deployment's load
+balancer, cluster, or reconnect load.
 
 ### Optional single-namespace CloudCore canary
 

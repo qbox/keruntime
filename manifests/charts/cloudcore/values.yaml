@@ -44,6 +44,7 @@ cloudCore:
       nodeLimit: "1000"
       # To opt in, use an existing, restricted catalog namespace and allowlist the certificate Secret namespaces.
       # Requires WebSocket, QUIC disabled and dynamicController.enable=false.
+      # Edges must present a CloudCore CA client-auth certificate directly to CloudHub (TLS passthrough through proxies).
       # Directed delivery requires operator-managed client public-key pins for the target nodes.
       domainCertificateSyncNamespace: ""
       domainCertificateSyncSourceNamespaces: []

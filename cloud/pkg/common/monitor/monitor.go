@@ -59,7 +59,7 @@ var (
 	})
 	DomainCertificateCatalogHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_catalog_healthy",
-		Help: "Domain certificate catalog health: -1 disabled, 0 initializing/degraded, 1 reconciled without errors or quota rejects.",
+		Help: "Domain certificate catalog health: -2 CloudHub disabled, -1 certificate sync disabled, 0 initializing/degraded, 1 reconciled without errors or quota rejects.",
 	})
 	DomainCertificateBlockedSessions = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_blocked_sessions",
