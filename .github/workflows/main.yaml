@@ -235,6 +235,9 @@ jobs:
         run: |
           docker load < /home/runner/build-tools/build-tools.tar
 
+      - name: Start a compatible CRI runtime for deprecated keadm E2E
+        run: hack/ci-containerd.sh
+
       - run: make keadm_deprecated_e2e
 
   keadm_e2e_test:
