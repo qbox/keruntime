@@ -18,7 +18,9 @@ type WatchHook struct {
 	ResourceVersion uint64
 	id              string
 	Receiver
-	lock sync.Mutex
+	observedUIDs map[string]string
+	stopped      bool
+	lock         sync.Mutex
 }
 
 func NewWatchHook(key string, rev uint64, receiver Receiver) (*WatchHook, error) {
@@ -31,6 +33,7 @@ func NewWatchHook(key string, rev uint64, receiver Receiver) (*WatchHook, error)
 		Name:            name,
 		ResourceVersion: rev,
 		Receiver:        receiver,
+		observedUIDs:    make(map[string]string),
 	}
 	err := AddHook(wh)
 	return wh, err
@@ -39,6 +42,9 @@ func NewWatchHook(key string, rev uint64, receiver Receiver) (*WatchHook, error)
 func (h *WatchHook) Do(event watch.Event) error {
 	h.Lock()
 	defer h.UnLock()
+	if h.stopped {
+		return nil
+	}
 	return h.Receive(event)
 }
 
@@ -57,9 +63,39 @@ func (h *WatchHook) GetResourceVersion() uint64 {
 	return h.ResourceVersion
 }
 
+// GetObservedUID returns the last non-Deleted object UID delivered to this hook
+// for key via Trigger/TriggerPodDeletion. Objects seeded directly by initial List/sync
+// are not tracked here.
+func (h *WatchHook) GetObservedUID(key string) string {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	return h.observedUIDs[key]
+}
+
+// SetObservedUID records the latest non-Deleted object UID delivered to this hook for key.
+func (h *WatchHook) SetObservedUID(key, uid string) {
+	h.lock.Lock()
+	if h.observedUIDs == nil {
+		h.observedUIDs = make(map[string]string)
+	}
+	h.observedUIDs[key] = uid
+	h.lock.Unlock()
+}
+
+// DeleteObservedUID clears the tracked UID for key after a Deleted event is delivered.
+func (h *WatchHook) DeleteObservedUID(key string) {
+	h.lock.Lock()
+	delete(h.observedUIDs, key)
+	h.lock.Unlock()
+}
+
 func (h *WatchHook) Stop() {
 	h.Lock()
 	defer h.UnLock()
+	if h.stopped {
+		return
+	}
+	h.stopped = true
 	if err := DeleteHook(h.id); err != nil {
 		klog.Error(err)
 	}

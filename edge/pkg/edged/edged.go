@@ -35,6 +35,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/golang/protobuf/jsonpb"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/klog/v2"
@@ -51,6 +52,7 @@ import (
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/common/constants"
+	connect "github.com/kubeedge/kubeedge/edge/pkg/common/cloudconnection"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/util"
 	edgedconfig "github.com/kubeedge/kubeedge/edge/pkg/edged/config"
@@ -193,6 +195,7 @@ func (e *edged) syncPod(podCfg *config.PodConfig) {
 	beehiveContext.Send(modules.MetaManagerModuleName, *info)
 	// rawUpdateChan receives the update events from metamanager or edgecontroller
 	rawUpdateChan := podCfg.Channel(beehiveContext.GetContext(), kubelettypes.ApiserverSource)
+	restoredPodVerificationStarted := false
 	for {
 		select {
 		case <-beehiveContext.Done():
@@ -209,6 +212,7 @@ func (e *edged) syncPod(podCfg *config.PodConfig) {
 		_, resType, resID, err := util.ParseResourceEdge(result.GetResource(), result.GetOperation())
 		if err != nil {
 			klog.Errorf("failed to parse the Resource: %v", err)
+			sendSyncDeleteError(result, err)
 			continue
 		}
 		op := result.GetOperation()
@@ -216,11 +220,13 @@ func (e *edged) syncPod(podCfg *config.PodConfig) {
 		content, err := result.GetContentData()
 		if err != nil {
 			klog.Errorf("get message content data failed: %v", err)
+			sendSyncDeleteError(result, err)
 			continue
 		}
 
 		switch resType {
 		case model.ResourceTypePod:
+			klog.InfoS("Pod sync: Edged received message", "operation", op, "resource", result.GetResource(), "source", result.GetSource(), "messageID", result.GetID())
 			if op == model.ResponseOperation && resID == "" && result.GetSource() == modules.MetaManagerModuleName {
 				err := e.handlePodListFromMetaManager(content, rawUpdateChan)
 				if err != nil {
@@ -228,6 +234,10 @@ func (e *edged) syncPod(podCfg *config.PodConfig) {
 					continue
 				}
 				podCfg.SetInitPodReady(true)
+				if !restoredPodVerificationStarted {
+					restoredPodVerificationStarted = true
+					go e.verifyRestoredPods(content)
+				}
 			} else if op == model.ResponseOperation && resID == "" && result.GetSource() == metamanager.CloudControllerModel {
 				err := e.handlePodListFromEdgeController(content, rawUpdateChan)
 				if err != nil {
@@ -236,10 +246,20 @@ func (e *edged) syncPod(podCfg *config.PodConfig) {
 				}
 				podCfg.SetInitPodReady(true)
 			} else {
-				err = e.handlePod(op, content, rawUpdateChan)
+				_, isDeleteSnapshot := result.GetContent().(metamanager.PodDeleteSnapshot)
+				if op == model.DeleteOperation && result.GetSource() == modules.MetaManagerModuleName && isDeleteSnapshot {
+					klog.InfoS("Received pod delete snapshot from MetaManager", "resource", result.GetResource(), "messageID", result.GetID())
+					err = e.handlePodListFromMetaManager(content, rawUpdateChan)
+				} else {
+					err = e.handlePod(op, content, rawUpdateChan)
+				}
 				if err != nil {
 					klog.Errorf("handle pod failed: %v", err)
+					sendSyncDeleteError(result, err)
 					continue
+				}
+				if op == model.DeleteOperation && result.IsSync() {
+					beehiveContext.SendResp(*result.NewRespByMessage(&result, "OK"))
 				}
 			}
 		case constants.CSIResourceTypeVolume:
@@ -274,21 +294,8 @@ func (e *edged) handlePod(op string, content []byte, updatesChan chan<- interfac
 		return err
 	}
 
-	// When the edge node is offline and the pod in the node is deleted forcefully,
-	// and then we make the node online, We do not have the pod full information
-	// because the pod is deleted from the kube apiServer, then the syncController
-	// will send a message with the pod name, namespace and UID, so we can not filter
-	// pod according to the node name. So in this scenario, we query metadata from edge
-	// database and use func handlePodListFromMetaManager to sync with Kubelet.
 	if op == model.DeleteOperation && reflect.DeepEqual(pod.Spec, v1.PodSpec{}) {
-		klog.InfoS("Received metadata-only pod delete, refreshing pod snapshot from MetaManager",
-			"node", e.nodeName,
-			"pod", klog.KObj(&pod),
-			"podUID", pod.UID)
-		info := model.NewMessage("").BuildRouter(e.Name(), e.Group(), e.namespace+"/"+model.ResourceTypePod,
-			model.QueryOperation)
-		beehiveContext.Send(modules.MetaManagerModuleName, *info)
-		return nil
+		return fmt.Errorf("metadata-only pod delete requires a pod snapshot")
 	}
 
 	var pods []*v1.Pod
@@ -352,13 +359,192 @@ func (e *edged) handlePodListFromMetaManager(content []byte, updatesChan chan<- 
 	klog.InfoS("Received pod list from MetaManager before kubelet SET",
 		"node", e.nodeName,
 		"databasePodCount", len(lists),
-		"setPodCount", len(pods),
+		"setPodCount", len(pods))
+	klog.V(4).InfoS("Pod list from MetaManager before kubelet SET",
+		"node", e.nodeName,
 		"setPods", klog.KObjs(pods))
 
 	updates := &kubelettypes.PodUpdate{Op: kubelettypes.SET, Pods: pods, Source: kubelettypes.ApiserverSource}
 	updatesChan <- *updates
 
 	return nil
+}
+
+var (
+	restoredPodVerifyInitialBackoff      = 5 * time.Second
+	restoredPodVerifyMaxBackoff          = 60 * time.Second
+	restoredPodVerifyDisconnectedBackoff = 5 * time.Second
+	restoredPodVerifyMaxAttempts         = 10
+)
+
+func sendSyncDeleteError(result model.Message, err error) {
+	if result.GetOperation() != model.DeleteOperation || !result.IsSync() {
+		return
+	}
+	errResp := model.NewMessage(result.GetID()).
+		SetRoute(modules.EdgedModuleName, result.GetGroup()).
+		SetResourceOperation(result.GetResource(), model.ResponseErrorOperation).
+		SetType(result.GetType()).
+		FillBody(err.Error())
+	beehiveContext.SendResp(*errResp)
+}
+
+func (e *edged) verifyRestoredPods(content []byte) {
+	var lists []string
+	if err := json.Unmarshal(content, &lists); err != nil {
+		klog.Errorf("Failed to decode restored pods for verification: %v", err)
+		return
+	}
+	var pending []v1.Pod
+	for _, data := range lists {
+		var pod v1.Pod
+		if err := json.Unmarshal([]byte(data), &pod); err != nil {
+			klog.Errorf("Failed to decode restored pod for verification: %v", err)
+			continue
+		}
+		if !filterPodByNodeName(&pod, e.nodeName) || pod.UID == "" {
+			continue
+		}
+		pending = append(pending, pod)
+	}
+	client := metaclient.New()
+	verifyRestoredPodsLoop(
+		pending,
+		beehiveContext.Done(),
+		connect.IsConnected,
+		func(namespace, name string) (*v1.Pod, error) {
+			return client.Pods(namespace).Get(name)
+		},
+		func(namespace, name string, patch []byte) (*v1.Pod, error) {
+			return client.Pods(namespace).Patch(name, patch)
+		},
+	)
+}
+
+func verifyRestoredPodsLoop(
+	pending []v1.Pod,
+	stop <-chan struct{},
+	isConnected func() bool,
+	getLocalPod func(namespace, name string) (*v1.Pod, error),
+	patchPod func(namespace, name string, patch []byte) (*v1.Pod, error),
+) {
+	if len(pending) == 0 {
+		return
+	}
+	backoff := restoredPodVerifyInitialBackoff
+	attempts := 0
+	for len(pending) > 0 {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if !isConnected() {
+			if !waitWithStop(restoredPodVerifyDisconnectedBackoff, stop) {
+				return
+			}
+			continue
+		}
+		remaining := pending[:0]
+		disconnected := false
+		for index := range pending {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if !isConnected() {
+				remaining = append(remaining, pending[index:]...)
+				disconnected = true
+				break
+			}
+			pod := &pending[index]
+			if isRestoredPodGoneLocally(pod, getLocalPod) {
+				klog.InfoS("Skipping restored pod verification because local pod is already gone or replaced", "pod", klog.KObj(pod), "podUID", pod.UID)
+				continue
+			}
+			if !verifyRestoredPod(pod, func(name string, patch []byte) (*v1.Pod, error) {
+				return patchPod(pod.Namespace, name, patch)
+			}) {
+				remaining = append(remaining, *pod)
+			}
+		}
+		pending = remaining
+		if len(pending) == 0 {
+			return
+		}
+		if disconnected {
+			if !waitWithStop(restoredPodVerifyDisconnectedBackoff, stop) {
+				return
+			}
+			continue
+		}
+		attempts++
+		if restoredPodVerifyMaxAttempts > 0 && attempts >= restoredPodVerifyMaxAttempts {
+			klog.Warningf("Stopping restored pod verification after %d failed attempts with %d pods remaining", attempts, len(pending))
+			return
+		}
+		if !waitWithStop(backoff, stop) {
+			return
+		}
+		backoff *= 2
+		if restoredPodVerifyMaxBackoff > 0 && backoff > restoredPodVerifyMaxBackoff {
+			backoff = restoredPodVerifyMaxBackoff
+		}
+	}
+}
+
+func waitWithStop(delay time.Duration, stop <-chan struct{}) bool {
+	if delay <= 0 {
+		select {
+		case <-stop:
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-stop:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func isRestoredPodGoneLocally(pod *v1.Pod, getLocalPod func(namespace, name string) (*v1.Pod, error)) bool {
+	if getLocalPod == nil {
+		return false
+	}
+	localPod, err := getLocalPod(pod.Namespace, pod.Name)
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	if err == nil && localPod != nil && localPod.UID != pod.UID {
+		return true
+	}
+	return false
+}
+
+func verifyRestoredPod(pod *v1.Pod, patchPod func(string, []byte) (*v1.Pod, error)) bool {
+	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"uid": pod.UID}})
+	if err != nil {
+		return false
+	}
+	klog.InfoS("Verifying restored pod with UID-only PATCH", "pod", klog.KObj(pod), "podUID", pod.UID)
+	_, err = patchPod(pod.Name, patch)
+	if err == nil {
+		return true
+	}
+	if statusErr, ok := err.(*apierrors.StatusError); ok {
+		if metamanager.IsPodPatchNotFoundStatus(&statusErr.ErrStatus, pod.Name) ||
+			metamanager.IsPodPatchUIDMismatchStatus(&statusErr.ErrStatus, pod.Name) {
+			return true
+		}
+	}
+	klog.ErrorS(err, "Restored pod verification failed", "pod", klog.KObj(pod), "podUID", pod.UID)
+	return false
 }
 
 func (e *edged) handlePodListFromEdgeController(content []byte, updatesChan chan<- interface{}) (err error) {

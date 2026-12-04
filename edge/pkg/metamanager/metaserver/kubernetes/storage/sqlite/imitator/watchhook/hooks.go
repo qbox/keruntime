@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	hooksLock sync.Mutex
+	hooksLock sync.RWMutex
 	// hooks is a map from hook.id to hook
 	hooks = make(map[string]*WatchHook)
 )
@@ -38,16 +38,40 @@ func DeleteHook(id string) error {
 	return fmt.Errorf("unable to delete %q because it was not registered", id)
 }
 
-// Trigger trigger the corresponding hook to serve watch based on the event passed in
+// Trigger triggers matching hooks to deliver a watch event, enforcing ResourceVersion ordering.
 func Trigger(e watch.Event) {
+	trigger(e, false)
+}
+
+// TriggerPodDeletion delivers a Pod Deleted event while guarding against stale UID deletions:
+// if a hook already observed a different UID for the same key, the stale Deleted event is dropped;
+// if the event has no ResourceVersion, delivery is restricted to hooks that observed the same UID.
+func TriggerPodDeletion(e watch.Event) {
+	trigger(e, true)
+}
+
+// trigger dispatches e to all matching hooks. When allowUIDFallback is true, Deleted events
+// are additionally guarded by each hook's per-key observedUID (recorded only from non-Deleted
+// events delivered through trigger).
+func trigger(e watch.Event, allowUIDFallback bool) {
 	key, err := metaserver.KeyFuncObj(e.Object)
 	if err != nil {
 		klog.Errorf("failed to get key, %v", err)
 		return
 	}
 	gvr, ns, name := metaserver.ParseKey(key)
-	//TODO why not lock hooks ?
+	accessor, accessorErr := meta.Accessor(e.Object)
+	if accessorErr != nil {
+		klog.Errorf("failed to get accessor, %v", accessorErr)
+		return
+	}
+	hooksLock.RLock()
+	hookList := make([]*WatchHook, 0, len(hooks))
 	for _, hook := range hooks {
+		hookList = append(hookList, hook)
+	}
+	hooksLock.RUnlock()
+	for _, hook := range hookList {
 		compGVR, compNS, compName, compRev := true, true, true, true
 		if !hook.GetGVR().Empty() {
 			compGVR = hook.GetGVR() == gvr
@@ -58,12 +82,13 @@ func Trigger(e watch.Event) {
 		if hook.GetName() != "" {
 			compName = hook.GetName() == name
 		}
-		if hook.GetResourceVersion() != 0 {
-			accessor, err := meta.Accessor(e.Object)
-			if err != nil {
-				klog.Errorf("failed to get accessor, %v", err)
-				return
-			}
+		observedUID := hook.GetObservedUID(key)
+		eventUID := string(accessor.GetUID())
+		if e.Type == watch.Deleted && allowUIDFallback && observedUID != "" && eventUID != "" && observedUID != eventUID {
+			compRev = false
+		} else if e.Type == watch.Deleted && allowUIDFallback && accessor.GetResourceVersion() == "" {
+			compRev = observedUID != "" && observedUID == eventUID
+		} else if hook.GetResourceVersion() != 0 {
 			rev, err := etcd3.Versioner.ParseResourceVersion(accessor.GetResourceVersion())
 			if err != nil {
 				klog.Errorf("failed to parse resource version, %v", err)
@@ -72,10 +97,15 @@ func Trigger(e watch.Event) {
 			compRev = hook.GetResourceVersion() < rev
 		}
 		if compGVR && compNS && compName && compRev {
+			if e.Type != watch.Deleted {
+				hook.SetObservedUID(key, eventUID)
+			} else {
+				hook.DeleteObservedUID(key)
+			}
 			err = hook.Do(e)
 			if err != nil {
 				klog.Errorf("failed to operate event, %v", err)
-				return
+				continue
 			}
 		}
 	}
