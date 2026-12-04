@@ -16,6 +16,10 @@ on:
       - '**/OWNERS'
       - '**/MAINTAINERS'
 
+concurrency:
+  group: main-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CONTAINER_RUN_OPTIONS: " "
   GINKGO_VERSION: "v1.16.4"
