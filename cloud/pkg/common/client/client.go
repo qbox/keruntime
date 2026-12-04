@@ -47,6 +47,14 @@ var (
 )
 
 func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespace ...string) {
+	namespace := ""
+	if len(objectSyncNamespace) != 0 {
+		namespace = objectSyncNamespace[0]
+	}
+	InitKubeEdgeClientWithCheckpointPolicy(config, namespace, false)
+}
+
+func InitKubeEdgeClientWithCheckpointPolicy(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespace string, onDemand bool) {
 	initOnce.Do(func() {
 		kubeConfig, err := clientcmd.BuildConfigFromFlags(config.Master, config.KubeConfig)
 		if err != nil {
@@ -55,8 +63,10 @@ func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespa
 		}
 		kubeConfig.QPS = float32(config.QPS)
 		kubeConfig.Burst = int(config.Burst)
-		if len(objectSyncNamespace) != 0 && objectSyncNamespace[0] != "" {
-			kubeConfig.Wrap(objectSyncScopeTransport(objectSyncNamespace[0]))
+		if onDemand {
+			kubeConfig.Wrap(objectSyncPointTransport)
+		} else if objectSyncNamespace != "" {
+			kubeConfig.Wrap(objectSyncScopeTransport(objectSyncNamespace))
 		}
 
 		KubeConfig = kubeConfig

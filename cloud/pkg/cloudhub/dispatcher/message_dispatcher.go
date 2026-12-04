@@ -87,9 +87,16 @@ type messageDispatcher struct {
 	// objectSyncLister can list/get objectSync from the shared informer's store
 	objectSyncLister    synclisters.ObjectSyncLister
 	objectSyncNamespace string
+	onDemand            bool
 
 	// clusterObjectSyncLister can list/get clusterObjectSync from the shared informer's store
 	clusterObjectSyncLister synclisters.ClusterObjectSyncLister
+}
+
+// NewOnDemandMessageDispatcher leaves reliable point requests to the owning
+// session's ACK worker, not the shared downstream dispatch loop.
+func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager) MessageDispatcher {
+	return &messageDispatcher{SessionManager: sm, onDemand: true}
 }
 
 // NewMessageDispatcher initializes a new MessageDispatcher
@@ -242,6 +249,20 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, nodeMessagePool *c
 			nodeQueue.Add(messageKey)
 		}
 	}()
+
+	if md.onDemand {
+		item, exists, _ := nodeStore.GetByKey(messageKey)
+		if exists && !isDeleteMessage(msg) {
+			previous := item.(*beehivemodel.Message)
+			if isDeleteMessage(previous) ||
+				(msg.GetOperation() == beehivemodel.UpdateOperation &&
+					synccontroller.CompareResourceVersion(msg.GetResourceVersion(), previous.GetResourceVersion()) <= 0) {
+				return
+			}
+		}
+		shouldEnqueue = true
+		return
+	}
 
 	// If the message operation is delete, force to sync the resource message
 	// If the message operation is response, force to sync the resource message,

@@ -29,6 +29,7 @@ import (
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
@@ -96,6 +97,11 @@ type NodeSession struct {
 
 	// certificateSync is set before this session starts, when explicitly enabled.
 	certificateSync *certificateStream
+
+	// On-demand lookups and ACK persistence are owned by this session's
+	// reliable worker. A single pending ACK prevents unbounded retry state.
+	checkpointStore   *checkpoint.Store
+	pendingCheckpoint *onDemandAck
 }
 
 func NewNodeSession(
@@ -316,6 +322,9 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 }
 
 func (ns *NodeSession) syncAckMessage() (bool, error) {
+	if ns.pendingCheckpoint != nil {
+		return ns.commitPendingCheckpoint()
+	}
 	key, quit := ns.nodeMessagePool.AckMessageQueue.Get()
 	if quit {
 		ns.SetTerminateErr(QueueShutdownErr)
@@ -333,7 +342,17 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 	copyMsg := common.DeepCopy(msg)
 	common.TrimMessage(copyMsg)
 
-	err = ns.sendMessageWithRetry(copyMsg, msg)
+	if ns.checkpointStore != nil {
+		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
+		var retry checkpointLookupError
+		if errors.As(err, &retry) && ns.ctx.Err() == nil {
+			ns.nodeMessagePool.AckMessageQueue.AddRateLimited(key)
+			klog.V(4).Infof("retrying on-demand checkpoint lookup for node %s: %v", ns.nodeID, err)
+			return false, nil
+		}
+	} else {
+		err = ns.sendMessageWithRetry(copyMsg, msg)
+	}
 	switch {
 	case err == nil:
 		// no err, forget this key and return

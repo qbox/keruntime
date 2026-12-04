@@ -281,3 +281,26 @@ For a separate CloudCore group in a shared test API server, optionally set
 and its CloudCore startup ConfigMaps. This option does not change the
 ObjectSync or certificate catalog namespace. Leave it unset for the default
 state namespace, and use the same setting for replicas of one group.
+
+### Experimental on-demand checkpoint canary
+
+`modules.cloudHub.objectSyncOnDemand: true` makes startup and the live
+downstream path independent of the ObjectSync and ClusterObjectSync list
+caches. It is an opt-in canary, incompatible with `objectSyncNamespace`,
+`syncController.enable: true`, or `dynamicController.enable: true`. Leave the
+new option unset to retain the current behavior.
+
+The owning session does a bounded point lookup instead of blocking the
+shared dispatcher. The replica coalesces reads, caches briefly, and budgets
+all checkpoint API operations across sessions. Only a definite NotFound can
+create a pending checkpoint. Each ACK advances only the checkpoint
+incarnation prepared for that send, and older ACK versions cannot overwrite
+newer versions. A failed ACK persistence is retried without sending the ACKed
+message again. Delete cleanup uses the observed checkpoint UID and version;
+NotFound terminates cleanup and a conflicting version is preserved.
+
+This change does **not** implement a durable reconciliation queue. A missing
+notification during a disconnect can still leave old workloads running. A
+session replacement can also lose an in-memory pending ACK. Do not use this
+mode to expand production traffic before ordinary offline delete and
+cross-replica recovery have a verified replacement.

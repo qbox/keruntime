@@ -23,6 +23,7 @@ import (
 	"golang.org/x/time/rate"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
@@ -52,7 +53,7 @@ func NewMessageHandler(
 	certificateSync *certsync.Controller,
 	certificateRate, certificateRepairRate *rate.Limiter,
 	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
-	enqueueNodeConnection func(nodeconnection.Event)) Handler {
+	enqueueNodeConnection func(nodeconnection.Event), pointLookup ...*checkpoint.Store) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -63,6 +64,9 @@ func NewMessageHandler(
 		certificateRepairRate: certificateRepairRate,
 		certificateAccess:     certificateAccess,
 		enqueueNodeConnection: enqueueNodeConnection,
+	}
+	if len(pointLookup) != 0 {
+		messageHandler.pointLookup = pointLookup[0]
 	}
 
 	// init handler that process upstream message
@@ -82,6 +86,7 @@ type messageHandler struct {
 
 	// reliableClient
 	reliableClient                         reliableclient.Interface
+	pointLookup                            *checkpoint.Store
 	certificateSync                        *certsync.Controller
 	certificateRate, certificateRepairRate *rate.Limiter
 	certificateAccess                      func(conn.ConnectionState, string) session.CertificateAccess
@@ -171,6 +176,7 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
+	nodeSession.WithCheckpointStore(mh.pointLookup)
 	if mh.certificateSync != nil {
 		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate)
 		nodeSession.SetCertificateAccess(access)

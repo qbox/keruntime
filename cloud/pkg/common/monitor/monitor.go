@@ -41,6 +41,18 @@ const (
 )
 
 var (
+	ObjectSyncCollectionBlocked = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_collection_blocked_total",
+		Help: "Rejected reliable checkpoint collection requests on an on-demand replica.",
+	})
+	ObjectSyncPointRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_point_requests_total",
+		Help: "Bounded on-demand reliable checkpoint operations.",
+	}, []string{"operation", "result"})
+	ObjectSyncOnDemand = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_on_demand",
+		Help: "1 when on-demand checkpoints are enabled; this mode has no offline reconciliation.",
+	})
 	DomainCertificateCatalogHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_catalog_healthy",
 		Help: "Domain certificate catalog health: -1 disabled, 0 initializing/degraded, 1 reconciled without errors or quota rejects.",
@@ -70,6 +82,7 @@ func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
 			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
+			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncOnDemand,
 		)
 	})
 }
@@ -93,6 +106,9 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(DomainCertificateCatalogHealthy).
 			Collector(DomainCertificateBlockedSessions).
 			Collector(DomainCertificateNodeBindingRejections).
+			Collector(ObjectSyncCollectionBlocked).
+			Collector(ObjectSyncPointRequests).
+			Collector(ObjectSyncOnDemand).
 			Grouping("instance", mikunode.GetNodeId()).
 			Add()
 		if err != nil {

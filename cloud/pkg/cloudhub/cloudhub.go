@@ -9,6 +9,7 @@ import (
 
 	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/handler"
@@ -42,15 +43,24 @@ type cloudHub struct {
 var _ core.Module = (*cloudHub)(nil)
 
 func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) *cloudHub {
-	crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
-	// declare used informer
-	clusterObjectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
-
 	sessionManager := sessionmanager.NewSessionManager(modules)
 
-	messageDispatcher := dispatcher.NewMessageDispatcher(
-		sessionManager, objectSyncInformer.Lister(),
-		clusterObjectSyncInformer.Lister(), client.GetCRDClient(), modules.CloudHub.ObjectSyncNamespace)
+	var messageDispatcher dispatcher.MessageDispatcher
+	var checkpointSynced []cache.InformerSynced
+	var pointLookup *checkpoint.Store
+	monitor.ObjectSyncOnDemand.Set(0)
+	if modules.CloudHub.ObjectSyncOnDemand {
+		pointLookup = checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient())
+		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager)
+		monitor.ObjectSyncOnDemand.Set(1)
+	} else {
+		crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
+		clusterObjectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
+		messageDispatcher = dispatcher.NewMessageDispatcher(
+			sessionManager, objectSyncInformer.Lister(),
+			clusterObjectSyncInformer.Lister(), client.GetCRDClient(), modules.CloudHub.ObjectSyncNamespace)
+		checkpointSynced = []cache.InformerSynced{clusterObjectSyncInformer.Informer().HasSynced, objectSyncInformer.Informer().HasSynced}
+	}
 
 	var certificateSync *certsync.Controller
 	var certificateRate, certificateRepairRate *rate.Limiter
@@ -94,17 +104,16 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection, pointLookup)
 
 	ch := &cloudHub{
-		enable:          modules.CloudHub.Enable,
-		dispatcher:      messageDispatcher,
-		messageHandler:  messageHandler,
-		certificateSync: certificateSync,
+		enable:               modules.CloudHub.Enable,
+		dispatcher:           messageDispatcher,
+		messageHandler:       messageHandler,
+		certificateSync:      certificateSync,
+		informersSyncedFuncs: checkpointSynced,
 	}
 
-	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, clusterObjectSyncInformer.Informer().HasSynced)
-	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, objectSyncInformer.Informer().HasSynced)
 	// The certificate stream stays idle until its own first valid plan. Catalog
 	// failures must not block admission or the regular CloudHub queues.
 	return ch
@@ -132,7 +141,7 @@ func (ch *cloudHub) Start() {
 	if ch.certificateSync != nil {
 		go ch.certificateSync.Run(beehiveContext.GetContext())
 	}
-	if !cache.WaitForCacheSync(beehiveContext.Done(), ch.informersSyncedFuncs...) {
+	if len(ch.informersSyncedFuncs) != 0 && !cache.WaitForCacheSync(beehiveContext.Done(), ch.informersSyncedFuncs...) {
 		klog.Errorf("unable to initialize CloudHub sync caches")
 		os.Exit(1)
 	}

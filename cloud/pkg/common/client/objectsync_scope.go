@@ -6,9 +6,31 @@ import (
 	"strings"
 
 	"k8s.io/klog/v2"
+
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 )
 
 const objectSyncAPIBase = "/apis/reliablesyncs.kubeedge.io/v1alpha1/"
+
+type objectSyncPointRoundTripper struct{ next http.RoundTripper }
+
+func objectSyncPointTransport(next http.RoundTripper) http.RoundTripper {
+	return objectSyncPointRoundTripper{next: next}
+}
+
+func (s objectSyncPointRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if (req.Method == http.MethodGet || req.Method == http.MethodDelete) && strings.HasPrefix(req.URL.Path, objectSyncAPIBase) {
+		parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, objectSyncAPIBase), "/"), "/")
+		collection := len(parts) == 1 && (parts[0] == "objectsyncs" || parts[0] == "clusterobjectsyncs") ||
+			len(parts) == 3 && parts[0] == "namespaces" && parts[2] == "objectsyncs"
+		if collection {
+			monitor.ObjectSyncCollectionBlocked.Inc()
+			klog.ErrorS(nil, "ObjectSync collection request blocked in on-demand mode", "method", req.Method, "path", req.URL.Path)
+			return nil, fmt.Errorf("reliable checkpoint collection requests are disabled in on-demand mode")
+		}
+	}
+	return s.next.RoundTrip(req)
+}
 
 type objectSyncScopeRoundTripper struct {
 	next      http.RoundTripper

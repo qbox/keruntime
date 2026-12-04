@@ -175,6 +175,9 @@ type CloudHub struct {
 	// ObjectSyncNamespace limits namespaced reliable delivery and reconciliation to one namespace.
 	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
 	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
+	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
+	// point requests instead. This canary mode has no offline reconciliation.
+	ObjectSyncOnDemand bool `json:"objectSyncOnDemand,omitempty"`
 	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
 	// Empty keeps the default kubeedge namespace.
 	StateNamespace string `json:"stateNamespace,omitempty"`

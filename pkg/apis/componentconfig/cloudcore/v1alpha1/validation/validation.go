@@ -55,6 +55,16 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with namespaced ObjectSync"))
 	}
+	if c.Modules.CloudHub.ObjectSyncOnDemand {
+		if c.Modules.SyncController.Enable {
+			allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "syncController", "enable"),
+				"must be disabled with on-demand ObjectSync; offline reconciliation is not available"))
+		}
+		if c.Modules.DynamicController.Enable {
+			allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+				"must be disabled with on-demand ObjectSync"))
+		}
+	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
 }
@@ -89,6 +99,7 @@ func validateHostPort(input string, fldPath *field.Path) field.ErrorList {
 func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
+	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	if !c.Enable {
 		errs := field.ErrorList{}
 		if c.DomainCertificateSyncNamespace != "" {
@@ -97,10 +108,16 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 		if c.ObjectSyncNamespace != "" {
 			errs = append(errs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
 		}
+		if c.ObjectSyncOnDemand {
+			errs = append(errs, field.Forbidden(onDemandPath, "requires CloudHub to be enabled"))
+		}
 		return errs
 	}
 
 	allErrs := field.ErrorList{}
+	if c.ObjectSyncOnDemand && c.ObjectSyncNamespace != "" {
+		allErrs = append(allErrs, field.Forbidden(objectSyncPath, "must be unset with on-demand ObjectSync"))
+	}
 	if namespace := c.ObjectSyncNamespace; namespace != "" {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
 			allErrs = append(allErrs, field.Invalid(objectSyncPath, namespace, reason))
