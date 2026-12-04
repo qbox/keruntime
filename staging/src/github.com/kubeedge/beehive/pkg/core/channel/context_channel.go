@@ -116,8 +116,9 @@ func (ctx *Context) SendSync(module string, message model.Message, timeout time.
 		return model.Message{}, fmt.Errorf("bad request module name(%s)", module)
 	}
 
-	// new anonymous channel for response
-	anonChan := make(chan model.Message)
+	// Keep the first response even if it arrives before SendSync begins
+	// waiting. SendResp remains nonblocking on duplicate or late responses.
+	anonChan := make(chan model.Message, 1)
 	anonName := getAnonChannelName(message.GetID())
 	ctx.anonChsLock.Lock()
 	ctx.anonChannels[anonName] = anonChan
@@ -155,8 +156,7 @@ func (ctx *Context) SendResp(message model.Message) {
 		select {
 		case channel <- message:
 		default:
-			klog.Warningf("no goroutine is ready for receive the message from "+
-				"unbuffered response channel, discard this resp message for %s", message.GetParentID())
+			klog.Warningf("response already queued, discard duplicate response for %s", message.GetParentID())
 		}
 		return
 	}
