@@ -19,9 +19,11 @@ curl --fail --silent --show-error --location --retry 3 \
 printf '%s  %s\n' "$digest" "$directory/$archive" | sha256sum --check
 tar -xzf "$directory/$archive" -C "$directory"
 
+# Do not inherit the host's Docker-facing config, which may disable CRI.
+printf 'version = 2\n' > "$directory/config.toml"
 sudo systemd-run --unit=kubeedge-ci-containerd \
   --setenv="PATH=$directory/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-  "$directory/bin/containerd" --root "$directory/root" --state "$directory/state" --address "$socket"
+  "$directory/bin/containerd" --config "$directory/config.toml" --root "$directory/root" --state "$directory/state" --address "$socket"
 
 for attempt in {1..30}; do
   if sudo "$directory/bin/ctr" --address "$socket" plugins ls |
@@ -32,5 +34,6 @@ for attempt in {1..30}; do
   sleep 1
 done
 
-sudo journalctl -u kubeedge-ci-containerd -n 50 --no-pager
+sudo "$directory/bin/ctr" --address "$socket" plugins ls || true
+sudo journalctl -u kubeedge-ci-containerd -n 60 --no-pager
 exit 1
