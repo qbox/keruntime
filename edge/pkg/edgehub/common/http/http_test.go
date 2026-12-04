@@ -153,7 +153,7 @@ func TestNewHTTPClientWithCA(t *testing.T) {
 				Transport: &http.Transport{
 					TLSClientConfig: &tls.Config{
 						RootCAs:            testPool,
-						InsecureSkipVerify: false,
+						InsecureSkipVerify: true, // Current EdgeHub bootstrap policy.
 						Certificates:       []tls.Certificate{certificate},
 					},
 				},

@@ -33,7 +33,6 @@ import (
 	v1a "github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/apis/reliablesyncs/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/client/clientset/versioned/fake"
-	syncinformer "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions"
 	synclisters "github.com/kubeedge/kubeedge/pkg/client/listers/reliablesyncs/v1alpha1"
 	mockcon "github.com/kubeedge/viaduct/pkg/conn/testing"
 )
@@ -296,15 +295,7 @@ func TestEnqueueAckMessage(t *testing.T) {
 		client := &fake.Clientset{}
 
 		nmp := common.InitNodeMessagePool(tf.TestNodeID)
-		mockController := gomock.NewController(t)
-		defer mockController.Finish()
-
-		mockConn := mockcon.NewMockConnection(mockController)
-		nodeSession := session.NewNodeSession(tf.TestNodeID, tf.TestProjectID, tf.TestCloudID, mockConn, tf.KeepaliveInterval, nmp, client)
-		conf := v1a.NewDefaultCloudCoreConfig()
-
-		manager := sessionmanager.NewSessionManager(conf.Modules)
-		manager.AddSession(nodeSession)
+		defer nmp.ShutDown()
 
 		// init objectSync lister.
 		objectSyncIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -321,12 +312,9 @@ func TestEnqueueAckMessage(t *testing.T) {
 
 		dispatcher := &messageDispatcher{
 			reliableClient:          client,
-			SessionManager:          manager,
 			objectSyncLister:        objectSyncLister,
 			clusterObjectSyncLister: clusterObjectSyncLister,
 		}
-
-		dispatcher.AddNodeMessagePool(tf.TestNodeID, nmp)
 
 		// Add init message to node message pool
 		for _, msg := range test.InitialMessages {
@@ -338,7 +326,7 @@ func TestEnqueueAckMessage(t *testing.T) {
 			nmp.AckMessageQueue.Add(messageKey)
 		}
 
-		dispatcher.enqueueAckMessage(tf.TestNodeID, test.CurrentArriveMessage)
+		dispatcher.enqueueAckMessage(tf.TestNodeID, nmp, test.CurrentArriveMessage)
 
 		// Evaluate results
 		if err := reactor.CheckObjectSyncs(test.ExpectedObjectSyncs); err != nil {
@@ -364,51 +352,52 @@ func TestEnqueueAckMessage(t *testing.T) {
 	}
 }
 
-func TestGetAddNodeMessagePool(t *testing.T) {
-	// Initialize the dispatcher
-	client := &fake.Clientset{}
-	conf := v1a.NewDefaultCloudCoreConfig()
-
-	manager := sessionmanager.NewSessionManager(conf.Modules)
-
-	objectSyncInformer := syncinformer.NewSharedInformerFactory(client, 0).Reliablesyncs().V1alpha1().ObjectSyncs()
-	clusterObjectSyncInformer := syncinformer.NewSharedInformerFactory(client, 0).Reliablesyncs().V1alpha1().ClusterObjectSyncs()
-
-	dispatcher := NewMessageDispatcher(manager, objectSyncInformer.Lister(), clusterObjectSyncInformer.Lister(), client)
-
-	nmp := common.InitNodeMessagePool(tf.TestNodeID)
-	dispatcher.AddNodeMessagePool(tf.TestNodeID, nmp)
-
-	actualPool := dispatcher.GetNodeMessagePool(tf.TestNodeID)
-
-	if actualPool != nmp {
-		t.Errorf("expected: %#v, got: %#v", nmp, actualPool)
+func TestDownstreamUsesOnlyCurrentLocalSessionPool(t *testing.T) {
+	manager := sessionmanager.NewSessionManager(v1a.NewDefaultCloudCoreConfig().Modules)
+	md := &messageDispatcher{SessionManager: manager}
+	mocks := gomock.NewController(t)
+	newSession := func(cloudID string) *session.NodeSession {
+		connection := mockcon.NewMockConnection(mocks)
+		connection.EXPECT().Close().Return(nil)
+		pool := common.InitNodeMessagePool(tf.TestNodeID)
+		ns := session.NewNodeSession(tf.TestNodeID, tf.TestProjectID, cloudID, connection, tf.KeepaliveInterval, pool, nil)
+		t.Cleanup(ns.Terminating)
+		return ns
 	}
-}
-
-func TestDeleteNodeMessagePool(t *testing.T) {
-	// Initialize the dispatcher
-	client := &fake.Clientset{}
-	conf := v1a.NewDefaultCloudCoreConfig()
-
-	manager := sessionmanager.NewSessionManager(conf.Modules)
-
-	objectSyncInformer := syncinformer.NewSharedInformerFactory(client, 0).Reliablesyncs().V1alpha1().ObjectSyncs()
-	clusterObjectSyncInformer := syncinformer.NewSharedInformerFactory(client, 0).Reliablesyncs().V1alpha1().ClusterObjectSyncs()
-
-	dispatcher := &messageDispatcher{
-		reliableClient:          client,
-		SessionManager:          manager,
-		objectSyncLister:        objectSyncInformer.Lister(),
-		clusterObjectSyncLister: clusterObjectSyncInformer.Lister(),
+	send := func() {
+		md.dispatchDownstreamMessage(beehivemodel.NewMessage("").SetResourceOperation("node/"+tf.TestNodeID+"/default/podlist", beehivemodel.ResponseOperation))
+		pod := tf.NewTestPodResource(tf.TestPodName, tf.TestPodUID, "1")
+		md.dispatchDownstreamMessage(tf.NewPodMessage(pod, beehivemodel.InsertOperation))
+	}
+	checkLen := func(ns *session.NodeSession, want int) {
+		t.Helper()
+		pool := ns.GetNodeMessagePool()
+		if ack, noAck := pool.AckMessageQueue.Len(), pool.NoAckMessageQueue.Len(); ack != want || noAck != want {
+			t.Fatalf("ACK/no-ACK queue lengths = %d/%d, want %d/%d", ack, noAck, want, want)
+		}
 	}
 
-	nmp := common.InitNodeMessagePool(tf.TestNodeID)
-	dispatcher.AddNodeMessagePool(tf.TestNodeID, nmp)
-	dispatcher.DeleteNodeMessagePool(tf.TestNodeID, nmp)
+	send() // Offline: there is no queue to populate.
+	remote := newSession("other-cloud")
+	manager.AddSession(remote)
+	send()
+	checkLen(remote, 0)
 
-	_, exist := dispatcher.NodeMessagePools.Load(tf.TestNodeID)
-	if exist {
-		t.Errorf("expected pool not exist but got it")
+	current := newSession(manager.GetCloudID())
+	manager.AddSession(current)
+	checkLen(current, 0)
+	send()
+	checkLen(current, 1)
+
+	replacement := newSession(manager.GetCloudID())
+	manager.AddSession(replacement)
+	if !current.GetNodeMessagePool().AckMessageQueue.ShuttingDown() || replacement.GetNodeMessagePool().AckMessageQueue.ShuttingDown() {
+		t.Fatal("replacement must own a live queue distinct from the previous session")
 	}
+	send()
+	checkLen(replacement, 1)
+	manager.DeleteSession(replacement)
+	replacement.Terminating()
+	send() // A disconnect cannot leave an unowned pool behind.
+	checkLen(replacement, 1)
 }

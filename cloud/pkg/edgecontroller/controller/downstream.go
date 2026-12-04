@@ -14,6 +14,8 @@ import (
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
@@ -107,6 +109,12 @@ func (dc *DownstreamController) syncConfigMap() {
 				klog.Warningf("object type: %T unsupported", e.Object)
 				continue
 			}
+			if certsync.CatalogObjectInNamespace(configMap, hubconfig.Config.DomainCertificateSyncNamespace) {
+				if e.Type == watch.Deleted {
+					dc.lc.DeleteConfigMap(configMap.Namespace, configMap.Name)
+				}
+				continue
+			}
 			var operation string
 			switch e.Type {
 			case watch.Added:
@@ -181,6 +189,13 @@ func (dc *DownstreamController) syncSecret() {
 			secret, ok := e.Object.(*v1.Secret)
 			if !ok {
 				klog.Warningf("object type: %T unsupported", e.Object)
+				continue
+			}
+			if hubconfig.Config.IsStateSecret(secret) ||
+				(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
+				if e.Type == watch.Deleted {
+					dc.lc.DeleteSecret(secret.Namespace, secret.Name)
+				}
 				continue
 			}
 			var operation string

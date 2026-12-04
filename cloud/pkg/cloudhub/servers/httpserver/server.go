@@ -250,7 +250,7 @@ func PrepareAllCerts() error {
 		var caDER, caKeyDER []byte
 		klog.Info("Ca and CaKey don't exist in local directory, and will read from the secret")
 		// Check whether the ca exists in the secret
-		caSecret, err := GetSecret(CaSecretName, constants.SystemNamespace)
+		caSecret, err := GetSecret(CaSecretName, stateNamespace())
 		if err != nil {
 			klog.Info("Ca and CaKey don't exist in the secret, and will be created by CloudCore")
 			var caKey crypto.Signer
@@ -289,7 +289,7 @@ func PrepareAllCerts() error {
 		klog.Infof("CloudCoreCert and key don't exist in local directory, and will read from the secret")
 		// Check whether the CloudCore certificates exist in the secret
 		var certDER, keyDER []byte
-		cloudSecret, err := GetSecret(CloudCoreSecretName, constants.SystemNamespace)
+		cloudSecret, err := GetSecret(CloudCoreSecretName, stateNamespace())
 		if err != nil {
 			klog.Info("CloudCoreCert and key don't exist in the secret, and will be signed by CA")
 			certDER, keyDER, err = SignCerts()

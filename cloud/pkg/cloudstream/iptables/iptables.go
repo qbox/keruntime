@@ -15,11 +15,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 	v1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 	utiliptables "k8s.io/kubernetes/pkg/util/iptables"
 	utilexec "k8s.io/utils/exec"
 
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/common/constants"
 	cloudcoreConfig "github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
@@ -32,6 +32,7 @@ type Manager struct {
 	cmListerSynced        cache.InformerSynced
 	preTunnelPortRecord   *TunnelPortRecord
 	streamPort            int
+	stateNamespace        string
 }
 
 type TunnelPortRecord struct {
@@ -60,7 +61,11 @@ var (
 	kubeClient *kubernetes.Clientset
 )
 
-func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *Manager {
+func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int, stateNamespaces ...string) *Manager {
+	stateNamespace := constants.SystemNamespace
+	if len(stateNamespaces) != 0 && stateNamespaces[0] != "" {
+		stateNamespace = stateNamespaces[0]
+	}
 	protocol := utiliptables.ProtocolIPv4
 	exec := utilexec.New()
 	iptInterface := utiliptables.New(exec, protocol)
@@ -71,11 +76,12 @@ func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *
 			IPTunnelPort: make(map[string]int),
 			Port:         make(map[int]bool),
 		},
-		streamPort: streamPort,
+		streamPort:     streamPort,
+		stateNamespace: stateNamespace,
 	}
 
 	if kubeClient == nil {
-		kubeConfig, err := clientcmd.BuildConfigFromFlags(config.Master, config.KubeConfig)
+		kubeConfig, err := client.BuildKubeEdgeConfig(config.Master, config.KubeConfig)
 		if err != nil {
 			klog.Errorf("Failed to build config, err: %v", err)
 			os.Exit(1)
@@ -87,7 +93,7 @@ func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *
 	}
 
 	// informer factory
-	k8sInformerFactory := k8sinformer.NewSharedInformerFactory(kubeClient, 0)
+	k8sInformerFactory := k8sinformer.NewSharedInformerFactoryWithOptions(kubeClient, 0, k8sinformer.WithNamespace(stateNamespace))
 	configMapsInformer := k8sInformerFactory.Core().V1().ConfigMaps()
 
 	// lister
@@ -140,7 +146,7 @@ func (im *Manager) reconcile() {
 	for _, ipports := range addedIPPort {
 		ipport := strings.Split(ipports, ":")
 		ip, port := ipport[0], ipport[1]
-		args := append([]string{"-p", "tcp", "-j", "DNAT", "--dport", port, "--to", ip + ":" + strconv.Itoa(im.streamPort)})
+		args := []string{"-p", "tcp", "-j", "DNAT", "--dport", port, "--to", ip + ":" + strconv.Itoa(im.streamPort)}
 		if _, err := im.iptables.EnsureRule(utiliptables.Append, utiliptables.TableNAT, tunnelPortChain, args...); err != nil {
 			klog.ErrorS(err, "Failed to ensure rules", "table", utiliptables.TableNAT, "chain", tunnelPortChain)
 			return
@@ -150,7 +156,7 @@ func (im *Manager) reconcile() {
 	for _, ipports := range deletedIPPort {
 		ipport := strings.Split(ipports, ":")
 		ip, port := ipport[0], ipport[1]
-		args := append([]string{"-p", "tcp", "-j", "DNAT", "--dport", port, "--to", ip + ":" + strconv.Itoa(im.streamPort)})
+		args := []string{"-p", "tcp", "-j", "DNAT", "--dport", port, "--to", ip + ":" + strconv.Itoa(im.streamPort)}
 		if err := im.iptables.DeleteRule(utiliptables.TableNAT, tunnelPortChain, args...); err != nil {
 			klog.ErrorS(err, "Failed to delete rules", "table", utiliptables.TableNAT, "chain", tunnelPortChain)
 			return
@@ -182,7 +188,7 @@ func (im *Manager) getAddedAndDeletedCloudCoreIPPort() ([]string, []string, erro
 }
 
 func (im *Manager) getLatestTunnelPortRecords() (*TunnelPortRecord, error) {
-	configmap, err := im.cmLister.ConfigMaps(constants.SystemNamespace).Get(modules.TunnelPort)
+	configmap, err := im.cmLister.ConfigMaps(im.stateNamespace).Get(modules.TunnelPort)
 	if err != nil {
 		return nil, errors.New("failed to get tunnelport configmap for iptables manager")
 	}

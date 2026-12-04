@@ -24,8 +24,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus/push"
 	mikunode "github.com/qbox/mikud-live/common/node"
 	"k8s.io/klog/v2"
 
@@ -41,6 +41,18 @@ const (
 )
 
 var (
+	DomainCertificateCatalogHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_catalog_healthy",
+		Help: "Domain certificate catalog health: -2 CloudHub disabled, -1 certificate sync disabled, 0 initializing/degraded, 1 reconciled without errors or quota rejects.",
+	})
+	DomainCertificateBlockedSessions = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_blocked_sessions",
+		Help: "Active CloudHub sessions currently blocked from receiving managed certificate updates, by reason.",
+	}, []string{"reason"})
+	DomainCertificateNodeBindingRejections = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_node_binding_rejections_total",
+		Help: "Pinned-node connections and directed certificate updates rejected for lack of verified node identity.",
+	}, []string{"action"})
 	ConnectedNodes = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: metricNamespace,
@@ -57,7 +69,7 @@ var registerOnce sync.Once
 func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
-			ConnectedNodes,
+			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
 		)
 	})
 }
@@ -78,11 +90,14 @@ func loopPrometheusPush(config config.MonitorServer) {
 	for range time.Tick(time.Duration(conf.IntervalS) * time.Second) {
 		err := push.New(conf.Server, conf.Job).
 			Collector(ConnectedNodes).
-            Grouping("instance", mikunode.GetNodeId()).
-			Add();
+			Collector(DomainCertificateCatalogHealthy).
+			Collector(DomainCertificateBlockedSessions).
+			Collector(DomainCertificateNodeBindingRejections).
+			Grouping("instance", mikunode.GetNodeId()).
+			Add()
 		if err != nil {
-            klog.Errorf("prometheus push failed:%v", err)
-        }
+			klog.Errorf("prometheus push failed:%v", err)
+		}
 	}
 }
 

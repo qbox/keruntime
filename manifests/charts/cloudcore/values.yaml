@@ -42,6 +42,22 @@ cloudCore:
       dnsNames:
         - ""
       nodeLimit: "1000"
+      # Empty keeps cluster-wide ObjectSync. Does not affect ClusterObjectSync.
+      objectSyncNamespace: ""
+      # Existing CloudCore-exclusive namespace for startup state and credentials, including CA keys.
+      # Empty uses kubeedge.
+      stateNamespace: ""
+      # To opt in, use an existing, restricted catalog namespace and allowlist the certificate Secret namespaces.
+      # Requires WebSocket, QUIC disabled and dynamicController.enable=false.
+      # Edges must present a CloudCore CA client-auth certificate directly to CloudHub (TLS passthrough through proxies).
+      # Directed delivery requires operator-managed client public-key pins for the target nodes.
+      domainCertificateSyncNamespace: ""
+      domainCertificateSyncSourceNamespaces: []
+      # Map node names to lists of lowercase SHA-256 DER SPKI fingerprints.
+      domainCertificateSyncNodeKeyPins: {}
+      domainCertificateSyncMaxRoutes: 10000
+      domainCertificateSyncMessagesPerSecond: 1000
+      domainCertificateSyncBurst: 100
       websocket:
         enable: true
       quic:

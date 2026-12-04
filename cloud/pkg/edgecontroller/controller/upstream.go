@@ -52,9 +52,12 @@ import (
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/devicecontroller/controller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/types"
@@ -122,7 +125,7 @@ type UpstreamController struct {
 	ruleStatusChan            chan model.Message
 	createLeaseChan           chan model.Message
 	queryLeaseChan            chan model.Message
-	reportNodeConnectionChan  chan model.Message
+	nodeConnectionReports     *nodeconnection.Queue
 
 	// lister
 	podLister       corelisters.PodLister
@@ -189,9 +192,7 @@ func (uc *UpstreamController) Start() error {
 	for i := 0; i < int(uc.config.Load.UpdateRuleStatusWorkers); i++ {
 		go uc.updateRuleStatus()
 	}
-	for i := 0; i < int(uc.config.Load.ReportNodeConnectionStatusWorks); i++ {
-		go uc.reportNodeConnectionStatus()
-	}
+	uc.nodeConnectionReports.Start(beehiveContext.GetContext(), int(uc.config.Load.ReportNodeConnectionStatusWorks), uc.reportNodeConnectionEvent)
 	return nil
 }
 
@@ -245,10 +246,6 @@ func (uc *UpstreamController) dispatchMessage() {
 				uc.queryNodeChan <- msg
 			case model.UpdateOperation:
 				uc.updateNodeChan <- msg
-			case common.NodeConnectOperation:
-				uc.reportNodeConnectionChan <- msg
-			case common.NodeDisConnectOperation:
-				uc.reportNodeConnectionChan <- msg
 			default:
 				klog.Errorf("message: %s, operation type: %s unsupported", msg.GetID(), msg.GetOperation())
 			}
@@ -277,63 +274,41 @@ func (uc *UpstreamController) dispatchMessage() {
 	}
 }
 
-func (uc *UpstreamController) reportNodeConnectionStatus() {
-	for {
-		select {
-		case <-beehiveContext.Done():
-			klog.Warning("stop reportNodeConnectionStatus")
-			return
-		case msg := <-uc.reportNodeConnectionChan:
-			content, err := msg.GetContentData()
-			if err != nil {
-				klog.Errorf("get message content data failed: %v", err)
-				continue
-			}
-			nodeId, err := messagelayer.GetNodeID(msg)
-			if err != nil {
-				klog.Errorf("get node id from message failed:%v", err)
-				continue
-			}
-			req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", nodeId)
-			if err != nil {
-				klog.Errorf("build node connection status report http request failed: %v", err)
-				continue
-			}
-			req.Header.Add("Connection", "Close")
+const nodeConnectionReportTimeout = 30 * time.Second
 
-			resp, err := httpUtils.SendRequest(req, uc.httpClient)
-			if err != nil {
-				klog.Errorf("send node connection status report http request failed: %v", err)
-				continue
-			}
-			if resp.StatusCode == http.StatusOK {
-				klog.Info("report node connection status successfully!")
-			}
-			resp.Body.Close()
-
-			uc.syncConfigToEdge(content, nodeId)
-		}
+func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, event nodeconnection.Event) {
+	// The legacy snapshot is local and must not depend on status HTTP
+	// succeeding (or wait for the reporting deadline to expire).
+	if event.Message.GetOperation() == common.NodeConnectOperation {
+		go func() { uc.dispatchConfigMapList(event.NodeID, uc.queryConfigMapList("")) }()
+		go func() { uc.dispatchSecretList(event.NodeID, uc.querySecretList("")) }()
 	}
-}
 
-func (uc *UpstreamController) syncConfigToEdge(content []byte, nodeId string) {
-	body := make(map[string]interface{})
-	err := json.Unmarshal(content, &body)
+	content, err := event.Message.GetContentData()
 	if err != nil {
-		klog.Errorf("json unmarshal node connection messsage body failed: %v", err)
+		klog.Errorf("get message content data failed: %v", err)
 		return
 	}
-	if body["eventType"] == common.NodeConnectOperation {
-		go func() {
-			configMapList := uc.queryConfigMapList("")
-			uc.dispatchConfigMapList(nodeId, configMapList)
-		}()
-
-		go func() {
-			secretList := uc.querySecretList("")
-			uc.dispatchSecretList(nodeId, secretList)
-		}()
+	req, err := httpUtils.BuildRequest(http.MethodPost, uc.getNodeConnectionReportUrl(), bytes.NewReader(content), "", event.NodeID)
+	if err != nil {
+		klog.Errorf("build node connection status report http request failed: %v", err)
+		return
 	}
+	req.Header.Add("Connection", "Close")
+
+	// The shared HTTP helper only sets a dial and response-header timeout,
+	// not an end-to-end deadline (e.g. the TLS handshake can stall).
+	requestCtx, cancel := context.WithTimeout(ctx, nodeConnectionReportTimeout)
+	defer cancel()
+	resp, err := httpUtils.SendRequest(req.WithContext(requestCtx), uc.httpClient)
+	if err != nil {
+		klog.Errorf("send node connection status report http request failed: %v", err)
+		return
+	}
+	if resp.StatusCode == http.StatusOK {
+		klog.Info("report node connection status successfully!")
+	}
+	resp.Body.Close()
 }
 
 func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList []*v1.ConfigMap) {
@@ -341,6 +316,9 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 		return
 	}
 	for _, configMap := range configMapList {
+		if certsync.CatalogObjectInNamespace(configMap, hubconfig.Config.DomainCertificateSyncNamespace) {
+			continue
+		}
 		appName, _ := parseNativeLabels(configMap.Labels)
 		resourceID := configMap.Name
 		if appName != "" {
@@ -369,6 +347,14 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 		return
 	}
 	for _, secret := range secretList {
+		if hubconfig.Config.IsStateSecret(secret) ||
+			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
+			continue
+		}
+		if node, directed := secret.Labels[constants.NodeName]; directed && secret.Labels[constants.ConfigType] == constants.Native &&
+			(node == "" || node != nodeId) {
+			continue
+		}
 		appName, domain := parseNativeLabels(secret.Labels)
 		resourceID := secret.Name
 		if appName != "" {
@@ -765,9 +751,24 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	var err error
 	switch queryType {
 	case model.ResourceTypeConfigmap:
-		obj, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
+		var cm *v1.ConfigMap
+		cm, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
+		if err == nil && certsync.CatalogObjectInNamespace(cm, hubconfig.Config.DomainCertificateSyncNamespace) {
+			return nil, errors.NewNotFound(v1.Resource("configmaps"), name)
+		}
+		obj = cm
 	case model.ResourceTypeSecret:
-		obj, err = uc.secretLister.Secrets(namespace).Get(name)
+		secret, err := uc.secretLister.Secrets(namespace).Get(name)
+		if err != nil {
+			return nil, err
+		}
+		if hubconfig.Config.IsStateSecret(secret) ||
+			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
+			// Edge MetaManager caches successful query responses under the same
+			// native certificate key. Keep that cache owned by certificate sync.
+			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeSecret), name)
+		}
+		obj = secret
 	case common.ResourceTypePersistentVolume:
 		obj, err = uc.kubeClient.CoreV1().PersistentVolumes().Get(context.Background(), name, metaV1.GetOptions{})
 	case common.ResourceTypePersistentVolumeClaim:
@@ -1521,7 +1522,7 @@ func (uc *UpstreamController) getNodeConnectionReportUrl() string {
 }
 
 // NewUpstreamController create UpstreamController from config
-func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.SharedInformerFactory) (*UpstreamController, error) {
+func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.SharedInformerFactory, nodeConnections *nodeconnection.Queue) (*UpstreamController, error) {
 	uc := &UpstreamController{
 		kubeClient:   client.GetKubeClient(),
 		httpClient:   httpUtils.NewHTTPClient(),
@@ -1552,6 +1553,6 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 	uc.createLeaseChan = make(chan model.Message, config.Buffer.CreateLease)
 	uc.queryLeaseChan = make(chan model.Message, config.Buffer.QueryLease)
 	uc.ruleStatusChan = make(chan model.Message, config.Buffer.UpdateNodeStatus)
-	uc.reportNodeConnectionChan = make(chan model.Message, config.Buffer.ReportNode)
+	uc.nodeConnectionReports = nodeConnections
 	return uc, nil
 }

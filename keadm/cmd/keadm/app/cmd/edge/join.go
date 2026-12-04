@@ -60,7 +60,13 @@ keadm join --cloudcore-ipport=10.20.30.40:10000 --edgenode-name=testing123 --kub
 `
 )
 
-var edgeCoreConfig *v1alpha2.EdgeCoreConfig
+type bootstrapCertificateFiles struct {
+	ca, cert, key string
+}
+
+func (f bootstrapCertificateFiles) ready() bool {
+	return util.FileExists(f.ca) && util.FileExists(f.cert) && util.FileExists(f.key)
+}
 
 func NewEdgeJoin() *cobra.Command {
 	joinOptions := newOption()
@@ -198,29 +204,22 @@ func join(opt *common.JoinOptions, step *common.Step) error {
 	defer os.Remove(filepath.Join(util.KubeEdgePath, "bootstrap-edgecore.conf"))
 
 	step.Printf("Generate EdgeCore default configuration")
-	if err := createEdgeConfigFiles(opt); err != nil {
+	certificateFiles, err := createEdgeConfigFiles(opt, filepath.Join(util.KubeEdgePath, "config/edgecore.yaml"))
+	if err != nil {
 		return fmt.Errorf("create edge config file failed: %v", err)
 	}
 
 	step.Printf("Run EdgeCore daemon")
-	err := runEdgeCore()
-	if err != nil {
+	if err := runEdgeCore(); err != nil {
 		return fmt.Errorf("start edgecore failed: %v", err)
 	}
 
 	// wait for edgecore start successfully using specified token
 	// if edgecore start, it will get ca/certs from cloud
 	// if ca/certs generated, we can remove bootstrap file
-	err = wait.Poll(10*time.Second, 300*time.Second, func() (bool, error) {
-		if util.FileExists(edgeCoreConfig.Modules.EdgeHub.TLSCAFile) &&
-			util.FileExists(edgeCoreConfig.Modules.EdgeHub.TLSCertFile) &&
-			util.FileExists(edgeCoreConfig.Modules.EdgeHub.TLSPrivateKeyFile) {
-			return true, nil
-		}
-		return false, nil
+	return wait.Poll(10*time.Second, 300*time.Second, func() (bool, error) {
+		return certificateFiles.ready(), nil
 	})
-
-	return err
 }
 
 func createDirs() error {
@@ -243,27 +242,27 @@ func createDirs() error {
 	return nil
 }
 
-func createEdgeConfigFiles(opt *common.JoinOptions) error {
+func createEdgeConfigFiles(opt *common.JoinOptions, configFilePath string) (bootstrapCertificateFiles, error) {
 	// Determines whether the kubeEdgeVersion is earlier than v1.12.0
 	// If so, we need to create edgeconfig with v1alpha1 version
 	v, err := semver.ParseTolerant(opt.KubeEdgeVersion)
 	if err != nil {
-		return fmt.Errorf("parse kubeedge version failed, %v", err)
+		return bootstrapCertificateFiles{}, fmt.Errorf("parse kubeedge version failed, %v", err)
 	}
 	if v.Major <= 1 && v.Minor < 12 {
-		return createV1alpha1EdgeConfigFiles(opt)
+		return createV1alpha1EdgeConfigFiles(opt, configFilePath)
 	}
 
-	configFilePath := filepath.Join(util.KubeEdgePath, "config/edgecore.yaml")
+	var edgeCoreConfig *v1alpha2.EdgeCoreConfig
 	_, err = os.Stat(configFilePath)
 	if err == nil || os.IsExist(err) {
 		klog.Infoln("Read existing configuration file")
 		b, err := os.ReadFile(configFilePath)
 		if err != nil {
-			return err
+			return bootstrapCertificateFiles{}, err
 		}
 		if err := yaml.Unmarshal(b, &edgeCoreConfig); err != nil {
-			return err
+			return bootstrapCertificateFiles{}, err
 		}
 	}
 	if edgeCoreConfig == nil {
@@ -291,7 +290,7 @@ func createEdgeConfigFiles(opt *common.JoinOptions) error {
 	case v1alpha2.CGroupDriverCGroupFS:
 		edgeCoreConfig.Modules.Edged.TailoredKubeletConfig.CgroupDriver = v1alpha2.CGroupDriverCGroupFS
 	default:
-		return fmt.Errorf("unsupported CGroupDriver: %s", opt.CGroupDriver)
+		return bootstrapCertificateFiles{}, fmt.Errorf("unsupported CGroupDriver: %s", opt.CGroupDriver)
 	}
 	edgeCoreConfig.Modules.Edged.TailoredKubeletConfig.CgroupDriver = opt.CGroupDriver
 
@@ -302,7 +301,7 @@ func createEdgeConfigFiles(opt *common.JoinOptions) error {
 
 	host, _, err := net.SplitHostPort(opt.CloudCoreIPPort)
 	if err != nil {
-		return fmt.Errorf("get current host and port failed: %v", err)
+		return bootstrapCertificateFiles{}, fmt.Errorf("get current host and port failed: %v", err)
 	}
 	if opt.CertPort != "" {
 		edgeCoreConfig.Modules.EdgeHub.HTTPServer = "https://" + net.JoinHostPort(host, opt.CertPort)
@@ -316,24 +315,27 @@ func createEdgeConfigFiles(opt *common.JoinOptions) error {
 	}
 
 	if errs := validation.ValidateEdgeCoreConfiguration(edgeCoreConfig); len(errs) > 0 {
-		return errors.New(pkgutil.SpliceErrors(errs.ToAggregate().Errors()))
+		return bootstrapCertificateFiles{}, errors.New(pkgutil.SpliceErrors(errs.ToAggregate().Errors()))
 	}
-	return common.Write2File(configFilePath, edgeCoreConfig)
+	if err := common.Write2File(configFilePath, edgeCoreConfig); err != nil {
+		return bootstrapCertificateFiles{}, err
+	}
+	hub := edgeCoreConfig.Modules.EdgeHub
+	return bootstrapCertificateFiles{ca: hub.TLSCAFile, cert: hub.TLSCertFile, key: hub.TLSPrivateKeyFile}, nil
 }
 
-func createV1alpha1EdgeConfigFiles(opt *common.JoinOptions) error {
+func createV1alpha1EdgeConfigFiles(opt *common.JoinOptions, configFilePath string) (bootstrapCertificateFiles, error) {
 	var edgeCoreConfig *v1alpha1.EdgeCoreConfig
 
-	configFilePath := filepath.Join(util.KubeEdgePath, "config/edgecore.yaml")
 	_, err := os.Stat(configFilePath)
 	if err == nil || os.IsExist(err) {
 		klog.Infoln("Read existing configuration file")
 		b, err := os.ReadFile(configFilePath)
 		if err != nil {
-			return err
+			return bootstrapCertificateFiles{}, err
 		}
 		if err := yaml.Unmarshal(b, &edgeCoreConfig); err != nil {
-			return err
+			return bootstrapCertificateFiles{}, err
 		}
 	}
 	if edgeCoreConfig == nil {
@@ -358,7 +360,7 @@ func createV1alpha1EdgeConfigFiles(opt *common.JoinOptions) error {
 	case v1alpha1.CGroupDriverCGroupFS:
 		edgeCoreConfig.Modules.Edged.CGroupDriver = v1alpha1.CGroupDriverCGroupFS
 	default:
-		return fmt.Errorf("unsupported CGroupDriver: %s", opt.CGroupDriver)
+		return bootstrapCertificateFiles{}, fmt.Errorf("unsupported CGroupDriver: %s", opt.CGroupDriver)
 	}
 	edgeCoreConfig.Modules.Edged.CGroupDriver = opt.CGroupDriver
 
@@ -369,7 +371,7 @@ func createV1alpha1EdgeConfigFiles(opt *common.JoinOptions) error {
 
 	host, _, err := net.SplitHostPort(opt.CloudCoreIPPort)
 	if err != nil {
-		return fmt.Errorf("get current host and port failed: %v", err)
+		return bootstrapCertificateFiles{}, fmt.Errorf("get current host and port failed: %v", err)
 	}
 	if opt.CertPort != "" {
 		edgeCoreConfig.Modules.EdgeHub.HTTPServer = "https://" + net.JoinHostPort(host, opt.CertPort)
@@ -383,9 +385,13 @@ func createV1alpha1EdgeConfigFiles(opt *common.JoinOptions) error {
 	}
 
 	if errs := validationv1alpha1.ValidateEdgeCoreConfiguration(edgeCoreConfig); len(errs) > 0 {
-		return errors.New(pkgutil.SpliceErrors(errs.ToAggregate().Errors()))
+		return bootstrapCertificateFiles{}, errors.New(pkgutil.SpliceErrors(errs.ToAggregate().Errors()))
 	}
-	return common.Write2File(configFilePath, edgeCoreConfig)
+	if err := common.Write2File(configFilePath, edgeCoreConfig); err != nil {
+		return bootstrapCertificateFiles{}, err
+	}
+	hub := edgeCoreConfig.Modules.EdgeHub
+	return bootstrapCertificateFiles{ca: hub.TLSCAFile, cert: hub.TLSCertFile, key: hub.TLSPrivateKeyFile}, nil
 }
 
 func setEdgedNodeLabels(opt *common.JoinOptions) map[string]string {

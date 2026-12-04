@@ -9,25 +9,12 @@ import (
 
 	"github.com/kubeedge/viaduct/mocks"
 	"github.com/kubeedge/viaduct/pkg/api"
+	"github.com/kubeedge/viaduct/pkg/lane"
 )
-
-// mockSession is mock implementation of interface Session.
-var mockSession *mocks.MockSession
-
-// muxhandler is mock implementation of Mux Handler.
-var muxhandler *mocks.MockHandler
-
-// initMocks is function to initialize mocks.
-func initMocks(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	defer mockCtrl.Finish()
-	mockSession = mocks.NewMockSession(mockCtrl)
-	muxhandler = mocks.NewMockHandler(mockCtrl)
-}
 
 // TestNewConnection is function to test NewConnection().
 func TestNewConnection(t *testing.T) {
-	initMocks(t)
+	mockCtrl := gomock.NewController(t)
 	wsConn := &websocket.Conn{}
 	tests := []struct {
 		name string
@@ -36,7 +23,11 @@ func TestNewConnection(t *testing.T) {
 	}{
 		{
 			name: "TestQuic",
-			opts: &ConnectionOptions{ConnType: api.ProtocolTypeQuic, Base: mockSession, Handler: nil},
+			opts: &ConnectionOptions{
+				ConnType: api.ProtocolTypeQuic,
+				Base:     mocks.NewMockSession(mockCtrl),
+				CtrlLane: lane.NewLane(api.ProtocolTypeQuic, mocks.NewMockStream(mockCtrl)),
+			},
 			want: &QuicConnection{},
 		},
 		{

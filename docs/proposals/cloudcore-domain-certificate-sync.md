@@ -1,0 +1,339 @@
+# CloudCore native domain certificate sync
+
+Native domain certificates can fan out to every edge node. Tracking each
+successful push as an ObjectSync creates one Kubernetes object per node and
+certificate. The opt-in certificate stream instead records **one entry per
+historical certificate route**, grouped into ConfigMap shards, plus one
+last-admitted route slot per registered source. Sessions remember a scan cursor
+and a bounded retry set, not per-node certificate checkpoints. Certificate
+material remains in the Kubernetes Secret. The catalog stores route metadata
+and the source UID for the last admitted route, never old key material.
+
+## Enablement and scope
+
+Use a dedicated, existing namespace for the route catalog. All CloudCore
+replicas serving the same set of nodes must use the same catalog namespace,
+source allowlist, route limit and node key pins:
+
+```yaml
+modules:
+  cloudHub:
+    domainCertificateSyncNamespace: kubeedge-certsync
+    domainCertificateSyncSourceNamespaces: [appsd-certificates]
+    domainCertificateSyncMaxRoutes: 10000
+    domainCertificateSyncMessagesPerSecond: 1000
+    domainCertificateSyncBurst: 100
+  dynamicController:
+    enable: false
+```
+
+Omit `domainCertificateSyncNamespace` (or set it to an empty string) and
+clear the source list and node key pins to use legacy sync. Enable CloudHub and WebSocket, and disable QUIC: the bundled
+QUIC transport cannot authenticate the client certificate for this stream.
+DynamicController must also be disabled. Its edge-facing MetaServer API
+forwards Kubernetes operations as CloudCore, including writes and reads that
+could bypass the managed Secret restrictions. CloudCore rejects configurations
+that enable both. Leave certificate sync disabled where QUIC or
+DynamicController is required. Both the catalog namespace
+and source namespaces must be DNS-1123 labels; the source list must be nonempty
+and must not contain duplicates. The catalog and source namespaces must
+be distinct from each other and from the CloudHub state namespace, even
+when the latter defaults to `kubeedge`. `domainCertificateSyncMaxRoutes` must be `0`
+(use the default of 10000) or at least 32. Set the same fields under
+`cloudCore.modules.cloudHub` in Helm values. CloudCore uses the shared
+cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
+and `get` on the allowlisted source Secrets. Do not restrict Secret
+`list/watch` to the allowlist or the shared informer and legacy Secret
+delivery will fail. It also needs `list/watch` on Nodes and
+`get/list/create/update` on ConfigMaps in the catalog namespace. The standard
+CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
+ConfigMap writes there to CloudCore and trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
+rotations or revocations. A well-formed but incorrect history or binding can
+also affect revocation, especially after a restart when there is no trusted
+in-memory snapshot. The chart does not create the namespace or narrow the standard
+CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
+configured catalog namespace and only with both the reserved
+`kubeedge-certsync-routes-` prefix and a `certsync.kubeedge.io/catalog` label
+of `routes-v1` or `bindings-v1`. When the feature is disabled, those ConfigMaps follow ordinary rules.
+The catalog contains route metadata, not private keys.
+
+This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
+`native`, and both `appName` and `domain` are non-empty. The stream requires a nonempty
+AppSD `cert`/`key` pair, or a `kubernetes.io/tls` Secret with nonempty
+`tls.crt`/`tls.key`. It sends only these payload keys and AppSD expiration
+fields. Standard TLS keys are also emitted as `cert`/`key` for existing AppSD
+readers when that pair is missing or incomplete. A malformed payload with
+matching labels is not sent on either path. For the same Secret UID and
+recipient scope, an incomplete rotation retains the last admitted suffix
+without replaying old private key bytes. Actual deletion, replacement or
+recipient scope changes still revoke the old routes. Restrict Secret create, update and patch in these
+namespaces to trusted certificate producers. `nodeName` absent means
+all eligible connected edge nodes. A non-empty `nodeName` limits updates to
+that node and requires the client key binding described below. An explicitly
+empty `nodeName` targets no node. These Secrets are pushed to the existing AppSD cache
+and no longer served through the legacy edge Secret query. Audit this label set
+inside the allowlisted namespaces before enabling; do not use it for Secrets
+that also need to be mounted by Pods or queried through the legacy path. Secrets
+outside the allowlist and ordinary Secrets, ConfigMaps and Pods
+remain on their legacy paths. Neither EdgeCore nor AppSD needs an upgrade.
+
+The managed stream requires a valid client-auth certificate from the CloudCore
+CA and an existing Kubernetes Node with the edge role label. Only updates
+carrying keys also require `Ready=True`. Authenticated NotReady/Unknown nodes
+still receive revocations. When a node becomes Ready on the same connection,
+CloudHub resumes the withheld updates without replaying every unchanged source.
+These readiness and role checks do not change connection admission.
+Admission for pinned names is described below.
+
+CloudHub must receive the client certificate on its own TLS connection. Use
+TLS passthrough if a proxy stands in front of it. Terminating TLS before
+CloudHub without passing the original TLS connection can leave edges connected
+but without managed updates or deletes. CloudHub closes an established managed session after its verified client
+certificate expires so EdgeCore can reconnect with its renewed credential.
+After renewal or CA rotation, verify the edge reconnects successfully.
+Deleting or de-labeling a Node also blocks remote revocation delivery. Revoke
+while it is still enrolled and authenticated, or clear cached key material
+on the retired edge.
+Watch `KeRuntime_CloudHub_domain_certificate_blocked_sessions` by `reason` for
+missing or unverified certificates, expired certificates, ineligible nodes, and
+NotReady nodes. Catalog health can still be healthy when delivery is blocked.
+
+### Node-bound directed delivery
+
+By default the stream withholds directed certificate updates. A CloudHub CA
+certificate alone authorizes only broadcast updates, subject to the checks
+above. Its CSR-controlled subject is not proof of a node or project identity.
+
+For each node that needs directed updates, put the SHA-256 fingerprint of that
+node's TLS client public key (DER SubjectPublicKeyInfo, lowercase hex without a
+prefix) in `domainCertificateSyncNodeKeyPins` under `modules.cloudHub`. Use
+the same map under `cloudCore.modules.cloudHub` in Helm values. Obtain the
+public certificate through trusted provisioning or inventory, not via an
+unverified connection claiming that node name. For a known certificate file,
+the last command prints the fingerprint to copy:
+
+```sh
+openssl x509 -in edge.crt -pubkey -noout |
+  openssl pkey -pubin -outform DER |
+  openssl dgst -sha256
+```
+
+A connection claiming a pinned node name must present a currently valid client
+certificate from the CloudHub CA with one of the configured keys. A mismatch
+is rejected before it can replace the node's session. Keys must be unique to
+each node. Treat the pin map as trusted CloudCore configuration and deploy the
+same version on all replicas before enabling directed sources. This binds the
+node name, not a project ID, and does not change broadcast confidentiality.
+
+A pin survives certificate renewal with the same public key. The built-in
+EdgeCore rotation normally creates a new key, so coordinate rotation for
+pinned nodes. For a planned key change, add the next key on all CloudCore
+replicas before the edge switches, then remove the old key after verifying
+reconnect. Do not obtain new pins from self-reported node identities. Without
+a matching pin, unconfigured nodes still get eligible broadcasts and
+key-free tombstones, but never directed private-key updates. This does not
+erase keys already on edges from earlier delivery. Watch
+`KeRuntime_CloudHub_domain_certificate_node_binding_rejections_total` with
+`action=connection` or `action=directed_update` for binding failures.
+
+## Delivery and recovery
+
+CloudCore persists each route before publishing a delivery plan, then sends
+updates and exact-key deletions over the existing edge connection protocol. It
+requires ACKs within each source; a missing ACK backs off only that source
+and lets other sources proceed. Each connection retains up to 32 active retry
+sources. When the set fills or a source exhausts five attempts, CloudCore logs
+that background repair was scheduled. After 64 sources the primary scan
+rechecks authorization and the current
+plan and resumes promptly when it has more work. The idle poll interval does
+not cap the replay rate. Repair starts after one minute and
+revisits up to eight sources per poll in the affected source and revision
+ranges, which can include already applied sources. Repair is capped at 5%
+of the configured replica rate and counts against the delivery budget. With
+a burst above one, tombstones have a separate 10% rate and at least one
+burst slot that other sessions' update replay cannot consume. Repair does not forget pending revocations. Operations on the same source
+remain ordered. A new connection replays current certificates and retired keys
+for that node, even after an EdgeCore restart or redeployment. Retired keys
+are retained without a TTL: a removed key might still be present on an edge
+that has been offline for an arbitrary duration. A same-key replacement wins
+over an older deletion, and changing a route retires the old exact suffix.
+When a live source still applies to the same node, old suffix deletions clear
+only legacy keys. They do not touch the shared `meta_v2` namespace/name row
+even if the live update is delayed or withheld. If the source is fully
+revoked on that node and has no unmanaged replacement, deletions also clear
+that row. Unmanaged replacements at historical names trigger refresh. A
+pending typed delete is also downgraded to a legacy-only delete if the shared
+Secret cache has already observed such a replacement before the write.
+This is eventual reconciliation, not a cross-connection write fence. An ACK
+confirms edge metadata handling, not application reload.
+
+The catalog scales with active and historical **distinct routes**, and is shared
+across CloudCore replicas. A new connection replays all applicable historical
+deletes as well as current certificates. For a reconnect wave, estimate
+`M_i` as the applicable deletes and updates for node `i` (broadcast
+history counts for every node). Count one send for each distinct retired
+suffix after per-source deduplication. Two optimistic lower bounds are
+`sum(M_i) / available_messages_per_second` per CloudCore replica and
+`max(M_i * effective_ACK_time_i)` across its nodes, since each session has
+one certificate message in flight. Take the larger bound and allow headroom
+for other sends, failures, and edge database work. For example, 1,000 nodes
+reconnecting to one replica, each with 5,000 applicable historical deletes,
+generate about 5 million messages. At 1,000 messages/s that is at least
+83 minutes for the replica. At 50 ms per ACK a single node needs at least
+4 minutes for this history even without competition for tokens. Use observed
+ACK times and history counts to size canary batches. Replay intentionally has
+no TTL, compression, or window of parallel writes across sources yet.
+
+The admission quota counts routes from the current source allowlist and is
+divided across 32 hash buckets, so a bucket can fill before reaching the total. When a
+bucket is full, new routes in that bucket are withheld. If the configured limit
+is lowered so that any bucket's existing history exceeds its new share,
+**all** new routes are withheld until the limit is raised above the existing
+usage in each bucket. An already registered route can still update its key
+data or be revoked. Changing `appName` or `domain` needs a new route slot
+unless that exact route was registered before. If quota blocks a relabel with
+the same Secret UID and unchanged recipient scope, the last admitted suffix
+and its shared `meta_v2` row are left alone. CloudCore does not send the blocked
+update or replay any old private key. Old keys stay usable only where already
+cached, subject to their usual validity. Once the route is admitted, snapshots
+retire the old suffix and send the new key. Deletion, replacing the Secret UID,
+and changing recipient scope still retire the old routes even at quota.
+
+The last admitted route is persisted before use so replicas agree which
+suffix to leave alone. If upgrading from a catalog without these checkpoints,
+allow a successful refresh with the current routes before attempting relabels.
+Without a known active route CloudCore cannot preserve any particular old
+suffix. To migrate without changing a serving Secret in place, create the new
+Secret under a different name, verify it was delivered, then remove the old
+one. Keep writes to allowlisted source namespaces and the catalog restricted
+to trusted producers. Do not change the quota or allowlist
+independently on different replicas.
+
+CloudHub admits connections while the certificate catalog initializes or is
+unhealthy. Existing non-certificate traffic still follows its normal path; new
+managed certificate routes are withheld until a valid plan is published. Watch
+`KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-2` CloudHub disabled,
+`-1` certificate sync disabled, `0` initializing/degraded, `1` healthy) and
+the catalog error logs. After startup a failed refresh retains safe tombstones from the last valid plan, but pauses
+key delivery until a successful refresh. Live keys also must match the
+informer-observed Secret at send time. Quota-only rejections do not pause
+delivery for previously admitted routes. The catalog uses most-recent,
+paginated lists and reads only metadata and changed ConfigMaps after its
+initial read. If the catalog and observed sources are unchanged, a stable
+replica skips source reconciliation. Changed catalogs still rebuild the
+validated indexes and check for lost history. Initial and large reconciliations list complete Secret objects
+with `configType=native`, including native Secrets not managed by certificate
+sync. Unmatched known names use targeted full GETs
+for small sets or a paged metadata-only LIST for larger sets. The latter does
+not return Secret `.data`. Stable quota rejections reuse confirmed metadata,
+not Secret bodies, until the observed Secret or applicable catalog state changes.
+Check the namespace, access, quota and shard integrity before restarting
+affected CloudCore replicas.
+
+Treat catalog ConfigMaps as persistent control-plane data. Back them up and
+restore missing/corrupted shards from a trusted backup; never recreate them as
+empty to clear the alarm. A running replica rejects loss of routes seen in its
+previous snapshot. After restart it can validate shard format and continuity,
+but cannot detect every missing shard (e.g. loss of an entire bucket or its
+last page); compare the catalog against backup if loss is suspected. Removing a
+namespace from the allowlist does not erase its history; it returns that
+namespace to the legacy path. Do not prune historical routes without proof that
+no edge cache can still hold the old keys, even if a Node object was removed.
+
+## Rollout and legacy ObjectSync cleanup
+
+Upgrading changes connection reporting even with certificate sync disabled.
+A reconnect that replaces an existing session does not consume an additional
+node slot. Each session owns its message pool. Downstream messages arriving
+without a current local session are dropped with a warning instead of
+creating an orphan queue. A transport read failure now ends only the session
+attached to that connection, not a replacement for the same node.
+EdgeController reports no connection events when disabled. HTTP status reports start in order for each node within a replica
+and use a 30-second deadline. Lifecycle events go directly to a dedicated
+reporting queue, so upstream message backpressure does not delay session start
+or replacement. Above the shared `edgeController.buffer.reportNode` backlog
+threshold, unstarted reports for the same node can be coalesced to the latest
+state. A processed connect
+triggers the legacy ConfigMap and Secret snapshots independently of the HTTP
+result. This does not order the snapshot goroutines, reports from different
+CloudCore replicas, or remote effects after a timeout.
+
+1. Audit certificate labels, dedicated usage, namespace/RBAC and existing
+   reconciliation health. Existing ObjectSync caches still need to list the
+   old objects at CloudCore startup with the default settings; the certificate
+   feature itself does not solve that startup bottleneck. Validate the chosen
+   build and available API capacity first.
+2. Roll the binary with the feature disabled, then validate the enabled path
+   with isolated test nodes or a controlled canary. Keep production nodes from
+   moving between enabled and legacy replicas during the cutover: a legacy
+   replica can resend out-of-scope Secrets and recreate ObjectSync records.
+   Do not disable the feature while continuing managed route changes unless
+   the legacy behavior is acceptable. Keep the catalog when rolling back.
+3. Test with an existing EdgeCore database: disconnect a node, rotate and
+   delete a certificate, and reconnect it to a different CloudCore. Verify
+   lookup via AppSD, reassignment, and same-name replacement. Also verify that
+   ordinary Secret delivery still works and managed pushes create no new
+   ObjectSyncs.
+4. This feature deliberately does **not** bulk-delete legacy ObjectSyncs.
+   After the cutover, inventory them with pagination and clean up only
+   positively identified records, with a dry run, throttling and UID/resource
+   version preconditions. A live Secret must match namespace, name and UID
+   for automated attribution. An orphan ObjectSync does not record the
+   app/domain suffix: if a certificate was deleted or relabeled before
+   registration, recover its old route from trusted inventory or verify the
+   affected edge caches before retiring the legacy record. Never delete all
+   Secret ObjectSyncs by resource kind alone.
+
+Before the rollout, run `hack/verify-cloudcore.sh` and, with Helm installed,
+`hack/verify-cloudcore-chart.sh`. The standalone Go check covers CloudCore
+packages, shared unit tests and the Viaduct packages loaded from staging;
+it does not provision Kubernetes for the separate cluster integration suites.
+
+For the feature-off canary, leave `domainCertificateSyncNamespace` empty
+and reconnect a controlled batch of existing edges without resetting their
+local databases. Compare connected-node counts and connection reports with
+the previous build. Check that ordinary ConfigMap and Secret updates and
+deletes converge after reconnect, and that replacement connections do not
+leave stale sessions. Record the build and observations before extending the
+rollout. A passing loopback TLS test does not validate a deployment's load
+balancer, cluster, or reconnect load.
+
+### Optional single-namespace CloudCore canary
+
+If the canary's ordinary reliable workloads are already isolated in a single
+namespace, set `modules.cloudHub.objectSyncNamespace` to that namespace
+(`cloudCore.modules.cloudHub.objectSyncNamespace` in Helm).
+CloudHub and SyncController share one informer whose List and Watch requests
+target the namespaced API path. A client-side guard rejects all-namespace and
+out-of-scope ObjectSync API requests. Reliable downstream traffic for other
+namespaces is skipped; cluster-scoped ClusterObjectSync and the certificate
+stream retain their own scope. DynamicController must be disabled. This is
+not a tenant isolation boundary or a general fix for a namespace containing
+both the large legacy inventory and the canary workloads. Leave the option
+unset to preserve the default cluster-wide behavior.
+
+Keep SyncController enabled when evaluating ordinary workload delivery. A
+canary may keep serving certificates and media with it off while missing a Pod
+deletion that occurred during a disconnect. Verify that deletion explicitly
+on reconnection before declaring the workload path healthy.
+
+For a separate CloudCore group in a shared test API server, optionally set
+`modules.cloudHub.stateNamespace` to isolate its CloudHub credential Secrets
+and its CloudCore startup ConfigMaps. This option does not change the
+ObjectSync or certificate catalog namespace. Leave it unset for the default
+state namespace, and use the same setting for replicas of one group.
+With Helm, set `cloudCore.modules.cloudHub.stateNamespace`. Keep this existing
+namespace exclusive to CloudCore because it contains the CA private key
+and join token. It cannot also be a configured certificate source or
+catalog namespace. Use `keadm gettoken --namespace <state-namespace>` with
+this version of keadm. Older versions and commands without this flag only
+read from `kubeedge`. When running the external iptables manager, pass the
+same namespace with `--state-namespace`.
+
+## CI gates
+
+The repository-input job checks the vendored dependency graph, formatting
+and generated inputs with the same Go toolchain as the build. CloudCore
+verification separately runs build, tests and `go vet`. These checks do not
+run the previous whole-repository `golangci-lint` gate. The old lint target
+can still be run independently in an environment with its dependencies.

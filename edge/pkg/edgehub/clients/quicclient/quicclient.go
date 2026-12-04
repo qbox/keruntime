@@ -71,7 +71,9 @@ func (qcc *QuicClient) Init() error {
 	exOpts := api.QuicClientOption{Header: make(http.Header)}
 	exOpts.Header.Set("node_id", qcc.config.NodeID)
 	exOpts.Header.Set("project_id", qcc.config.ProjectID)
-	client := qclient.NewQuicClient(option, exOpts)
+	// The generic Viaduct client starts the receive loop after the QUIC
+	// handshake. The protocol-only dialer leaves that loop to its caller.
+	client := &qclient.Client{Options: option, ExOpts: exOpts}
 	connection, err := client.Connect()
 	if err != nil {
 		klog.Errorf("Init quic connection failed %s", err.Error())

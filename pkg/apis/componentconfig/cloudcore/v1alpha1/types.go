@@ -20,6 +20,8 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubeedge/kubeedge/common/constants"
 )
 
 // CloudCoreConfig indicates the config of cloudCore which get from cloudCore config file
@@ -68,13 +70,13 @@ type MonitorServer struct {
 type Prometheus struct {
 	// Server is the IP address and port for the metric data to push,
 	// defaulting to 127.0.0.1:9091 (set to 0.0.0.0 for all interfaces)
-	Server	string `json:"server,omitempty"`
+	Server string `json:"server,omitempty"`
 	// IntervalS is the time interval for pushing data to the prometheus service,
 	// defaulting to 10
 	IntervalS int `json:"interval_s,omitempty"`
 	// Job is the name of push job,
 	// defaulting to connected_node_count
-	Job string `json:"job,omitempty"` 
+	Job string `json:"job,omitempty"`
 }
 
 // KubeAPIConfig indicates the configuration for interacting with k8s server
@@ -172,6 +174,48 @@ type CloudHub struct {
 	// TokenRefreshDuration indicates the interval of cloudcore token refresh, unit is hour
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
+	// ObjectSyncNamespace limits namespaced reliable delivery and reconciliation to one namespace.
+	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
+	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
+	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
+	// Use a CloudCore-exclusive namespace. Empty keeps the default kubeedge namespace.
+	StateNamespace string `json:"stateNamespace,omitempty"`
+	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
+	// Empty disables sync. Otherwise CloudHub and WebSocket must be enabled and QUIC and DynamicController disabled.
+	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`
+	// DomainCertificateSyncSourceNamespaces is a nonempty allowlist of distinct DNS-1123 namespaces for AppSD certificate Secrets.
+	DomainCertificateSyncSourceNamespaces []string `json:"domainCertificateSyncSourceNamespaces,omitempty"`
+	// DomainCertificateSyncNodeKeyPins maps node names to lowercase hex SHA-256 digests of their client public keys (DER SPKI).
+	// Only pinned nodes can receive directed certificate updates. Connections claiming a pinned name must present a matching, valid certificate.
+	DomainCertificateSyncNodeKeyPins map[string][]string `json:"domainCertificateSyncNodeKeyPins,omitempty"`
+	// DomainCertificateSyncMaxRoutes limits new route admission across 32 hash buckets. It never removes history.
+	// Buckets differ by at most one slot. Zero uses 10000; otherwise at least 32.
+	DomainCertificateSyncMaxRoutes int `json:"domainCertificateSyncMaxRoutes,omitempty"`
+	// DomainCertificateSyncMessagesPerSecond is the rate shared by all certificate sessions on a CloudCore. Zero uses 1000.
+	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`
+	// DomainCertificateSyncBurst is the burst capacity of the shared certificate limiter. Zero uses 100.
+	DomainCertificateSyncBurst int `json:"domainCertificateSyncBurst,omitempty"`
+}
+
+// ResolvedStateNamespace returns the namespace used for CloudHub persistent state.
+func (c CloudHub) ResolvedStateNamespace() string {
+	if c.StateNamespace != "" {
+		return c.StateNamespace
+	}
+	return constants.SystemNamespace
+}
+
+// ManagesDomainCertificateNamespace reports whether the dedicated certificate stream owns Secrets in namespace.
+func (c CloudHub) ManagesDomainCertificateNamespace(namespace string) bool {
+	if c.DomainCertificateSyncNamespace == "" {
+		return false
+	}
+	for _, allowed := range c.DomainCertificateSyncSourceNamespaces {
+		if allowed == namespace {
+			return true
+		}
+	}
+	return false
 }
 
 // CloudHubQUIC indicates the quic server config
@@ -243,12 +287,11 @@ type EdgeController struct {
 	ReportNodeConnectionStatusConfig *ReportNodeConnectionStatusConfig `json:"ReportNodeConnectionStatusConfig"`
 }
 
-
 type ReportNodeConnectionStatusConfig struct {
-	Schema  string `json:"schema,omitempty"`
-	Address string `json:"address,omitempty"`
-	Port    uint32 `json:"port,omitempty"`
-	ReportPath    string `json:"reportPath,omitempty"`
+	Schema     string `json:"schema,omitempty"`
+	Address    string `json:"address,omitempty"`
+	Port       uint32 `json:"port,omitempty"`
+	ReportPath string `json:"reportPath,omitempty"`
 }
 
 // EdgeControllerBuffer indicates the EdgeController buffer
@@ -316,8 +359,8 @@ type EdgeControllerBuffer struct {
 	// ServiceAccount indicates the buffer of service account token
 	// default 1024
 	ServiceAccountToken int32 `json:"serviceAccountToken,omitempty"`
-	// ReportNode indicates the buffer of report node connection status
-	// default 1024
+	// ReportNode is the shared backlog threshold above which unstarted status
+	// events for the same node are coalesced. Default 1024.
 	ReportNode int32 `json:"reportNode,omitempty"`
 }
 
