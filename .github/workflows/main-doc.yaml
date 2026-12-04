@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-    tags:
     paths:
       - '**.md'
       - 'docs/**'
@@ -20,26 +19,24 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    name: Verify vendor, licenses, do lint
-    env:
-      GOPATH: /home/runner/work/${{ github.repository }}
+    timeout-minutes: 5
+    name: Check documentation whitespace
     steps:
-      - name: Install Go
-        uses: actions/setup-go@v2
-        with:
-          go-version: 1.17.x
-
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-          path: ./src/github.com/${{ github.repository }}
 
-      # For docs, we run `make lint` just for checking white noise.
-      - name: Run lint test
-        run: make lint
-        working-directory: ./src/github.com/${{ github.repository }}
+      - name: Check changed documentation
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF" == refs/pull/*/merge ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+          elif ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$(git rev-parse HEAD^)"
+          fi
+          git diff --check "$BASE_SHA" HEAD -- '*.md' 'docs/**' '**/OWNERS' '**/MAINTAINERS'
 
   image-prepare:
     runs-on: ubuntu-22.04

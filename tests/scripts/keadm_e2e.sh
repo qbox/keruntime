@@ -17,8 +17,11 @@
 KUBEEDGE_ROOT=$PWD
 WORKDIR=$(dirname $0)
 E2E_DIR=$(realpath $(dirname $0)/..)
-IMAGE_TAG=$(git describe --tags)
+# keadm parses the test version as SemVer. Keep the local image tag in sync
+# without changing the repository's normal product image tagging.
+IMAGE_TAG=$(git describe --tags --match 'v[0-9]*')
 KUBEEDGE_VERSION=$IMAGE_TAG
+export KUBEEDGE_IMAGE_TAG="$IMAGE_TAG"
 
 source "${KUBEEDGE_ROOT}/hack/lib/install.sh"
 
@@ -111,7 +114,6 @@ function run_test() {
 
 set -Ee
 trap cleanup EXIT
-trap cleanup ERR
 
 echo -e "\nBuilding ginkgo test cases..."
 build_ginkgo

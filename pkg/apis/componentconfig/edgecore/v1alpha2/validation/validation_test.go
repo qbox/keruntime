@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"testing"
 
+	mikunode "github.com/qbox/mikud-live/common/node"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/edgecore/v1alpha2"
@@ -30,6 +31,12 @@ import (
 
 func TestValidateEdgeCoreConfiguration(t *testing.T) {
 	dir := t.TempDir()
+	oldNodeIDPath := mikunode.DefaultIDPath
+	mikunode.DefaultIDPath = filepath.Join(dir, "nodeid")
+	t.Cleanup(func() { mikunode.DefaultIDPath = oldNodeIDPath })
+	if err := os.WriteFile(mikunode.DefaultIDPath, []byte("test-edge\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	ef, err := os.CreateTemp(dir, "existFile")
 	if err != nil {
