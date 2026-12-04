@@ -310,7 +310,7 @@ var _ = GroupDescribe("Application deployment test in E2E scenario", func() {
 				err = pods.Delete(context.TODO(), podName, metav1.DeleteOptions{
 					Preconditions: &metav1.Preconditions{UID: &pod.UID},
 				})
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "deleting pod %s/%s with UID %s", pod.Namespace, pod.Name, pod.UID)
 
 				ginkgo.By(fmt.Sprintf("wait for a replacement of pod %s to run", podName))
 				pod, err = utils.WaitForReplacementPodRunning(pods, pod, constants.Interval, 120*time.Second)

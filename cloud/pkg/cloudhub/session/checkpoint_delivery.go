@@ -27,6 +27,7 @@ const (
 	checkpointACKAttempts     = 3
 	checkpointACKCapacity     = 32
 	checkpointDeleteCapacity  = 32
+	checkpointDeleteWait      = 30 * time.Second
 	checkpointPrepareWindow   = 30 * time.Second
 	checkpointPrepareCapacity = 256
 )
@@ -191,13 +192,21 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 	if !ns.isCurrentMessage(key, msg) {
 		return nil
 	}
-	// This ACK worker is the sole producer. Reserve capacity logically
-	// before sending a tracked deletion: the persistence worker can only
-	// remove entries while the wire ACK is in flight.
+	// Let short cleanup bursts drain, but do not let a full queue starve
+	// edge deletions. Cloud producers stamp the message in milliseconds.
+	// Using its age avoids restarting the budget on every retry. Zero or
+	// future timestamps must not keep a delete waiting.
 	if deleted && record.UID != "" && len(ns.checkpointDeletes) == cap(ns.checkpointDeletes) {
-		monitor.ObjectSyncDeliveryEvents.WithLabelValues("delete_persist_backpressure").Inc()
-		ns.nodeMessagePool.AckMessageQueue.AddAfter(key, time.Second+time.Duration(rand.Int63n(int64(time.Second))))
-		return errCheckpointRequeued
+		age := time.Since(time.UnixMilli(msg.GetTimestamp()))
+		if age >= 0 && age < checkpointDeleteWait {
+			monitor.ObjectSyncDeliveryEvents.WithLabelValues("delete_persist_backpressure").Inc()
+			delay := time.Second + time.Duration(rand.Int63n(int64(time.Second)))
+			if remaining := checkpointDeleteWait - age; delay > remaining {
+				delay = remaining
+			}
+			ns.nodeMessagePool.AckMessageQueue.AddAfter(key, delay)
+			return errCheckpointRequeued
+		}
 	}
 	if err = ns.writeWithAck(copyMsg, nil, 5); err != nil {
 		return err
@@ -206,7 +215,13 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 	if record.UID != "" {
 		ack := onDemandAck{key: ref.Key, record: record, version: msg.GetResourceVersion(), deleted: deleted}
 		if deleted {
-			ns.checkpointDeletes <- ack
+			// The ACK worker is the sole producer. Space observed before
+			// sending cannot be taken, and more may open during the wire ACK.
+			select {
+			case ns.checkpointDeletes <- ack:
+			default:
+				ns.reportCheckpointFailure(&ack, "delete_persist_backpressure_expired", context.DeadlineExceeded)
+			}
 			return nil
 		}
 		select {

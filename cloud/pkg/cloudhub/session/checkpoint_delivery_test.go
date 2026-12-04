@@ -181,13 +181,16 @@ func TestOnDemandACKedDeleteReleasesMessageStore(t *testing.T) {
 	}
 }
 
-func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
-	record := &unstructured.Unstructured{Object: map[string]interface{}{
+func trackedDeleteRecord() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "reliablesyncs.kubeedge.io/v1alpha1", "kind": "ObjectSync",
 		"metadata": map[string]interface{}{"namespace": "default", "name": checkpoint.Name("edge-1", "media-pod"), "uid": "cp", "resourceVersion": "1"},
 		"status":   map[string]interface{}{"objectResourceVersion": "1"},
 	}}
-	ns, c, d := newCheckpointSession(t, record)
+}
+
+func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
+	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
 	for i := 0; i < checkpointDeleteCapacity; i++ {
 		ns.checkpointDeletes <- onDemandAck{}
 	}
@@ -213,6 +216,30 @@ func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
 	actions := d.Actions()
 	if actions[len(actions)-1].GetVerb() != "delete" {
 		t.Fatalf("tracked delete did not clean its checkpoint: %v", actions)
+	}
+}
+
+func TestTrackedDeleteWithFullCleanupQueueSendsOnceBudgetExpires(t *testing.T) {
+	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
+	for i := 0; i < checkpointDeleteCapacity; i++ {
+		ns.checkpointDeletes <- onDemandAck{}
+	}
+	msg := onDemandMessage(beehivemodel.DeleteOperation, "", checkpointPod())
+	msg.Header.Timestamp = time.Now().Add(-checkpointDeleteWait - time.Second).UnixMilli()
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, c, msg)
+	consumeOne(t, ns)
+
+	key, _ := common.AckMessageKeyFunc(msg)
+	if _, err := ns.nodeMessagePool.GetAckMessage(key); err == nil {
+		t.Fatal("sent deletion was left in the wire queue")
+	}
+	if len(ns.checkpointDeletes) != checkpointDeleteCapacity {
+		t.Fatal("saturated cleanup queue unexpectedly changed")
+	}
+	actions := d.Actions()
+	if len(actions) != 1 || actions[0].GetVerb() != "get" {
+		t.Fatalf("expected only the initial checkpoint lookup, got %v", actions)
 	}
 }
 

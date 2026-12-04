@@ -378,10 +378,13 @@ checkpoints. Plan for one replay of live resources on migration. Do not
 bulk-delete either set of records as part of enabling this mode.
 
 Each session has a separate persistence worker with bounded 32-entry queues
-for update ACKs and tracked delete ACKs. A tracked delete waits for cleanup
-queue capacity before it is sent. A full update queue cannot discard delete
-cleanup. Saturation defers that delete with backoff without delaying other
-wire sends. The worker makes at most three attempts within ten seconds
+for update ACKs and tracked delete ACKs. A full update queue cannot discard
+delete cleanup. When the delete queue is full, tracked deletes are deferred
+with jitter without delaying other wire sends. Cleanup backpressure stops
+delaying a delete after the message is 30 seconds old. The UID-fenced delete
+then goes to the edge even if no cleanup slot is free. If the queue is still
+full at wire ACK, CloudHub logs the abandoned cleanup and the checkpoint
+may remain. The worker makes at most three attempts within ten seconds
 after dequeuing an ACK. Queue saturation, permanent failures and exhausted
 attempts are counted. ACKs that are abandoned are also logged, but the
 messages are not resent. Preparation has an independent error budget,
@@ -405,8 +408,11 @@ Watch these CloudHub metrics for the canary:
   on 401/403 and clears after that operation succeeds. Check RBAC including
   the checkpoint `status` subresource when it remains set.
 - `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
-  sends, rejected UID-less deletes and abandoned ACK persistence. These are
-  degraded or failed operations, not evidence of reconciliation.
+  sends, rejected UID-less deletes and abandoned ACK persistence. Watch
+  `delete_persist_backpressure` for saturation and
+  `delete_persist_backpressure_expired` for acknowledged deletions whose
+  cleanup could not be queued. These are degraded or failed operations, not
+  evidence of reconciliation.
 
 On-demand mode has **no offline reconciliation**. Session replacement can
 lose pending ACKs. Neither waiting nor restarting in this mode recovers

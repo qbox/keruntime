@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -48,7 +49,7 @@ func TestWaitForReplacementPodRunning(t *testing.T) {
 	calls := 0
 	client.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 		if calls >= len(sequence) {
-			t.Fatal("continued polling after a running replacement appeared")
+			return true, nil, errors.New("continued polling after a running replacement appeared")
 		}
 		pod := sequence[calls]
 		calls++
