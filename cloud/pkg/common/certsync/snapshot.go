@@ -22,7 +22,6 @@ type Snapshot struct {
 	revision  uint64
 	plans     []*sourcePlan
 	bySource  map[sourceKey]*sourcePlan
-	all       sourceIndex
 	broadcast sourceIndex
 	directed  map[string]sourceIndex
 }
@@ -66,22 +65,9 @@ type SourceID struct {
 	Namespace, Name string
 }
 
-// VisitSources scans source IDs in stable order, from (since, through] and
-// strictly after after. A source superseded by a newer revision is left for
-// the next scan, so callers can resume using a newer immutable snapshot.
-func (s *Snapshot) VisitSources(since, through uint64, after SourceID, visit func(SourceID) error) error {
-	scan := s.all.scan(since, through, after)
-	for p := scan.next(); p != nil; p = scan.next() {
-		if err := visit(p.key.id()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// VisitNodeSources is VisitSources restricted to sources with current or
-// historical routes for node. Broadcast and directed histories are merged
-// in source order; a source with both scopes is visited only once.
+// VisitNodeSources scans sources with current or historical routes for node
+// in (since, through], strictly after after, in stable source order. Broadcast
+// and directed histories are merged, visiting each source only once.
 func (s *Snapshot) VisitNodeSources(node string, since, through uint64, after SourceID, visit func(SourceID) error) error {
 	if node == "" {
 		return nil
@@ -169,9 +155,27 @@ func (body secretWireBody) MarshalJSON() ([]byte, error) { return []byte(body), 
 func (secretWireBody) String() string                    { return "<certificate Secret>" }
 
 func encodeLiveSecret(secret *corev1.Secret) (secretWireBody, error) {
-	// Only TypeMeta is changed, so a shallow copy suffices for encoding.
-	live := *secret
-	live.TypeMeta = secretTypeMeta()
+	// Use only the data keys understood by AppSD or Kubernetes TLS.
+	// Do not send unrelated data, annotations (which can embed source
+	// Secret contents), or StringData through the broadcast stream.
+	live := corev1.Secret{
+		TypeMeta: secretTypeMeta(),
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: secret.Namespace, Name: secret.Name, UID: secret.UID,
+			ResourceVersion: secret.ResourceVersion, Labels: secret.Labels,
+		},
+		Type: secret.Type,
+		Data: make(map[string][]byte, 6),
+	}
+	keys := []string{"cert", "key", "ttl", "expireAt"}
+	if secret.Type == corev1.SecretTypeTLS {
+		keys = append(keys, corev1.TLSCertKey, corev1.TLSPrivateKeyKey)
+	}
+	for _, key := range keys {
+		if value, ok := secret.Data[key]; ok {
+			live.Data[key] = value
+		}
+	}
 	data, err := json.Marshal(&live)
 	if err != nil {
 		return "", fmt.Errorf("encode certificate source Secret %s/%s: %w", secret.Namespace, secret.Name, err)

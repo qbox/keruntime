@@ -16,7 +16,6 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/kubeedge/beehive/pkg/core"
-	"github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/edge/cmd/edgecore/app/options"
 	"github.com/kubeedge/kubeedge/edge/pkg/appsd"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/dbm"
@@ -82,7 +81,7 @@ offering HTTP client capabilities to components of cloud to reach HTTP servers r
 				}()
 			}
 
-			bootstrapFile := constants.BootstrapFile
+			bootstrapFile := opts.BootstrapFile
 			// get token from bootstrapFile if it exist
 			if utilvalidation.FileIsExist(bootstrapFile) {
 				token, err := os.ReadFile(bootstrapFile)

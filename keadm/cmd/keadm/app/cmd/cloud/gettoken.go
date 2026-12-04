@@ -28,6 +28,7 @@ to get the token.
 // NewGettoken gets the token for edge nodes to join the cluster
 func NewGettoken() *cobra.Command {
 	init := newGettokenOptions()
+	namespace := constants.SystemNamespace
 
 	cmd := &cobra.Command{
 		Use:     "gettoken",
@@ -35,7 +36,7 @@ func NewGettoken() *cobra.Command {
 		Long:    gettokenLongDescription,
 		Example: gettokenExample,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := queryToken(constants.SystemNamespace, common.TokenSecretName, init.Kubeconfig)
+			token, err := queryToken(namespace, common.TokenSecretName, init.Kubeconfig)
 			if err != nil {
 				fmt.Printf("failed to get token, err is %s\n", err)
 				return err
@@ -44,6 +45,7 @@ func NewGettoken() *cobra.Command {
 		},
 	}
 	addGettokenFlags(cmd, init)
+	cmd.Flags().StringVar(&namespace, "namespace", namespace, "CloudCore state namespace containing the join token Secret")
 	return cmd
 }
 

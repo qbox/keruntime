@@ -123,9 +123,10 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			allErrs = append(allErrs, field.Invalid(objectSyncPath, namespace, reason))
 		}
 	}
+	statePath := field.NewPath("modules", "cloudHub", "stateNamespace")
 	if namespace := c.StateNamespace; namespace != "" {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
-			allErrs = append(allErrs, field.Invalid(field.NewPath("modules", "cloudHub", "stateNamespace"), namespace, reason))
+			allErrs = append(allErrs, field.Invalid(statePath, namespace, reason))
 		}
 	}
 	if namespace := c.DomainCertificateSyncNamespace; namespace != "" {
@@ -140,10 +141,16 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 		if len(c.DomainCertificateSyncSourceNamespaces) == 0 {
 			allErrs = append(allErrs, field.Required(sourcesPath, "provide an explicit allowlist of certificate Secret namespaces"))
 		}
+		if c.StateNamespace == namespace {
+			allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from the certificate catalog namespace"))
+		}
 		seen := make(map[string]bool)
 		for i, source := range c.DomainCertificateSyncSourceNamespaces {
 			for _, reason := range kubevalidation.IsDNS1123Label(source) {
 				allErrs = append(allErrs, field.Invalid(sourcesPath.Index(i), source, reason))
+			}
+			if c.StateNamespace != "" && c.StateNamespace == source && !seen[source] {
+				allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from certificate source namespaces"))
 			}
 			if seen[source] {
 				allErrs = append(allErrs, field.Duplicate(sourcesPath.Index(i), source))

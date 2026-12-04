@@ -177,3 +177,30 @@ func TestCertificateReplayPreservesProgressAcrossReadinessAndAuthorizationChange
 		t.Fatalf("readiness transition lost replay progress: %+v", replay)
 	}
 }
+
+func TestCertificatePrimaryScanYieldsAndResumes(t *testing.T) {
+	p := replayTestPlan{rev: 1}
+	for i := 0; i <= certificateScanBatch; i++ {
+		p.sources = append(p.sources, testSource{fmt.Sprintf("%04d", i), 1})
+	}
+	var r certificateReplay
+	var delivered []string
+	step := func() {
+		t.Helper()
+		err := r.reconcile(context.Background(), "edge", p, time.Now, true, func(id certsync.SourceID, _ bool) error {
+			delivered = append(delivered, id.Name)
+			return nil
+		}, func() { t.Error("unexpected repair") })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	step()
+	if len(delivered) != certificateScanBatch || r.scanned != 0 {
+		t.Fatalf("did not yield after %d sources: got %d", certificateScanBatch, len(delivered))
+	}
+	step()
+	if len(delivered) != len(p.sources) || r.scanned != 1 || delivered[len(delivered)-1] != p.sources[len(p.sources)-1].name {
+		t.Fatalf("did not finish at the next source: got %v", delivered)
+	}
+}

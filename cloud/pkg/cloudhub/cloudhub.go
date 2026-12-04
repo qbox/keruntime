@@ -62,7 +62,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 
 	var certificateSync *certsync.Controller
-	var certificateRate, certificateRepairRate *rate.Limiter
+	var certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
 	var access func(conn.ConnectionState, string) session.CertificateAccess
 	namespace := modules.CloudHub.DomainCertificateSyncNamespace
 	if !modules.CloudHub.Enable {
@@ -97,7 +97,19 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 				}
 			}))
 		// Bound the per-CloudCore load when many edges reconnect together.
-		certificateRate = rate.NewLimiter(rate.Limit(perSecond), burst)
+		// Keep a portion of the configured budget for revocations, so other
+		// sessions' reconnect replays cannot take those reservations.
+		if burst > 1 {
+			revokeBurst := burst / 10
+			if revokeBurst == 0 {
+				revokeBurst = 1
+			}
+			revokeRate := rate.Limit(perSecond) / 10
+			certificateRevokeRate = rate.NewLimiter(revokeRate, revokeBurst)
+			certificateRate = rate.NewLimiter(rate.Limit(perSecond)-revokeRate, burst-revokeBurst)
+		} else {
+			certificateRate = rate.NewLimiter(rate.Limit(perSecond), burst)
+		}
 		// Background repair uses at most 5% of the steady-state replica budget.
 		certificateRepairRate = rate.NewLimiter(rate.Limit(perSecond)/20, 1)
 	}
@@ -107,7 +119,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection)
 
 	ch := &cloudHub{
 		enable:               modules.CloudHub.Enable,

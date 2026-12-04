@@ -51,6 +51,7 @@ const (
 	TransportErr
 	NodeStopErr
 	QueueShutdownErr
+	CertificateExpiredErr
 )
 
 // ErrWaitTimeout is returned when the condition exited without success.
@@ -111,7 +112,18 @@ func NewNodeSession(
 	nodeMessagePool *common.NodeMessagePool,
 	reliableClient reliableclient.Interface,
 ) *NodeSession {
-	ctx, cancelFunc := context.WithCancel(context.Background())
+	return newNodeSession(context.Background(), nodeID, projectID, cloudID, connection, keepaliveInterval, nodeMessagePool, reliableClient)
+}
+
+func newNodeSession(
+	parent context.Context,
+	nodeID, projectID, cloudID string,
+	connection conn.Connection,
+	keepaliveInterval time.Duration,
+	nodeMessagePool *common.NodeMessagePool,
+	reliableClient reliableclient.Interface,
+) *NodeSession {
+	ctx, cancelFunc := context.WithCancel(parent)
 	return &NodeSession{
 		ctx:               ctx,
 		cancelFunc:        cancelFunc,

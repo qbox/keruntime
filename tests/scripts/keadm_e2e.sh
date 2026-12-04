@@ -17,16 +17,18 @@
 KUBEEDGE_ROOT=$PWD
 WORKDIR=$(dirname $0)
 E2E_DIR=$(realpath $(dirname $0)/..)
-# keadm parses the test version as SemVer. Keep the local image tag in sync
-# without changing the repository's normal product image tagging.
-IMAGE_TAG=$(git describe --tags --match 'v[0-9]*')
+# The images built here contain the current EdgeCore config API. The
+# fork's historical v1.0.0 release tag is unrelated to that API version.
+release="$(awk -F'"' '/DefaultKubeEdgeVersion = / {print $2; exit}' "$KUBEEDGE_ROOT/keadm/cmd/keadm/app/cmd/common/constant.go")"
+test -n "$release"
+IMAGE_TAG="v${release}-ci.$(git rev-parse --short HEAD)"
 KUBEEDGE_VERSION=$IMAGE_TAG
 export KUBEEDGE_IMAGE_TAG="$IMAGE_TAG"
 CRI_ADDRESS="${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}"
 join_runtime=()
 ctr_address=()
 if [[ -n "$CRI_ADDRESS" ]]; then
-  join_runtime=(--remote-runtime-endpoint="unix://$CRI_ADDRESS" --cgroupdriver=systemd)
+  join_runtime=(--remote-runtime-endpoint="unix://$CRI_ADDRESS")
   ctr_address=(--address "$CRI_ADDRESS")
 fi
 
@@ -80,22 +82,14 @@ function start_kubeedge() {
 
   /usr/local/bin/keadm init --advertise-address=$MASTER_IP --profile version=$KUBEEDGE_VERSION --set cloudCore.service.enable=false --kube-config=$KUBECONFIG --force
   
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge 2>/dev/null | grep -q tokensecret && break
-  done
+  wait_for_kubeedge_join_token
   
   cd $KUBEEDGE_ROOT
   export TOKEN=$(sudo /usr/local/bin/keadm gettoken --kube-config=$KUBECONFIG)
   sudo systemctl set-environment CHECK_EDGECORE_ENVIRONMENT="false"
   sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION "${join_runtime[@]}"
 
-  # ensure edgenode is ready
-  while true; do
-      sleep 3
-      kubectl get node | grep edge-node | grep -q -w Ready && break
-  done
+  wait_for_kubeedge_node_ready edge-node
 }
 
 function run_test() {

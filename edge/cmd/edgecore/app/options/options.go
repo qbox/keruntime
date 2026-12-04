@@ -29,7 +29,8 @@ import (
 )
 
 type EdgeCoreOptions struct {
-	ConfigFile string
+	ConfigFile    string
+	BootstrapFile string
 }
 
 var edgeCoreOptions *EdgeCoreOptions
@@ -45,7 +46,8 @@ func GetEdgeCoreConfig() *v1alpha2.EdgeCoreConfig {
 
 func NewEdgeCoreOptions() *EdgeCoreOptions {
 	edgeCoreOptions = &EdgeCoreOptions{
-		ConfigFile: path.Join(constants.DefaultConfigDir, "edgecore.yaml"),
+		ConfigFile:    path.Join(constants.DefaultConfigDir, "edgecore.yaml"),
+		BootstrapFile: constants.BootstrapFile,
 	}
 	return edgeCoreOptions
 }
@@ -53,6 +55,7 @@ func NewEdgeCoreOptions() *EdgeCoreOptions {
 func (o *EdgeCoreOptions) Flags() (fss cliflag.NamedFlagSets) {
 	fs := fss.FlagSet("global")
 	fs.StringVar(&o.ConfigFile, "config", o.ConfigFile, "The path to the configuration file. Flags override values in this file.")
+	fs.StringVar(&o.BootstrapFile, "bootstrap-file", o.BootstrapFile, "Optional file containing the TLS bootstrap token.")
 	return
 }
 

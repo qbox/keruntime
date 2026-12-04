@@ -1,5 +1,17 @@
 {{- $hub := .Values.cloudCore.modules.cloudHub }}
+{{- range $field := list "objectSyncNamespace" "stateNamespace" }}
+{{- $ns := index $hub $field }}
+{{- if and $ns (or (not (kindIs "string" $ns)) (gt (len (toString $ns)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString $ns)))) }}
+{{- fail (printf "%s must be a DNS-1123 namespace label" $field) }}
+{{- end }}
+{{- end }}
+{{- if and $hub.objectSyncNamespace .Values.cloudCore.modules.dynamicController.enable }}
+{{- fail "dynamicController.enable must be false when objectSyncNamespace is set" }}
+{{- end }}
 {{- if $hub.domainCertificateSyncNamespace }}
+{{- if eq (toString $hub.stateNamespace) $hub.domainCertificateSyncNamespace }}
+{{- fail "stateNamespace must be separate from the certificate catalog namespace" }}
+{{- end }}
 {{- if .Values.cloudCore.modules.dynamicController.enable }}
 {{- fail "cloudCore.modules.dynamicController.enable must be false when domain certificate sync is enabled" }}
 {{- end }}
@@ -14,6 +26,9 @@
 {{- range $sources }}
 {{- if or (not (kindIs "string" .)) (gt (len (toString .)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString .))) }}
 {{- fail "domainCertificateSyncSourceNamespaces must contain DNS-1123 namespace labels" }}
+{{- end }}
+{{- if eq (toString $hub.stateNamespace) . }}
+{{- fail "stateNamespace must be separate from certificate source namespaces" }}
 {{- end }}
 {{- if hasKey $seen . }}
 {{- fail "domainCertificateSyncSourceNamespaces must not contain duplicate namespaces" }}
@@ -50,7 +65,13 @@ data:
         {{- range .Values.cloudCore.modules.cloudHub.dnsNames }}
         - {{  .  }}
         {{- end}}
-        nodeLimit: {{ .Values.cloudCore.modules.cloudHub.nodeLimit }}
+        nodeLimit: {{ $hub.nodeLimit }}
+        {{- with $hub.objectSyncNamespace }}
+        objectSyncNamespace: {{ . | quote }}
+        {{- end }}
+        {{- with $hub.stateNamespace }}
+        stateNamespace: {{ . | quote }}
+        {{- end }}
         {{- if .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace }}
         domainCertificateSyncNamespace: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace | quote }}
         domainCertificateSyncSourceNamespaces: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces | toJson }}

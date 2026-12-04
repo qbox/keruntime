@@ -10,9 +10,12 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/kubernetes/scheme"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 )
 
 const (
@@ -113,17 +116,102 @@ func shardName(bucket int, page uint32) string {
 	return fmt.Sprintf("%s%02x-%08x", catalogPrefix, bucket, page)
 }
 
+const catalogSelector = catalogLabel + " in (" + catalogVersion + "," + bindingVersion + ")"
+
+// listCatalogPages uses a most-recent, paginated snapshot. For subsequent
+// refreshes ask for metadata and GET only pages whose UID or RV changed.
+func listCatalogPages(ctx context.Context, client corev1client.ConfigMapInterface, previous *catalog, api rest.Interface, namespace string) ([]*corev1.ConfigMap, error) {
+	opts := metav1.ListOptions{LabelSelector: catalogSelector, Limit: 32}
+	metadataOnly := previous != nil && api != nil && !isNilRESTClient(api)
+	var objects []*corev1.ConfigMap
+	var version string
+	for {
+		var next, rv string
+		if metadataOnly {
+			data, err := api.Get().Namespace(namespace).Resource("configmaps").
+				VersionedParams(&opts, scheme.ParameterCodec).
+				SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1").
+				Do(ctx).Raw()
+			if err != nil {
+				return nil, err
+			}
+			var page metav1.PartialObjectMetadataList
+			if err := json.Unmarshal(data, &page); err != nil {
+				return nil, err
+			}
+			if page.Kind != "PartialObjectMetadataList" || page.APIVersion != "meta.k8s.io/v1" || page.ResourceVersion == "" {
+				return nil, fmt.Errorf("unexpected catalog metadata list kind, version or resourceVersion")
+			}
+			next, rv = page.Continue, page.ResourceVersion
+			for i := range page.Items {
+				item := &page.Items[i]
+				probe := &corev1.ConfigMap{ObjectMeta: item.ObjectMeta}
+				if !isCatalogObject(probe) {
+					continue
+				}
+				old := previous.byName[item.Name].object
+				if item.Labels[catalogLabel] == bindingVersion {
+					old = previous.bindings.byName[item.Name].object
+				}
+				if matchesCatalogMetadata(old, probe) {
+					objects = append(objects, old)
+					continue
+				}
+				current, err := client.Get(ctx, item.Name, metav1.GetOptions{})
+				if apierrors.IsNotFound(err) || (err == nil && !matchesCatalogMetadata(current, probe)) {
+					// Do not build a plan from an inconsistent cross-page view.
+					return nil, apierrors.NewConflict(corev1.Resource("configmaps"), item.Name, fmt.Errorf("catalog shard changed after metadata list"))
+				}
+				if err != nil {
+					return nil, err
+				}
+				objects = append(objects, current)
+			}
+		} else {
+			page, err := client.List(ctx, opts)
+			if err != nil {
+				return nil, err
+			}
+			next, rv = page.Continue, page.ResourceVersion
+			for i := range page.Items {
+				objects = append(objects, &page.Items[i])
+			}
+		}
+		if opts.Continue == "" {
+			version = rv
+		} else if rv != version || next == opts.Continue {
+			return nil, fmt.Errorf("inconsistent catalog list pagination")
+		}
+		if next == "" {
+			return objects, nil
+		}
+		opts.Continue = next
+	}
+}
+
+func isNilRESTClient(api rest.Interface) bool {
+	native, ok := api.(*rest.RESTClient)
+	return ok && native == nil
+}
+
+func matchesCatalogMetadata(object, listed *corev1.ConfigMap) bool {
+	return object != nil && listed.UID != "" && listed.ResourceVersion != "" &&
+		object.UID == listed.UID && object.ResourceVersion == listed.ResourceVersion &&
+		object.Labels[catalogLabel] == listed.Labels[catalogLabel]
+}
+
 func readCatalog(ctx context.Context, client corev1client.ConfigMapInterface, previous *catalog) (*catalog, error) {
-	// Leave ResourceVersion unset so the list is a most-recent read. A list
-	// served from an arbitrarily stale cache could hide another writer's route.
-	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: catalogLabel + " in (" + catalogVersion + "," + bindingVersion + ")"})
+	return readCatalogWithMetadata(ctx, client, previous, nil, "")
+}
+
+func readCatalogWithMetadata(ctx context.Context, client corev1client.ConfigMapInterface, previous *catalog, api rest.Interface, namespace string) (*catalog, error) {
+	objects, err := listCatalogPages(ctx, client, previous, api, namespace)
 	if err != nil {
 		return nil, fmt.Errorf("list certificate route catalog: %w", err)
 	}
-	c := &catalog{byName: make(map[string]catalogPage, len(list.Items)), bindings: bindings{byName: make(map[string]bindingPage)}}
+	c := &catalog{byName: make(map[string]catalogPage, len(objects)), bindings: bindings{byName: make(map[string]bindingPage)}}
 	unchanged := previous != nil
-	for i := range list.Items {
-		cm := &list.Items[i]
+	for _, cm := range objects {
 		if !isCatalogObject(cm) {
 			continue
 		}

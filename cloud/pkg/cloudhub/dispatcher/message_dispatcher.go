@@ -76,8 +76,6 @@ type MessageDispatcher interface {
 	// DispatchUpstream dispatch messages sent from edge nodes to the cloud,
 	// such as node status messages, pod status messages, etc.
 	DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo)
-
-	// Publish sends the given message to the module selected by its source.
 }
 
 type messageDispatcher struct {
@@ -174,6 +172,7 @@ func (md *messageDispatcher) dispatchDownstreamMessage(msg *beehivemodel.Message
 		md.enqueueNoAckMessage(pool, msg)
 	} else {
 		if !md.withinReliableScope(msg) {
+			klog.V(2).InfoS("Skipping reliable message outside ObjectSync scope", "node", nodeID, "resource", msg.GetResource(), "scope", md.objectSyncNamespace)
 			return
 		}
 		md.enqueueAckMessage(nodeID, pool, msg)

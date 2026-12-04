@@ -37,8 +37,13 @@ cat > "$dir/containerd.toml" <<CONFIG
 version = 2
 [plugins."io.containerd.grpc.v1.cri".cni]
   conf_dir = "$dir/cni"
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+  runtime_type = "io.containerd.runc.v2"
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
-  SystemdCgroup = true
+  # The legacy keadm bootstrap requests a cgroupfs path before EdgeCore starts.
+  SystemdCgroup = false
 CONFIG
 
 # The vendored node-ID provider uses this path before EdgeCore reads its

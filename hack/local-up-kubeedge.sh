@@ -58,6 +58,9 @@ function uninstall_kubeedge {
   [[ -n "${EDGECORE_PID-}" ]] && sudo kill "${EDGECORE_PID}" 2>/dev/null
 
   # delete data
+  if [[ -n "${EDGE_BOOTSTRAP_FILE:-}" ]]; then
+    rm -f "$EDGE_BOOTSTRAP_FILE"
+  fi
   rm -rf /tmp/etc/kubeedge /tmp/var/lib/kubeedge
 }
 
@@ -115,10 +118,18 @@ function build_edgecore {
   make -C "${KUBEEDGE_ROOT}" WHAT="edgecore"
 }
 
+# Some vendored packages log to stdout during initialization. A leading JSON
+# log record is itself YAML, so the decoder may silently ignore the real
+# configuration document and start with defaults instead.
+function write_default_config {
+  local binary="$1" output="$2"
+  (set -o pipefail; "$binary" --defaultconfig | extract_default_config > "$output")
+}
+
 function start_cloudcore {
   CLOUD_CONFIGFILE=${KUBEEDGE_ROOT}/_output/local/bin/cloudcore.yaml
   CLOUD_BIN=${KUBEEDGE_ROOT}/_output/local/bin/cloudcore
-  ${CLOUD_BIN} --defaultconfig >  ${CLOUD_CONFIGFILE}
+  write_default_config "$CLOUD_BIN" "$CLOUD_CONFIGFILE"
   sed -i '/cloudStream:/{n;s/false/true/;}' ${CLOUD_CONFIGFILE}
   if [[ "${PROTOCOL}" = "QUIC" ]]; then
     sed -i '/quic:/{n;N;s/false/true/;}' ${CLOUD_CONFIGFILE}
@@ -127,7 +138,8 @@ function start_cloudcore {
   # enable dynamic controller
   sed -i '/dynamicController:/{n;s/false/true/;}' ${CLOUD_CONFIGFILE}
 
-  sed -i -e "s|kubeConfig: .*|kubeConfig: ${KUBECONFIG}|g" \
+  test -s "$KUBECONFIG"
+  sed -i -e "s|^\([[:space:]]*\)kubeConfig:.*|\1kubeConfig: ${KUBECONFIG}|" \
     -e "s|/var/lib/kubeedge/|/tmp&|g" \
     -e "s|tlsCAFile: .*|tlsCAFile: /etc/kubeedge/ca/cloudhub/rootCA.crt|g" \
     -e "s|tlsCAKeyFile: .*|tlsCAKeyFile: /etc/kubeedge/ca/cloudhub/rootCA.key|g" \
@@ -137,20 +149,19 @@ function start_cloudcore {
     -e '/router:/{n;N;N;N;N;s/false/true/}' ${CLOUD_CONFIGFILE}
   CLOUDCORE_LOG=${LOG_DIR}/cloudcore.log
   echo "start cloudcore..."
-  nohup sudo ${CLOUD_BIN} --config=${CLOUD_CONFIGFILE} --v=${LOG_LEVEL} > "${CLOUDCORE_LOG}" 2>&1 &
+  nohup sudo env KUBECONFIG="$KUBECONFIG" "$CLOUD_BIN" --config="$CLOUD_CONFIGFILE" --v="$LOG_LEVEL" > "$CLOUDCORE_LOG" 2>&1 &
   CLOUDCORE_PID=$!
 
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge| grep -q tokensecret && break
-  done
+  if ! wait_for_kubeedge_join_token "$CLOUDCORE_PID"; then
+    echo "See $CLOUDCORE_LOG" >&2
+    return 1
+  fi
 }
 
 function start_edgecore {
   EDGE_CONFIGFILE=${KUBEEDGE_ROOT}/_output/local/bin/edgecore.yaml
   EDGE_BIN=${KUBEEDGE_ROOT}/_output/local/bin/edgecore
-  ${EDGE_BIN} --defaultconfig >  ${EDGE_CONFIGFILE}
+  write_default_config "$EDGE_BIN" "$EDGE_CONFIGFILE"
 
   sed -i '/edgeStream:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
   sed -i '/metaServer:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
@@ -168,26 +179,35 @@ function start_edgecore {
     sed -i 's|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix:///var/run/dockershim.sock|' ${EDGE_CONFIGFILE}
   elif [[ -n "${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}" ]]; then
     sed -i -e "s|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" \
-      -e "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" \
-      -e 's|cgroupDriver: .*|cgroupDriver: systemd|' "${EDGE_CONFIGFILE}"
+      -e "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" "${EDGE_CONFIGFILE}"
   fi
 
-  token=`kubectl get secret -nkubeedge tokensecret -o=jsonpath='{.data.tokendata}' | base64 -d`
+  # Use the same bootstrap file mechanism as keadm. Do not put the
+  # credential in a sed argument or the long-lived configuration file.
+  EDGE_BOOTSTRAP_FILE="$(mktemp)"
+  if ! (set -o pipefail; kubectl -n kubeedge get secret tokensecret -o=jsonpath='{.data.tokendata}' |
+        base64 -d > "$EDGE_BOOTSTRAP_FILE"); then
+    echo "Failed to read the EdgeCore bootstrap credential" >&2
+    return 1
+  fi
+  if ! awk -F '.' 'NF == 4 {found=1} END {exit !found}' "$EDGE_BOOTSTRAP_FILE"; then
+    echo "CloudCore returned an invalid EdgeCore bootstrap credential" >&2
+    return 1
+  fi
 
-  sed -i -e "s|token: .*|token: ${token}|g" \
-      -e "s|hostnameOverride: .*|hostnameOverride: edge-node|g" \
+  sed -i -e "s|hostnameOverride: .*|hostnameOverride: edge-node|g" \
       -e "s|/etc/|/tmp/etc/|g" \
       -e "s|/var/lib/kubeedge/|/tmp&|g" \
       -e "s|mqttMode: .*|mqttMode: 0|g" \
       -e '/serviceBus:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
 
-  sed -i -e "s|/tmp/etc/resolv|/etc/resolv|g" ${EDGE_CONFIGFILE}
+  sed -i -e "s|/tmp/etc/resolv|/etc/resolv|g" "${EDGE_CONFIGFILE}"
 
   EDGECORE_LOG=${LOG_DIR}/edgecore.log
 
   echo "start edgecore..."
   export CHECK_EDGECORE_ENVIRONMENT="false"
-  nohup sudo -E ${EDGE_BIN} --config=${EDGE_CONFIGFILE} --v=${LOG_LEVEL} > "${EDGECORE_LOG}" 2>&1 &
+  nohup sudo -E "$EDGE_BIN" --config="$EDGE_CONFIGFILE" --bootstrap-file="$EDGE_BOOTSTRAP_FILE" --v="$LOG_LEVEL" > "$EDGECORE_LOG" 2>&1 &
   EDGECORE_PID=$!
 }
 
@@ -306,9 +326,20 @@ To start using your kubeedge, you can run:
 if [[ "${ENABLE_DAEMON}" = false ]]; then
   while true; do sleep 1; healthcheck; done
 else
-    while true; do
-        sleep 3
-        kubectl get nodes | grep edge-node | grep -q -w Ready && break
-    done
+    if ! wait_for_kubeedge_node_ready edge-node "$EDGECORE_PID"; then
+        echo "See $EDGECORE_LOG and $CLOUDCORE_LOG" >&2
+        cleanup
+        exit 1
+    fi
+    expected_protocol=Websocket
+    if [[ "$PROTOCOL" == QUIC ]]; then
+        expected_protocol=Quic
+    fi
+    if ! grep -Fq "$expected_protocol connect to cloud access successful" "$EDGECORE_LOG"; then
+        echo "EdgeCore became Ready without using $PROTOCOL; see $EDGECORE_LOG" >&2
+        cleanup
+        exit 1
+    fi
+    rm -f "$EDGE_BOOTSTRAP_FILE"
     kubectl label node edge-node disktype=test
 fi

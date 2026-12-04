@@ -38,6 +38,7 @@ func certificate(name, app, domain, uid, version string, scope ...string) *corev
 			ResourceVersion: version,
 			Labels:          map[string]string{constants.ConfigType: constants.Native, constants.AppName: app, constants.Domain: domain},
 		},
+		Type: corev1.SecretTypeTLS,
 		Data: map[string][]byte{
 			corev1.TLSCertKey:       []byte("test-cert-" + version),
 			corev1.TLSPrivateKeyKey: []byte("test-private-key-" + version),
@@ -820,5 +821,76 @@ func TestRunWaitsForInformerAndRefreshesOnEvent(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop on cancellation")
+	}
+}
+
+func TestCachedKeyDeliveryStopsOnInformerChangeAndRefreshFailure(t *testing.T) {
+	ctx := context.Background()
+	secret := certificate("cert", "app", "example.com", "uid", "1")
+	kube := fake.NewSimpleClientset(secret)
+	controller, store := testController(kube, secret)
+	if err := controller.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := SourceID{Namespace: secret.Namespace, Name: secret.Name}
+	revision := controller.Snapshot().Revision()
+	if !controller.CanDeliverLive(id, revision) {
+		t.Fatal("healthy plan did not authorize current key")
+	}
+	changed := secret.DeepCopy()
+	changed.ResourceVersion = "2"
+	if err := store.Update(changed); err != nil {
+		t.Fatal(err)
+	}
+	if controller.CanDeliverLive(id, revision) {
+		t.Fatal("old key continued delivery after informer observed rotation")
+	}
+	if err := store.Update(secret); err != nil {
+		t.Fatal(err)
+	}
+	fail := true
+	kube.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return fail, nil, fmt.Errorf("catalog temporarily unavailable")
+	})
+	if err := controller.refresh(ctx); err == nil || controller.Snapshot().Revision() != revision {
+		t.Fatalf("expected failed refresh with last plan retained, got %v", err)
+	}
+	if controller.CanDeliverLive(id, revision) {
+		t.Fatal("retained plan exposed key material after catalog failure")
+	}
+	fail = false
+	if err := controller.refresh(ctx); err != nil || !controller.CanDeliverLive(id, revision) {
+		t.Fatalf("successful no-change refresh did not resume delivery: %v", err)
+	}
+}
+
+func TestCertificateDeliveryRejectsMislabeledPayloadAndFiltersWireData(t *testing.T) {
+	ctx := context.Background()
+	secret := certificate("cert", "app", "example.com", "uid", "1")
+	secret.Type = corev1.SecretTypeOpaque
+	secret.Data = map[string][]byte{"password": []byte("not-a-certificate")}
+	kube := fake.NewSimpleClientset(secret)
+	controller, store := testController(kube, secret)
+	if err := controller.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(controller.Snapshot().plans) != 0 || !Managed(secret) {
+		t.Fatal("malformed certificate was admitted or allowed through legacy delivery")
+	}
+	valid := secret.DeepCopy()
+	valid.ResourceVersion = "2"
+	valid.Data["cert"], valid.Data["key"], valid.Data["ttl"] = []byte("cert"), []byte("key"), []byte("ttl")
+	valid.Annotations = map[string]string{"private-annotation": "must not leave cloud"}
+	revise(t, kube, store, valid)
+	if err := controller.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	messages := visit(t, controller.Snapshot(), "edge", 0, "update cert/app/example.com")
+	if len(messages) != 1 {
+		t.Fatalf("expected exactly one valid update, got %d", len(messages))
+	}
+	wire := messages[0].GetContent().(*corev1.Secret)
+	if len(wire.Data) != 3 || wire.Data["password"] != nil || len(wire.Annotations) != 0 {
+		t.Fatal("wire payload did not restrict delivery to AppSD keys")
 	}
 }
