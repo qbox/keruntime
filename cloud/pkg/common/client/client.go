@@ -46,7 +46,7 @@ var (
 	CrdConfig  *rest.Config
 )
 
-func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig) {
+func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespace ...string) {
 	initOnce.Do(func() {
 		kubeConfig, err := clientcmd.BuildConfigFromFlags(config.Master, config.KubeConfig)
 		if err != nil {
@@ -55,6 +55,9 @@ func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig) {
 		}
 		kubeConfig.QPS = float32(config.QPS)
 		kubeConfig.Burst = int(config.Burst)
+		if len(objectSyncNamespace) != 0 && objectSyncNamespace[0] != "" {
+			kubeConfig.Wrap(objectSyncScopeTransport(objectSyncNamespace[0]))
+		}
 
 		KubeConfig = kubeConfig
 

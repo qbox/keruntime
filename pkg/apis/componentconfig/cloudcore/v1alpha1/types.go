@@ -172,6 +172,12 @@ type CloudHub struct {
 	// TokenRefreshDuration indicates the interval of cloudcore token refresh, unit is hour
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
+	// ObjectSyncNamespace limits namespaced reliable delivery and reconciliation to one namespace.
+	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
+	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
+	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
+	// Empty keeps the default kubeedge namespace.
+	StateNamespace string `json:"stateNamespace,omitempty"`
 	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
 	// Empty disables sync. Otherwise CloudHub and WebSocket must be enabled and QUIC and DynamicController disabled.
 	DomainCertificateSyncNamespace string `json:"domainCertificateSyncNamespace,omitempty"`

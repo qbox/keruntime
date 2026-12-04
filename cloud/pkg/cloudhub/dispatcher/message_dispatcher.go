@@ -85,7 +85,8 @@ type messageDispatcher struct {
 	reliableClient reliableclient.Interface
 
 	// objectSyncLister can list/get objectSync from the shared informer's store
-	objectSyncLister synclisters.ObjectSyncLister
+	objectSyncLister    synclisters.ObjectSyncLister
+	objectSyncNamespace string
 
 	// clusterObjectSyncLister can list/get clusterObjectSync from the shared informer's store
 	clusterObjectSyncLister synclisters.ClusterObjectSyncLister
@@ -96,13 +97,17 @@ func NewMessageDispatcher(
 	sessionManager *sessionmanager.SessionManager,
 	objectSyncLister synclisters.ObjectSyncLister,
 	clusterObjectSyncLister synclisters.ClusterObjectSyncLister,
-	reliableClient reliableclient.Interface) MessageDispatcher {
-	return &messageDispatcher{
+	reliableClient reliableclient.Interface, objectSyncNamespace ...string) MessageDispatcher {
+	d := &messageDispatcher{
 		objectSyncLister:        objectSyncLister,
 		clusterObjectSyncLister: clusterObjectSyncLister,
 		reliableClient:          reliableClient,
 		SessionManager:          sessionManager,
 	}
+	if len(objectSyncNamespace) != 0 {
+		d.objectSyncNamespace = objectSyncNamespace[0]
+	}
+	return d
 }
 
 func (md *messageDispatcher) DispatchDownstream() {
@@ -151,8 +156,22 @@ func (md *messageDispatcher) dispatchDownstreamMessage(msg *beehivemodel.Message
 	if noAckRequired(msg) {
 		md.enqueueNoAckMessage(pool, msg)
 	} else {
+		if !md.withinReliableScope(msg) {
+			return
+		}
 		md.enqueueAckMessage(nodeID, pool, msg)
 	}
+}
+
+// Never route a reliable namespaced message against an informer that cannot
+// know whether its ObjectSync already exists. This also guards force-insert,
+// delete and response operations before their ACK path can persist state.
+func (md *messageDispatcher) withinReliableScope(msg *beehivemodel.Message) bool {
+	if md.objectSyncNamespace == "" {
+		return true
+	}
+	ns, err := messagelayer.GetNamespace(*msg)
+	return err == nil && (ns == md.objectSyncNamespace || ns == v2.NullNamespace)
 }
 
 func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo) {

@@ -12,9 +12,17 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/common/constants"
 )
+
+func stateNamespace() string {
+	if h := hubconfig.Config.CloudHub; h.StateNamespace != "" {
+		return h.StateNamespace
+	}
+	return constants.SystemNamespace
+}
 
 const (
 	TokenSecretName      string = "tokensecret"
@@ -55,10 +63,11 @@ func CreateSecret(secret *corev1.Secret, ns string) error {
 }
 
 func CreateTokenSecret(caHashAndToken []byte, cloudcoreID string) error {
+	ns := stateNamespace()
 	token := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      TokenSecretName,
-			Namespace: constants.SystemNamespace,
+			Namespace: ns,
 			Labels: map[string]string{
 				"updatedTime": strconv.Itoa(int(time.Now().Unix())),
 				"updatedBy":   cloudcoreID,
@@ -70,14 +79,15 @@ func CreateTokenSecret(caHashAndToken []byte, cloudcoreID string) error {
 		StringData: map[string]string{},
 		Type:       "Opaque",
 	}
-	return CreateSecret(token, constants.SystemNamespace)
+	return CreateSecret(token, ns)
 }
 
 func CreateCaSecret(certDER, key []byte) error {
+	ns := stateNamespace()
 	caSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      CaSecretName,
-			Namespace: constants.SystemNamespace,
+			Namespace: ns,
 		},
 		Data: map[string][]byte{
 			CaDataName:    certDER,
@@ -86,14 +96,15 @@ func CreateCaSecret(certDER, key []byte) error {
 		StringData: map[string]string{},
 		Type:       "Opaque",
 	}
-	return CreateSecret(caSecret, constants.SystemNamespace)
+	return CreateSecret(caSecret, ns)
 }
 
 func CreateCloudCoreSecret(certDER, key []byte) error {
+	ns := stateNamespace()
 	cloudCoreCert := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      CloudCoreSecretName,
-			Namespace: constants.SystemNamespace,
+			Namespace: ns,
 		},
 		Data: map[string][]byte{
 			CloudCoreCertName:    certDER,
@@ -102,7 +113,7 @@ func CreateCloudCoreSecret(certDER, key []byte) error {
 		StringData: map[string]string{},
 		Type:       "Opaque",
 	}
-	return CreateSecret(cloudCoreCert, constants.SystemNamespace)
+	return CreateSecret(cloudCoreCert, ns)
 }
 
 func CreateNamespaceIfNeeded(cli kubernetes.Interface, ns string) error {

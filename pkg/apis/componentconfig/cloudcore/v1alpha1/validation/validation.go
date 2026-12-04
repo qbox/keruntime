@@ -51,6 +51,10 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with domain certificate sync: its edge-facing Kubernetes API can bypass managed Secret delivery restrictions"))
 	}
+	if c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+			"must be disabled with namespaced ObjectSync"))
+	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
 }
@@ -84,14 +88,29 @@ func validateHostPort(input string, fldPath *field.Path) field.ErrorList {
 // ValidateModuleCloudHub validates `c` and returns an errorList if it is invalid
 func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
+	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	if !c.Enable {
+		errs := field.ErrorList{}
 		if c.DomainCertificateSyncNamespace != "" {
-			return field.ErrorList{field.Forbidden(catalogPath, "requires CloudHub to be enabled")}
+			errs = append(errs, field.Forbidden(catalogPath, "requires CloudHub to be enabled"))
 		}
-		return field.ErrorList{}
+		if c.ObjectSyncNamespace != "" {
+			errs = append(errs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
+		}
+		return errs
 	}
 
 	allErrs := field.ErrorList{}
+	if namespace := c.ObjectSyncNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(objectSyncPath, namespace, reason))
+		}
+	}
+	if namespace := c.StateNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(field.NewPath("modules", "cloudHub", "stateNamespace"), namespace, reason))
+		}
+	}
 	if namespace := c.DomainCertificateSyncNamespace; namespace != "" {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
 			allErrs = append(allErrs, field.Invalid(catalogPath, namespace, reason))

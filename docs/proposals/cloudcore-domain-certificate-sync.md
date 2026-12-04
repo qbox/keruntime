@@ -234,8 +234,9 @@ CloudCore replicas, or remote effects after a timeout.
 
 1. Audit certificate labels, dedicated usage, namespace/RBAC and existing
    reconciliation health. Existing ObjectSync caches still need to list the
-   old objects at CloudCore startup; this feature does not solve that startup
-   bottleneck. Validate the chosen build and available API capacity first.
+   old objects at CloudCore startup with the default settings; the certificate
+   feature itself does not solve that startup bottleneck. Validate the chosen
+   build and available API capacity first.
 2. Roll the binary with the feature disabled, then validate the enabled path
    with isolated test nodes or a controlled canary. Keep production nodes from
    moving between enabled and legacy replicas during the cutover: a legacy
@@ -256,3 +257,27 @@ CloudCore replicas, or remote effects after a timeout.
    registration, recover its old route from trusted inventory or verify the
    affected edge caches before retiring the legacy record. Never delete all
    Secret ObjectSyncs by resource kind alone.
+
+### Optional single-namespace CloudCore canary
+
+If the canary's ordinary reliable workloads are already isolated in a single
+namespace, set `modules.cloudHub.objectSyncNamespace` to that namespace.
+CloudHub and SyncController share one informer whose List and Watch requests
+target the namespaced API path. A client-side guard rejects all-namespace and
+out-of-scope ObjectSync API requests. Reliable downstream traffic for other
+namespaces is skipped; cluster-scoped ClusterObjectSync and the certificate
+stream retain their own scope. DynamicController must be disabled. This is
+not a tenant isolation boundary or a general fix for a namespace containing
+both the large legacy inventory and the canary workloads. Leave the option
+unset to preserve the default cluster-wide behavior.
+
+Keep SyncController enabled when evaluating ordinary workload delivery. A
+canary may keep serving certificates and media with it off while missing a Pod
+deletion that occurred during a disconnect. Verify that deletion explicitly
+on reconnection before declaring the workload path healthy.
+
+For a separate CloudCore group in a shared test API server, optionally set
+`modules.cloudHub.stateNamespace` to isolate its CloudHub credential Secrets
+and its CloudCore startup ConfigMaps. This option does not change the
+ObjectSync or certificate catalog namespace. Leave it unset for the default
+state namespace, and use the same setting for replicas of one group.

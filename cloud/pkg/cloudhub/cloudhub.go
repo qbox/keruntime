@@ -24,6 +24,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
+	syncinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions/reliablesyncs/v1alpha1"
 	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
@@ -40,17 +41,16 @@ type cloudHub struct {
 
 var _ core.Module = (*cloudHub)(nil)
 
-func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue) *cloudHub {
+func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) *cloudHub {
 	crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
 	// declare used informer
 	clusterObjectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
-	objectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
 
 	sessionManager := sessionmanager.NewSessionManager(modules)
 
 	messageDispatcher := dispatcher.NewMessageDispatcher(
 		sessionManager, objectSyncInformer.Lister(),
-		clusterObjectSyncInformer.Lister(), client.GetCRDClient())
+		clusterObjectSyncInformer.Lister(), client.GetCRDClient(), modules.CloudHub.ObjectSyncNamespace)
 
 	var certificateSync *certsync.Controller
 	var certificateRate, certificateRepairRate *rate.Limiter
@@ -110,9 +110,9 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	return ch
 }
 
-func Register(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue) {
+func Register(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) {
 	hubconfig.InitConfigure(modules.CloudHub, modules.CloudIdentity.ID)
-	core.Register(newCloudHub(modules, nodeConnections))
+	core.Register(newCloudHub(modules, nodeConnections, objectSyncInformer))
 }
 
 func (ch *cloudHub) Name() string {
