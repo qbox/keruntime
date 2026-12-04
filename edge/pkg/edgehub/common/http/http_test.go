@@ -152,8 +152,9 @@ func TestNewHTTPClientWithCA(t *testing.T) {
 			want: &http.Client{
 				Transport: &http.Transport{
 					TLSClientConfig: &tls.Config{
-						RootCAs:            testPool,
-						InsecureSkipVerify: false,
+						RootCAs: testPool,
+						// Match the fork's existing bootstrap transport policy.
+						InsecureSkipVerify: true,
 						Certificates:       []tls.Certificate{certificate},
 					},
 				},

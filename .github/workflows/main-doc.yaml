@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-    tags:
     paths:
       - '**.md'
       - 'docs/**'
@@ -22,32 +21,30 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     name: Verify vendor, licenses, do lint
-    env:
-      GOPATH: /home/runner/work/${{ github.repository }}
     steps:
-      - name: Install Go
-        uses: actions/setup-go@v2
-        with:
-          go-version: 1.17.x
-
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-          path: ./src/github.com/${{ github.repository }}
+          persist-credentials: false
 
-      # For docs, we run `make lint` just for checking white noise.
-      - name: Run lint test
-        run: make lint
-        working-directory: ./src/github.com/${{ github.repository }}
+      - name: Check documentation whitespace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="${BASE_SHA:-}"
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base="$(git hash-object -t tree /dev/null)"
+          fi
+          git diff --check "$base" HEAD -- '*.md' docs/ OWNERS '*/OWNERS' MAINTAINERS '*/MAINTAINERS'
 
   image-prepare:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     name: Prepare kubeedge/build-tools image
     steps:
-      - run: 'echo "only docs modified, no need to trigger CI"' 
-      
+      - run: 'echo "only docs modified, no need to trigger CI"'
+
 
   build:
     runs-on: ubuntu-22.04
@@ -55,7 +52,7 @@ jobs:
     name: Multiple build
     needs: image-prepare
     steps:
-      - run: 'echo "only docs modified, no need to trigger CI"' 
+      - run: 'echo "only docs modified, no need to trigger CI"'
 
   basic_test:
     runs-on: ubuntu-22.04
@@ -64,7 +61,7 @@ jobs:
     env:
       GO111MODULE: on
     steps:
-      - run: 'echo "only docs modified, no need to trigger CI"' 
+      - run: 'echo "only docs modified, no need to trigger CI"'
 
   e2e_test:
     runs-on: ubuntu-22.04
@@ -79,8 +76,8 @@ jobs:
     env:
       GO111MODULE: on
     steps:
-      - run: 'echo "only docs modified, no need to trigger CI"' 
-      
+      - run: 'echo "only docs modified, no need to trigger CI"'
+
 
 
   keadm_deprecated_e2e_test:
@@ -101,7 +98,7 @@ jobs:
       GO111MODULE: on
     steps:
       - run: 'echo "only docs modified, no need to trigger CI"'
-        
+
 
   docker_build:
     runs-on: ubuntu-22.04
@@ -109,4 +106,3 @@ jobs:
     name: Multiple docker image build
     steps:
       - run: 'echo "only docs modified, no need to trigger CI"'
-        
