@@ -58,6 +58,9 @@ function uninstall_kubeedge {
   [[ -n "${EDGECORE_PID-}" ]] && sudo kill "${EDGECORE_PID}" 2>/dev/null
 
   # delete data
+  if [[ -n "${EDGE_BOOTSTRAP_FILE:-}" ]]; then
+    rm -f "$EDGE_BOOTSTRAP_FILE"
+  fi
   rm -rf /tmp/etc/kubeedge /tmp/var/lib/kubeedge
 }
 
@@ -171,10 +174,20 @@ function start_edgecore {
       -e "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" "${EDGE_CONFIGFILE}"
   fi
 
-  token=`kubectl get secret -nkubeedge tokensecret -o=jsonpath='{.data.tokendata}' | base64 -d`
+  # Use the same bootstrap file mechanism as keadm. Do not put the
+  # credential in a sed argument or the long-lived configuration file.
+  EDGE_BOOTSTRAP_FILE="$(mktemp)"
+  if ! (set -o pipefail; kubectl -n kubeedge get secret tokensecret -o=jsonpath='{.data.tokendata}' |
+        base64 -d > "$EDGE_BOOTSTRAP_FILE"); then
+    echo "Failed to read the EdgeCore bootstrap credential" >&2
+    return 1
+  fi
+  if ! awk -F '.' 'NF == 4 {found=1} END {exit !found}' "$EDGE_BOOTSTRAP_FILE"; then
+    echo "CloudCore returned an invalid EdgeCore bootstrap credential" >&2
+    return 1
+  fi
 
-  sed -i -e "s|token: .*|token: ${token}|g" \
-      -e "s|hostnameOverride: .*|hostnameOverride: edge-node|g" \
+  sed -i -e "s|hostnameOverride: .*|hostnameOverride: edge-node|g" \
       -e "s|/etc/|/tmp/etc/|g" \
       -e "s|/var/lib/kubeedge/|/tmp&|g" \
       -e "s|mqttMode: .*|mqttMode: 0|g" \
@@ -186,7 +199,7 @@ function start_edgecore {
 
   echo "start edgecore..."
   export CHECK_EDGECORE_ENVIRONMENT="false"
-  nohup sudo -E ${EDGE_BIN} --config=${EDGE_CONFIGFILE} --v=${LOG_LEVEL} > "${EDGECORE_LOG}" 2>&1 &
+  nohup sudo -E "$EDGE_BIN" --config="$EDGE_CONFIGFILE" --bootstrap-file="$EDGE_BOOTSTRAP_FILE" --v="$LOG_LEVEL" > "$EDGECORE_LOG" 2>&1 &
   EDGECORE_PID=$!
 }
 
@@ -305,9 +318,10 @@ To start using your kubeedge, you can run:
 if [[ "${ENABLE_DAEMON}" = false ]]; then
   while true; do sleep 1; healthcheck; done
 else
-    while true; do
-        sleep 3
-        kubectl get nodes | grep edge-node | grep -q -w Ready && break
-    done
+    if ! wait_for_kubeedge_node_ready edge-node "$EDGECORE_PID"; then
+        echo "See $EDGECORE_LOG and $CLOUDCORE_LOG" >&2
+        exit 1
+    fi
+    rm -f "$EDGE_BOOTSTRAP_FILE"
     kubectl label node edge-node disktype=test
 fi
