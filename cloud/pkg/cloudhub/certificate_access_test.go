@@ -29,10 +29,10 @@ import (
 	"github.com/kubeedge/viaduct/pkg/server"
 )
 
-func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
+func newTestCertificateIssuer(t *testing.T) func(*x509.Certificate, *x509.Certificate, *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
 	now := time.Now()
 	serial := int64(0)
-	issue := func(template, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+	return func(template, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
 		t.Helper()
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -57,6 +57,11 @@ func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
 		}
 		return cert, key
 	}
+}
+
+func TestCertificateAccessRequiresTrustedClientAndReadyEdgeNode(t *testing.T) {
+	now := time.Now()
+	issue := newTestCertificateIssuer(t)
 	ca, key := issue(&x509.Certificate{BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign}, nil, nil)
 	client, clientKey := issue(&x509.Certificate{
 		Subject: pkix.Name{CommonName: "edge"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},

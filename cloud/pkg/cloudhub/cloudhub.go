@@ -55,8 +55,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	var certificateSync *certsync.Controller
 	var certificateRate, certificateRepairRate *rate.Limiter
 	var access func(conn.ConnectionState, string) session.CertificateAccess
-	monitor.DomainCertificateCatalogHealthy.Set(-1)
-	if namespace := modules.CloudHub.DomainCertificateSyncNamespace; modules.CloudHub.Enable && namespace != "" {
+	namespace := modules.CloudHub.DomainCertificateSyncNamespace
+	if !modules.CloudHub.Enable {
+		monitor.DomainCertificateCatalogHealthy.Set(-2)
+	} else if namespace == "" {
+		monitor.DomainCertificateCatalogHealthy.Set(-1)
+	} else {
 		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
 		secrets, nodes := core.Secrets(), core.Nodes()
 		nodeLister, nodesSynced := nodes.Lister(), nodes.Informer().HasSynced

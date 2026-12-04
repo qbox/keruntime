@@ -58,11 +58,17 @@ func createTLSConfig(ca, cert, key []byte, requestClientCert bool) tls.Config {
 	}
 }
 
+// NewWebSocketTLSConfig uses the same client-certificate policy for every
+// CloudHub WebSocket listener. The HTTP server still admits legacy peers.
+func NewWebSocketTLSConfig(config hubconfig.Configure) *tls.Config {
+	tlsConfig := createTLSConfig(config.Ca, config.Cert, config.Key, config.DomainCertificateSyncNamespace != "")
+	return &tlsConfig
+}
+
 func startWebsocketServer(messageHandler handler.Handler) {
-	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key, hubconfig.Config.DomainCertificateSyncNamespace != "")
 	svc := server.Server{
 		Type:       api.ProtocolTypeWS,
-		TLSConfig:  &tlsConfig,
+		TLSConfig:  NewWebSocketTLSConfig(hubconfig.Config),
 		AutoRoute:  true,
 		ConnNotify: messageHandler.HandleConnection,
 		Addr:       fmt.Sprintf("%s:%d", hubconfig.Config.WebSocket.Address, hubconfig.Config.WebSocket.Port),
