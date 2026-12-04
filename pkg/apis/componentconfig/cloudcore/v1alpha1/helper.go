@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 
 	"github.com/kubeedge/kubeedge/pkg/util/validation"
 	"k8s.io/klog/v2"
@@ -77,10 +78,14 @@ func (c *CloudCoreConfig) ReadNodeID(filename string) error {
 		klog.Errorf("Failed to read configfile %s: %v", nodeIDFile, err)
 		return err
 	}
-	c.CloudCoreNodeID = string(data)
+	nodeID := strings.TrimSpace(string(data))
+	if nodeID == "" {
+		return errors.New("CloudCore node ID file contains no ID")
+	}
+	c.CloudCoreNodeID = nodeID
 	if c.Modules.CloudIdentity.IDType == 2 {
 		klog.Infof("Using nodeIDFile data as node id, file: %s, nodeID: %s", nodeIDFile, c.CloudCoreNodeID)
-		c.Modules.CloudIdentity.ID = string(data)
+		c.Modules.CloudIdentity.ID = nodeID
 	}
 	return nil
 }
