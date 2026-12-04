@@ -58,6 +58,17 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 		edit        func(*v1alpha1.CloudHub)
 	}{
 		{"valid", "", func(*v1alpha1.CloudHub) {}},
+		{"orphaned sources", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncNamespace = "" }},
+		{"orphaned pins", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) {
+			c.DomainCertificateSyncNamespace = ""
+			c.DomainCertificateSyncSourceNamespaces = nil
+			c.DomainCertificateSyncNodeKeyPins = map[string][]string{"edge": {"pin"}}
+		}},
+		{"default state overlaps catalog", "stateNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncNamespace = "kubeedge" }},
+		{"default state overlaps source", "stateNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncSourceNamespaces = []string{"kubeedge"} }},
+		{"catalog overlaps source", "domainCertificateSyncSourceNamespaces[0]", func(c *v1alpha1.CloudHub) {
+			c.DomainCertificateSyncSourceNamespaces = []string{c.DomainCertificateSyncNamespace}
+		}},
 		{"dedicated state", "", func(c *v1alpha1.CloudHub) { c.StateNamespace = "core-state" }},
 		{"state overlaps catalog", "stateNamespace", func(c *v1alpha1.CloudHub) { c.StateNamespace = c.DomainCertificateSyncNamespace }},
 		{"state overlaps source", "stateNamespace", func(c *v1alpha1.CloudHub) { c.StateNamespace = c.DomainCertificateSyncSourceNamespaces[0] }},
@@ -68,6 +79,7 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 		{"WebSocket disabled", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { w := *c.WebSocket; w.Enable = false; c.WebSocket = &w }},
 		{"legacy QUIC unchanged", "", func(c *v1alpha1.CloudHub) {
 			c.DomainCertificateSyncNamespace = ""
+			c.DomainCertificateSyncSourceNamespaces = nil
 			q := *c.Quic
 			q.Enable = true
 			c.Quic = &q

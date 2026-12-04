@@ -8,8 +8,12 @@
 {{- if and $hub.objectSyncNamespace .Values.cloudCore.modules.dynamicController.enable }}
 {{- fail "dynamicController.enable must be false when objectSyncNamespace is set" }}
 {{- end }}
+{{- $stateNamespace := default "kubeedge" $hub.stateNamespace }}
+{{- if and (not $hub.domainCertificateSyncNamespace) (or $hub.domainCertificateSyncSourceNamespaces $hub.domainCertificateSyncNodeKeyPins) }}
+{{- fail "domainCertificateSyncNamespace is required when certificate source namespaces or node key pins are configured" }}
+{{- end }}
 {{- if $hub.domainCertificateSyncNamespace }}
-{{- if eq (toString $hub.stateNamespace) $hub.domainCertificateSyncNamespace }}
+{{- if eq (toString $stateNamespace) $hub.domainCertificateSyncNamespace }}
 {{- fail "stateNamespace must be separate from the certificate catalog namespace" }}
 {{- end }}
 {{- if .Values.cloudCore.modules.dynamicController.enable }}
@@ -27,7 +31,10 @@
 {{- if or (not (kindIs "string" .)) (gt (len (toString .)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString .))) }}
 {{- fail "domainCertificateSyncSourceNamespaces must contain DNS-1123 namespace labels" }}
 {{- end }}
-{{- if eq (toString $hub.stateNamespace) . }}
+{{- if eq $hub.domainCertificateSyncNamespace . }}
+{{- fail "certificate catalog namespace must be separate from certificate source namespaces" }}
+{{- end }}
+{{- if eq (toString $stateNamespace) . }}
 {{- fail "stateNamespace must be separate from certificate source namespaces" }}
 {{- end }}
 {{- if hasKey $seen . }}

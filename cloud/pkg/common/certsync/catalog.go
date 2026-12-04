@@ -105,11 +105,12 @@ type catalogPage struct {
 
 // A read catalog is immutable. CAS appends never change a cached read.
 type catalog struct {
-	pages    [catalogBuckets][]catalogPage
-	byName   map[string]catalogPage
-	routes   map[route]struct{}
-	bySource map[sourceKey][]route
-	bindings bindings
+	pages           [catalogBuckets][]catalogPage
+	namespaceCounts [catalogBuckets]map[string]int
+	byName          map[string]catalogPage
+	routes          map[route]struct{}
+	bySource        map[sourceKey][]route
+	bindings        bindings
 }
 
 func shardName(bucket int, page uint32) string {
@@ -259,7 +260,11 @@ func readCatalogWithMetadata(ctx context.Context, client corev1client.ConfigMapI
 		// A decoded page is nonempty and every route was checked against the shard name.
 		bucket := page.bucket
 		c.pages[bucket] = append(c.pages[bucket], page)
+		if c.namespaceCounts[bucket] == nil {
+			c.namespaceCounts[bucket] = make(map[string]int)
+		}
 		for _, r := range page.routes {
+			c.namespaceCounts[bucket][r.Namespace]++
 			if _, exists := c.routes[r]; exists {
 				return nil, fmt.Errorf("duplicate route in certificate route catalog shard %q", page.object.Name)
 			}
@@ -342,7 +347,7 @@ type routeQuota struct {
 	overfull  bool
 }
 
-func (c *catalog) quota(limit int) routeQuota {
+func (c *catalog) quota(limit int, ownsNamespace ...func(string) bool) routeQuota {
 	q := routeQuota{limit: limit}
 	if limit > 0 {
 		for bucket, pages := range c.pages {
@@ -350,10 +355,16 @@ func (c *catalog) quota(limit int) routeQuota {
 			if bucket < limit%catalogBuckets {
 				q.available[bucket]++
 			}
-			if last := len(pages) - 1; last >= 0 {
+			if len(ownsNamespace) != 0 {
+				for ns, count := range c.namespaceCounts[bucket] {
+					if ownsNamespace[0](ns) {
+						q.available[bucket] -= count
+					}
+				}
+			} else if last := len(pages) - 1; last >= 0 {
 				q.available[bucket] -= last*catalogPageSize + len(pages[last].routes)
-				q.overfull = q.overfull || q.available[bucket] < 0
 			}
+			q.overfull = q.overfull || q.available[bucket] < 0
 		}
 	}
 	return q

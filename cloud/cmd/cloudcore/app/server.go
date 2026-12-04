@@ -130,7 +130,7 @@ kubernetes controller which manages devices so that the device metadata/status d
 				// By default, IptablesManager manages tunnel port related iptables rules
 				// The internal mode will share the host network, forward to the stream port.
 				streamPort := int(config.Modules.CloudStream.StreamPort)
-				go iptables.NewIptablesManager(config.KubeAPIConfig, streamPort).Run(ctx)
+				go iptables.NewIptablesManager(config.KubeAPIConfig, streamPort, config.Modules.CloudHub.ResolvedStateNamespace()).Run(ctx)
 			}
 
 			// Start all modules
@@ -189,10 +189,7 @@ func registerModules(c *v1alpha1.CloudCoreConfig, objectSyncFactory edgeinformer
 }
 
 func cloudStateNamespace(ns string) string {
-	if ns == "" {
-		return constants.SystemNamespace
-	}
-	return ns
+	return (v1alpha1.CloudHub{StateNamespace: ns}).ResolvedStateNamespace()
 }
 
 func NegotiateTunnelPort(stateNamespace string) (*int, error) {

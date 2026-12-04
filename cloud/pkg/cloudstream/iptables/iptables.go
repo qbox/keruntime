@@ -32,6 +32,7 @@ type Manager struct {
 	cmListerSynced        cache.InformerSynced
 	preTunnelPortRecord   *TunnelPortRecord
 	streamPort            int
+	stateNamespace        string
 }
 
 type TunnelPortRecord struct {
@@ -60,7 +61,11 @@ var (
 	kubeClient *kubernetes.Clientset
 )
 
-func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *Manager {
+func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int, stateNamespaces ...string) *Manager {
+	stateNamespace := constants.SystemNamespace
+	if len(stateNamespaces) != 0 && stateNamespaces[0] != "" {
+		stateNamespace = stateNamespaces[0]
+	}
 	protocol := utiliptables.ProtocolIPv4
 	exec := utilexec.New()
 	iptInterface := utiliptables.New(exec, protocol)
@@ -71,7 +76,8 @@ func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *
 			IPTunnelPort: make(map[string]int),
 			Port:         make(map[int]bool),
 		},
-		streamPort: streamPort,
+		streamPort:     streamPort,
+		stateNamespace: stateNamespace,
 	}
 
 	if kubeClient == nil {
@@ -87,7 +93,7 @@ func NewIptablesManager(config *cloudcoreConfig.KubeAPIConfig, streamPort int) *
 	}
 
 	// informer factory
-	k8sInformerFactory := k8sinformer.NewSharedInformerFactory(kubeClient, 0)
+	k8sInformerFactory := k8sinformer.NewSharedInformerFactoryWithOptions(kubeClient, 0, k8sinformer.WithNamespace(stateNamespace))
 	configMapsInformer := k8sInformerFactory.Core().V1().ConfigMaps()
 
 	// lister
@@ -182,7 +188,7 @@ func (im *Manager) getAddedAndDeletedCloudCoreIPPort() ([]string, []string, erro
 }
 
 func (im *Manager) getLatestTunnelPortRecords() (*TunnelPortRecord, error) {
-	configmap, err := im.cmLister.ConfigMaps(constants.SystemNamespace).Get(modules.TunnelPort)
+	configmap, err := im.cmLister.ConfigMaps(im.stateNamespace).Get(modules.TunnelPort)
 	if err != nil {
 		return nil, errors.New("failed to get tunnelport configmap for iptables manager")
 	}

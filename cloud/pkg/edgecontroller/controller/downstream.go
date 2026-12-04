@@ -191,7 +191,8 @@ func (dc *DownstreamController) syncSecret() {
 				klog.Warningf("object type: %T unsupported", e.Object)
 				continue
 			}
-			if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
+			if hubconfig.Config.IsStateSecret(secret) ||
+				(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
 				if e.Type == watch.Deleted {
 					dc.lc.DeleteSecret(secret.Namespace, secret.Name)
 				}

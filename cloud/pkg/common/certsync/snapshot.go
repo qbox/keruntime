@@ -113,9 +113,13 @@ func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, s
 	if !upsert && p.preserved.AppName != "" && p.preserved.matches(node) {
 		keep, keptRoute = true, p.preserved
 	}
+	// While the source is withheld, keep both the last locally admitted
+	// suffix and a different still-applicable binding from the catalog.
+	// Replicas can legitimately disagree during a concurrent registration.
+	keepBinding := keep && !upsert && p.binding.preserves(p.state) && p.binding.Route.matches(node)
 	var lastDeleted route
 	for _, r := range p.routes {
-		if !r.matches(node) || (keep && r.sameSuffix(keptRoute)) || r.sameSuffix(lastDeleted) {
+		if !r.matches(node) || (keep && r.sameSuffix(keptRoute)) || (keepBinding && r.sameSuffix(p.binding.Route)) || r.sameSuffix(lastDeleted) {
 			continue
 		}
 		// The legacy store keys certificates by full suffix. meta_v2
@@ -175,6 +179,11 @@ func encodeLiveSecret(secret *corev1.Secret) (secretWireBody, error) {
 		if value, ok := secret.Data[key]; ok {
 			live.Data[key] = value
 		}
+	}
+	// Existing AppSD consumers recognize the cert/key aliases. Treat the
+	// pair atomically: never combine one legacy field with an unrelated TLS key.
+	if secret.Type == corev1.SecretTypeTLS && (len(live.Data["cert"]) == 0 || len(live.Data["key"]) == 0) {
+		live.Data["cert"], live.Data["key"] = live.Data[corev1.TLSCertKey], live.Data[corev1.TLSPrivateKeyKey]
 	}
 	data, err := json.Marshal(&live)
 	if err != nil {

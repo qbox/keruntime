@@ -100,21 +100,23 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
+	allErrs := field.ErrorList{}
+	if c.DomainCertificateSyncNamespace == "" &&
+		(len(c.DomainCertificateSyncSourceNamespaces) != 0 || len(c.DomainCertificateSyncNodeKeyPins) != 0) {
+		allErrs = append(allErrs, field.Required(catalogPath, "required when certificate source namespaces or node key pins are configured"))
+	}
 	if !c.Enable {
-		errs := field.ErrorList{}
 		if c.DomainCertificateSyncNamespace != "" {
-			errs = append(errs, field.Forbidden(catalogPath, "requires CloudHub to be enabled"))
+			allErrs = append(allErrs, field.Forbidden(catalogPath, "requires CloudHub to be enabled"))
 		}
 		if c.ObjectSyncNamespace != "" {
-			errs = append(errs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
+			allErrs = append(allErrs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
 		}
 		if c.ObjectSyncOnDemand {
-			errs = append(errs, field.Forbidden(onDemandPath, "requires CloudHub to be enabled"))
+			allErrs = append(allErrs, field.Forbidden(onDemandPath, "requires CloudHub to be enabled"))
 		}
-		return errs
+		return allErrs
 	}
-
-	allErrs := field.ErrorList{}
 	if c.ObjectSyncOnDemand && c.ObjectSyncNamespace == "" {
 		allErrs = append(allErrs, field.Required(objectSyncPath, "on-demand ObjectSync requires an explicit workload namespace"))
 	}
@@ -141,7 +143,8 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 		if len(c.DomainCertificateSyncSourceNamespaces) == 0 {
 			allErrs = append(allErrs, field.Required(sourcesPath, "provide an explicit allowlist of certificate Secret namespaces"))
 		}
-		if c.StateNamespace == namespace {
+		stateNamespace := c.ResolvedStateNamespace()
+		if stateNamespace == namespace {
 			allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from the certificate catalog namespace"))
 		}
 		seen := make(map[string]bool)
@@ -149,7 +152,10 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			for _, reason := range kubevalidation.IsDNS1123Label(source) {
 				allErrs = append(allErrs, field.Invalid(sourcesPath.Index(i), source, reason))
 			}
-			if c.StateNamespace != "" && c.StateNamespace == source && !seen[source] {
+			if source == namespace && !seen[source] {
+				allErrs = append(allErrs, field.Forbidden(sourcesPath.Index(i), "must be separate from the certificate catalog namespace"))
+			}
+			if stateNamespace == source && !seen[source] {
 				allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from certificate source namespaces"))
 			}
 			if seen[source] {

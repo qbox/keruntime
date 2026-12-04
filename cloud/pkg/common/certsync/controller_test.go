@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -893,4 +894,123 @@ func TestCertificateDeliveryRejectsMislabeledPayloadAndFiltersWireData(t *testin
 	if len(wire.Data) != 3 || wire.Data["password"] != nil || len(wire.Annotations) != 0 {
 		t.Fatal("wire payload did not restrict delivery to AppSD keys")
 	}
+}
+
+func TestIncompleteRotationKeepsAdmittedKeyButDoesNotReplayIt(t *testing.T) {
+	ctx := context.Background()
+	secret := certificate("cert", "app", "example.com", "uid", "1")
+	client := fake.NewSimpleClientset(secret)
+	controller, store := testController(client, secret)
+	visit(t, refresh(t, controller), "edge", 0, "update cert/app/example.com")
+
+	broken := secret.DeepCopy()
+	broken.ResourceVersion = "2"
+	delete(broken.Data, corev1.TLSPrivateKeyKey)
+	revise(t, client, store, broken)
+	visit(t, refresh(t, controller), "edge", 0) // Keep existing edge row without propagating old key bytes.
+	restarted, _ := testController(client, broken)
+	visit(t, refresh(t, restarted), "edge", 0)
+
+	// Incomplete contents cannot protect a route after a change of scope.
+	directed := broken.DeepCopy()
+	directed.ResourceVersion = "3"
+	directed.Labels[constants.NodeName] = "other"
+	revise(t, client, store, directed)
+	visit(t, refresh(t, controller), "edge", 0, "delete cert/app/example.com")
+	if err := controller.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStableRefreshSkipsSourceReconciliationButObservesGeneration(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset()
+	controller, _ := testController(kube)
+	if err := controller.refreshObserved(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	// With the same metadata and generation, another refresh cannot reach
+	// the lister. The fake catalog is empty, so its identity is unchanged.
+	controller.indexed = false
+	lister := controller.lister
+	controller.lister = nil
+	if err := controller.refreshObserved(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	controller.lister = lister
+	secret := certificate("new", "app", "domain", "new-uid", "1")
+	if _, err := kube.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.informer.GetStore().Add(secret); err != nil {
+		t.Fatal(err)
+	}
+	atomic.AddUint64(&controller.sourceGeneration, 1)
+	if err := controller.refreshObserved(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	visit(t, controller.Snapshot(), "edge", 0, "update new/app/domain")
+}
+
+func TestWithheldSourceKeepsLocallyAdmittedRouteWhenBindingChanges(t *testing.T) {
+	ctx := context.Background()
+	secret := certificate("cert", "app", "serving.example", "uid", "1")
+	client := fake.NewSimpleClientset(secret)
+	controller, store := testController(client, secret)
+	visit(t, refresh(t, controller), "edge", 0, "update cert/app/serving.example")
+
+	// A different durable binding can only reference an already registered
+	// route. It must not override the locally known suffix while withheld.
+	maps := client.CoreV1().ConfigMaps(testCatalogNamespace)
+	current, err := readCatalog(ctx, maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := stateOf(secret).route
+	replacement.Domain = "different.example"
+	if _, err := current.register(ctx, maps, []route{replacement}, current.quota(0)); err != nil {
+		t.Fatal(err)
+	}
+	current, err = readCatalog(ctx, maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := current.bindings.update(ctx, maps, []binding{{Route: replacement, UID: secret.UID}}); err != nil {
+		t.Fatal(err)
+	}
+
+	broken := secret.DeepCopy()
+	broken.ResourceVersion = "2"
+	delete(broken.Data, corev1.TLSPrivateKeyKey)
+	revise(t, client, store, broken)
+	visit(t, refresh(t, controller), "edge", 0)
+	visit(t, refresh(t, controller), "edge", 0) // A subsequent refresh still protects the same suffix.
+}
+
+func TestRouteQuotaIgnoresHistoryOutsideAllowlist(t *testing.T) {
+	ctx := context.Background()
+	template := route{Namespace: "retired", Name: "cert", AppName: "app", Domain: "first"}
+	var next route
+	for i := 0; ; i++ {
+		next = template
+		next.Domain = fmt.Sprintf("history-%d", i)
+		if next.bucket() == template.bucket() {
+			break
+		}
+	}
+	kube := fake.NewSimpleClientset()
+	maps := kube.CoreV1().ConfigMaps(testCatalogNamespace)
+	initial, err := readCatalog(ctx, maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initial.register(ctx, maps, []route{template, next}, initial.quota(0)); err != nil {
+		t.Fatal(err)
+	}
+	secret := certificate("live", "app", "current", "uid", "1")
+	if _, err := kube.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	controller, _ := testControllerWithOptions(kube, []Option{WithRouteLimit(32), WithSourceNamespaces([]string{secret.Namespace})}, secret)
+	visit(t, refresh(t, controller), "edge", 0, "update live/app/current")
 }
