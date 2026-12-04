@@ -125,6 +125,11 @@ wait_for_kubeedge_join_token() {
   return 1
 }
 
+# Copy the single generated YAML document, ignoring startup logs before it.
+extract_default_config() {
+  awk '/^apiVersion: / {found=1} found {print} END {if (!found) exit 1}'
+}
+
 wait_for_kubeedge_node_ready() {
   local node="$1" pid="${2:-}" status attempt
   for attempt in {1..60}; do

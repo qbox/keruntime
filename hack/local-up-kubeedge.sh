@@ -118,10 +118,18 @@ function build_edgecore {
   make -C "${KUBEEDGE_ROOT}" WHAT="edgecore"
 }
 
+# Some vendored packages log to stdout during initialization. A leading JSON
+# log record is itself YAML, so the decoder may silently ignore the real
+# configuration document and start with defaults instead.
+function write_default_config {
+  local binary="$1" output="$2"
+  (set -o pipefail; "$binary" --defaultconfig | extract_default_config > "$output")
+}
+
 function start_cloudcore {
   CLOUD_CONFIGFILE=${KUBEEDGE_ROOT}/_output/local/bin/cloudcore.yaml
   CLOUD_BIN=${KUBEEDGE_ROOT}/_output/local/bin/cloudcore
-  ${CLOUD_BIN} --defaultconfig >  ${CLOUD_CONFIGFILE}
+  write_default_config "$CLOUD_BIN" "$CLOUD_CONFIGFILE"
   sed -i '/cloudStream:/{n;s/false/true/;}' ${CLOUD_CONFIGFILE}
   if [[ "${PROTOCOL}" = "QUIC" ]]; then
     sed -i '/quic:/{n;N;s/false/true/;}' ${CLOUD_CONFIGFILE}
@@ -153,7 +161,7 @@ function start_cloudcore {
 function start_edgecore {
   EDGE_CONFIGFILE=${KUBEEDGE_ROOT}/_output/local/bin/edgecore.yaml
   EDGE_BIN=${KUBEEDGE_ROOT}/_output/local/bin/edgecore
-  ${EDGE_BIN} --defaultconfig >  ${EDGE_CONFIGFILE}
+  write_default_config "$EDGE_BIN" "$EDGE_CONFIGFILE"
 
   sed -i '/edgeStream:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
   sed -i '/metaServer:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
@@ -193,7 +201,7 @@ function start_edgecore {
       -e "s|mqttMode: .*|mqttMode: 0|g" \
       -e '/serviceBus:/{n;s/false/true/;}' ${EDGE_CONFIGFILE}
 
-  sed -i -e "s|/tmp/etc/resolv|/etc/resolv|g" ${EDGE_CONFIGFILE}
+  sed -i -e "s|/tmp/etc/resolv|/etc/resolv|g" "${EDGE_CONFIGFILE}"
 
   EDGECORE_LOG=${LOG_DIR}/edgecore.log
 
@@ -320,6 +328,16 @@ if [[ "${ENABLE_DAEMON}" = false ]]; then
 else
     if ! wait_for_kubeedge_node_ready edge-node "$EDGECORE_PID"; then
         echo "See $EDGECORE_LOG and $CLOUDCORE_LOG" >&2
+        cleanup
+        exit 1
+    fi
+    expected_protocol=Websocket
+    if [[ "$PROTOCOL" == QUIC ]]; then
+        expected_protocol=Quic
+    fi
+    if ! grep -Fq "$expected_protocol connect to cloud access successful" "$EDGECORE_LOG"; then
+        echo "EdgeCore became Ready without using $PROTOCOL; see $EDGECORE_LOG" >&2
+        cleanup
         exit 1
     fi
     rm -f "$EDGE_BOOTSTRAP_FILE"
