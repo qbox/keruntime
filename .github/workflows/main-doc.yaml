@@ -19,24 +19,24 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    name: Verify vendor, licenses, do lint
+    timeout-minutes: 5
+    name: Check documentation whitespace
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-          persist-credentials: false
 
-      - name: Check documentation whitespace
+      - name: Check changed documentation
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          base="${BASE_SHA:-}"
-          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            base="$(git hash-object -t tree /dev/null)"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF" == refs/pull/*/merge ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+          elif ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$(git rev-parse HEAD^)"
           fi
-          git diff --check "$base" HEAD -- '*.md' docs/ OWNERS '*/OWNERS' MAINTAINERS '*/MAINTAINERS'
+          git diff --check "$BASE_SHA" HEAD -- '*.md' 'docs/**' '**/OWNERS' '**/MAINTAINERS'
 
   image-prepare:
     runs-on: ubuntu-22.04

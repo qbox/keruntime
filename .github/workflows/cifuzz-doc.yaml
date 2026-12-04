@@ -1,9 +1,8 @@
 name: CIFuzz
-on: 
+on:
   push:
     branches:
       - master
-    tags:
     paths:
       - '**.md'
       - 'docs/**'

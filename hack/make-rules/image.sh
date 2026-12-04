@@ -39,7 +39,7 @@ ALL_IMAGES_AND_TARGETS=(
 )
 
 GO_LDFLAGS="$(${KUBEEDGE_ROOT}/hack/make-rules/version.sh)"
-IMAGE_TAG=$(git describe --tags)
+IMAGE_TAG="${KUBEEDGE_IMAGE_TAG:-$(git describe --tags)}"
 
 
 function get_imagename_by_target() {

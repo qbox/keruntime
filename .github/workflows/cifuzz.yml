@@ -18,7 +18,24 @@ jobs:
   Fuzzing:
     runs-on: ubuntu-22.04
     steps:
+    # The upstream OSS-Fuzz Dockerfile runs go mod tidy and cannot read
+    # private dependencies of the fork. Test the fork's vendored code with
+    # native Go fuzzers, while leaving the upstream OSS-Fuzz job intact.
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      if: github.repository != 'kubeedge/kubeedge'
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      if: github.repository != 'kubeedge/kubeedge'
+      with:
+        go-version: '1.26.5'
+    - name: Fuzz vendored CloudCore code
+      if: github.repository != 'kubeedge/kubeedge'
+      run: |
+        go test -mod=vendor ./cloud/pkg/common/certsync -run '^$' -fuzz '^FuzzCatalogShard$' -fuzztime 20s -parallel 2
+        go test -mod=vendor ./pkg/metaserver -run '^$' -fuzz '^FuzzParseKey$' -fuzztime 20s -parallel 2
     - name: Build Fuzzers
+      if: github.repository == 'kubeedge/kubeedge'
       id: build
       uses: google/oss-fuzz/infra/cifuzz/actions/build_fuzzers@master
       with:
@@ -26,6 +43,7 @@ jobs:
         dry-run: false
         language: go
     - name: Run Fuzzers
+      if: github.repository == 'kubeedge/kubeedge'
       uses: google/oss-fuzz/infra/cifuzz/actions/run_fuzzers@master
       with:
         oss-fuzz-project-name: 'kubeedge'
@@ -33,7 +51,7 @@ jobs:
         dry-run: false
         language: go
     - name: Upload Crash
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       if: failure() && steps.build.outcome == 'success'
       with:
         name: artifacts
