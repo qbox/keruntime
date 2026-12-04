@@ -319,8 +319,9 @@ read from `kubeedge`.
 
 ### Experimental on-demand checkpoint canary
 
-Set the following fields in the existing CloudCore config file. Do not set
-`modules.cloudHub.objectSyncNamespace`. The bundled Helm chart does not expose
+Set the following fields in a dedicated CloudCore config file. The explicit
+`modules.cloudHub.objectSyncNamespace` confines namespaced reliable delivery
+and checkpoint point requests. The bundled Helm chart does not expose
 on-demand mode or the SyncController switch as chart values. Use a dedicated
 CloudCore YAML for this manual canary.
 
@@ -328,6 +329,7 @@ CloudCore YAML for this manual canary.
 modules:
   cloudHub:
     objectSyncOnDemand: true
+    objectSyncNamespace: canary-workloads
   syncController:
     enable: false
   dynamicController:
@@ -341,23 +343,35 @@ existing behavior.
 
 The owning session performs lookups off the shared dispatcher. Each replica
 shares a 50 operations/s budget, a burst of 10, at most eight concurrent API
-calls and a bounded 4,096-entry short-lived cache. The local admission timeout
+calls, at most 1,024 active lookup entries and a 4,096-entry short-lived
+cache. The point lookup and preparation run **before** the wire send, so
+checkpoint API latency is part of delivery latency. The local admission timeout
 and HTTP timeout are independent (two seconds each), subject to the enclosing
 operation deadline. Cache entries and in-flight reads of unrelated keys are
 not invalidated by another key's writes. A new checkpoint requires a definite
 object-level NotFound. In the normal first-send path it takes a GET, CREATE and
 UpdateStatus to prepare. The initial status uses the create response's UID
 and metadata version. An ACK can advance only the prepared UID, using a
-fresh metadata version for optimistic concurrency. Delete cleanup uses the
-UID and version observed before delivery. A missing checkpoint completes
-cleanup and a conflicting version is preserved.
+prepared metadata version for optimistic concurrency. On conflict it reads
+the current record and checks UID and confirmed version before retrying.
+Deletes initially use the UID and version observed before delivery. On
+conflict, a fresh GET can retry with new preconditions only if the
+checkpoint UID still matches. A missing or replaced checkpoint ends cleanup
+without deleting a replacement.
 
-The ACK worker on that node pauses while persisting its current ACK. It stops
-on any permanent error or after at most three attempts within ten seconds,
-logs and counts the failure, then resumes the queue without resending the
-acknowledged wire message. Missing checkpoint metadata or a permanent or
-exhausted preparation failure can still allow normal wire delivery and ACK,
-but without persisting a checkpoint. A delete without a source UID is
+On-demand checkpoints use an `od-` key with an unambiguous hash of the node
+name and source UID. They do not reuse older experimental or legacy
+checkpoints. Plan for one replay of live resources on migration. Do not
+bulk-delete either set of records as part of enabling this mode.
+
+Each session has a separate FIFO for persistence, bounded to 32 pending ACKs,
+so persistence does not block later wire sends. It makes at most three attempts
+within ten seconds after dequeuing an ACK. Full queues, permanent failures and
+exhausted attempts are counted and logged. Acknowledged messages are not
+resent. Preparation has an independent error budget and a 30-second retry
+window with jitter. Local admission pressure defers a message without
+consuming its HTTP error budget. Missing metadata or permanent or exhausted
+preparation may still allow wire delivery and ACK without a checkpoint. A delete without a source UID is
 rejected. Orphan Pod deletes generated from edge status carry the reported old
 Pod UID, not the UID of a same-named replacement.
 
@@ -367,18 +381,29 @@ Watch these CloudHub metrics for the canary:
 - `KeRuntime_CloudHub_objectsync_collection_blocked_total` counts rejected
   collection requests. Investigate any increase from startup.
 - `KeRuntime_CloudHub_objectsync_point_requests_total` separates local
-  `queue_timeout` before HTTP from request `timeout`, server throttling and
-  other outcomes. Check saturation and workload latency before changing rates
+  `queue_timeout` (local concurrency or token budget) and `lookup_capacity`
+  (1,024 reads already outstanding) from request `timeout`, server
+  throttling and other outcomes. Check saturation and workload latency before changing rates
   or cache size; the current limits have not been validated under mass reconnect.
+- `KeRuntime_CloudHub_objectsync_api_permission_degraded` is set per operation
+  on 401/403 and clears after that operation succeeds. Check RBAC including
+  the checkpoint `status` subresource when it remains set.
 - `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
   sends, rejected UID-less deletes and abandoned ACK persistence. These are
   degraded or failed operations, not evidence of reconciliation.
 
-This change does **not** implement a durable reconciliation queue. An offline
-Pod deletion without a later status report can still be missed. A session
-replacement can lose an in-memory pending ACK. Do not use this mode to expand
-production traffic before ordinary offline delete and cross-replica recovery
-have a verified replacement.
+On-demand mode has **no offline reconciliation**. Session replacement can
+lose pending ACKs. Neither waiting nor restarting in this mode recovers
+abandoned ACKs or guarantees delivery of an offline Pod deletion.
+Do not expand production traffic before testing offline deletion,
+cross-replica recovery and concurrent reconnect load.
+
+To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
+together and restart CloudCore. Keep `objectSyncNamespace` only if returning
+to the single-namespace informer mode. The informer and SyncController
+resume collection reads and the associated cold-start cost. Check for
+missed deletes using the legacy inventory and actual edge state. Legacy
+reconciliation does not use the on-demand hashed checkpoints.
 
 ## CI gates
 

@@ -65,7 +65,8 @@ func InitKubeEdgeClientWithCheckpointPolicy(config *cloudcoreConfig.KubeAPIConfi
 		kubeConfig.Burst = int(config.Burst)
 		if onDemand {
 			kubeConfig.Wrap(objectSyncPointTransport)
-		} else if objectSyncNamespace != "" {
+		}
+		if objectSyncNamespace != "" {
 			kubeConfig.Wrap(objectSyncScopeTransport(objectSyncNamespace))
 		}
 

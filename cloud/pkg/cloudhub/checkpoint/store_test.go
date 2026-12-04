@@ -430,3 +430,82 @@ func TestLookupInvalidationIsPerKeyAndDoesNotReturnStaleSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestOnDemandCheckpointNamesSeparateCollidingLegacyTuples(t *testing.T) {
+	if Name("edge", "zone1.example.u") == Name("edge.zone1.example", "u") {
+		t.Fatal("ambiguous checkpoint identity")
+	}
+}
+
+func TestScopedStoreRejectsBeforeCallingAPI(t *testing.T) {
+	s, d := testStore(t)
+	s.namespace = "canary"
+	k := Key{Namespace: "default", Name: "other-checkpoint"}
+	if _, err := s.Lookup(context.Background(), k); !Permanent(err) {
+		t.Fatalf("out-of-scope lookup: %v", err)
+	}
+	if err := s.Remove(context.Background(), k, Record{UID: "uid"}); !Permanent(err) {
+		t.Fatalf("out-of-scope remove: %v", err)
+	}
+	if err := s.Acknowledge(context.Background(), k, "uid", "7"); !Permanent(err) {
+		t.Fatalf("out-of-scope ACK: %v", err)
+	}
+	if len(d.Actions()) != 0 {
+		t.Fatal("out-of-scope checkpoint reached API")
+	}
+}
+
+func TestPreparedACKUsesCASWithoutAnotherGET(t *testing.T) {
+	s, d := testStore(t, fakeRecord("42"))
+	record, err := s.Prepare(context.Background(), testRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ClearActions()
+	if err := s.AcknowledgePrepared(context.Background(), testKey, record, "43"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Lookup(context.Background(), testKey)
+	actions := d.Actions()
+	if err != nil || got.Confirmed != "43" || len(actions) != 1 || actions[0].GetVerb() != "update" || actions[0].GetSubresource() != "status" {
+		t.Fatalf("prepared ACK should update status via CAS and reuse its result; got %v, %v, %v", got.Confirmed, actions, err)
+	}
+}
+
+func TestDeleteRetriesConflictForSameIncarnation(t *testing.T) {
+	var deletes int32
+	gr := schema.GroupResource{Group: "reliablesyncs.kubeedge.io", Resource: "objectsyncs"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			current := fakeRecord("44")
+			current.SetResourceVersion("2")
+			_ = json.NewEncoder(w).Encode(current)
+		case http.MethodDelete:
+			var opt metav1.DeleteOptions
+			n := atomic.AddInt32(&deletes, 1)
+			if err := json.NewDecoder(r.Body).Decode(&opt); err != nil || opt.Preconditions == nil ||
+				opt.Preconditions.UID == nil || *opt.Preconditions.UID != "checkpoint-a" ||
+				opt.Preconditions.ResourceVersion == nil || *opt.Preconditions.ResourceVersion != fmt.Sprint(n) {
+				t.Errorf("DELETE %d had invalid preconditions: %+v, %v", n, opt.Preconditions, err)
+			}
+			if n == 1 {
+				status := apierrors.NewConflict(gr, testKey.Name, fmt.Errorf("status advanced")).ErrStatus
+				status.APIVersion, status.Kind = "v1", "Status"
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(status)
+			} else {
+				_ = json.NewEncoder(w).Encode(metav1.Status{Status: metav1.StatusSuccess})
+			}
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	s := New(context.Background(), dynamic.NewForConfigOrDie(&rest.Config{Host: srv.URL}))
+	if err := s.Remove(context.Background(), testKey, Record{UID: "checkpoint-a", ResourceVersion: "1", Confirmed: "43"}); err != nil || atomic.LoadInt32(&deletes) != 2 {
+		t.Fatalf("conditional cleanup should retry once: deletes=%d, err=%v", atomic.LoadInt32(&deletes), err)
+	}
+}

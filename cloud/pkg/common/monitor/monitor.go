@@ -53,6 +53,10 @@ var (
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_delivery_events_total",
 		Help: "On-demand reliable messages sent without checkpoint, rejected without source identity, or ACK persistence abandoned.",
 	}, []string{"result"})
+	ObjectSyncAPIPermissionDegraded = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_api_permission_degraded",
+		Help: "1 when the latest explicit permission result for the on-demand checkpoint operation was unauthorized or forbidden, 0 after a successful call.",
+	}, []string{"operation"})
 	ObjectSyncOnDemand = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_on_demand",
 		Help: "1 when on-demand checkpoints are enabled; this mode has no offline reconciliation.",
@@ -86,7 +90,7 @@ func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
 			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
-			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncOnDemand,
+			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncOnDemand, ObjectSyncAPIPermissionDegraded,
 		)
 	})
 }
@@ -114,6 +118,7 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(ObjectSyncPointRequests).
 			Collector(ObjectSyncDeliveryEvents).
 			Collector(ObjectSyncOnDemand).
+			Collector(ObjectSyncAPIPermissionDegraded).
 			Grouping("instance", mikunode.GetNodeId()).
 			Add()
 		if err != nil {

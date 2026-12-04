@@ -102,7 +102,8 @@ type NodeSession struct {
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
 	checkpointStore   *checkpoint.Store
-	pendingCheckpoint *onDemandAck
+	checkpointACKs    chan onDemandAck
+	checkpointRetries map[string]preparationRetry
 }
 
 func NewNodeSession(
@@ -165,6 +166,9 @@ func (ns *NodeSession) Start() {
 
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
+	if ns.checkpointStore != nil {
+		go ns.persistCheckpointACKs()
+	}
 	go ns.SendNoAckMessage()
 	if ns.certificateSync != nil {
 		go ns.syncCertificates()
@@ -334,9 +338,6 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 }
 
 func (ns *NodeSession) syncAckMessage() (bool, error) {
-	if ns.pendingCheckpoint != nil {
-		return ns.commitPendingCheckpoint()
-	}
 	key, quit := ns.nodeMessagePool.AckMessageQueue.Get()
 	if quit {
 		ns.SetTerminateErr(QueueShutdownErr)
@@ -356,8 +357,11 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 
 	if ns.checkpointStore != nil {
 		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
-		if err == errCheckpointRequeued {
+		if errors.Is(err, errCheckpointRequeued) {
 			return false, nil
+		}
+		if err == nil && msg.GetOperation() == beehivemodel.DeleteOperation {
+			ns.nodeMessagePool.DropAckMessageIfCurrent(key.(string), msg)
 		}
 	} else {
 		err = ns.sendMessageWithRetry(copyMsg, msg)

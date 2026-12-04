@@ -173,6 +173,7 @@ type CloudHub struct {
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
 	// ObjectSyncNamespace limits namespaced reliable delivery and reconciliation to one namespace.
+	// It is required with ObjectSyncOnDemand, where it scopes point requests without starting a checkpoint informer.
 	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
 	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded

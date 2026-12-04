@@ -66,6 +66,7 @@ import (
 	common "github.com/kubeedge/kubeedge/common/constants"
 	commonconstants "github.com/kubeedge/kubeedge/common/constants"
 	edgeapi "github.com/kubeedge/kubeedge/common/types"
+	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	rulesv1 "github.com/kubeedge/kubeedge/pkg/apis/rules/v1"
 	crdClientset "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
@@ -467,6 +468,9 @@ func (uc *UpstreamController) podStatusResponse(msg model.Message, content inter
 func orphanPodDelete(statusMsg model.Message, namespace string, status edgeapi.PodStatusRequest) (*model.Message, error) {
 	if status.UID == "" {
 		return nil, fmt.Errorf("pod status has no UID")
+	}
+	if namespace == "" || namespace == v2.NullNamespace {
+		return nil, fmt.Errorf("pod status lacks a workload namespace")
 	}
 	nodeID, err := messagelayer.GetNodeID(statusMsg)
 	if err != nil {

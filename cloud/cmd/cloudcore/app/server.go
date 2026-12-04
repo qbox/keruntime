@@ -120,7 +120,7 @@ kubernetes controller which manages devices so that the device metadata/status d
 
 			crdFactory := gis.GetKubeEdgeInformerFactory()
 			objectSyncFactory := crdFactory
-			if namespace := config.Modules.CloudHub.ObjectSyncNamespace; namespace != "" {
+			if namespace := config.Modules.CloudHub.ObjectSyncNamespace; namespace != "" && !config.Modules.CloudHub.ObjectSyncOnDemand {
 				objectSyncFactory = edgeinformers.NewSharedInformerFactoryWithOptions(client.GetCRDClient(), 0, edgeinformers.WithNamespace(namespace))
 			}
 			registerModules(config, objectSyncFactory)

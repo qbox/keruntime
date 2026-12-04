@@ -51,7 +51,7 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with domain certificate sync: its edge-facing Kubernetes API can bypass managed Secret delivery restrictions"))
 	}
-	if c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
+	if !c.Modules.CloudHub.ObjectSyncOnDemand && c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with namespaced ObjectSync"))
 	}
@@ -115,8 +115,8 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	}
 
 	allErrs := field.ErrorList{}
-	if c.ObjectSyncOnDemand && c.ObjectSyncNamespace != "" {
-		allErrs = append(allErrs, field.Forbidden(objectSyncPath, "must be unset with on-demand ObjectSync"))
+	if c.ObjectSyncOnDemand && c.ObjectSyncNamespace == "" {
+		allErrs = append(allErrs, field.Required(objectSyncPath, "on-demand ObjectSync requires an explicit workload namespace"))
 	}
 	if namespace := c.ObjectSyncNamespace; namespace != "" {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {

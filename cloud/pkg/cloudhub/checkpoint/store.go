@@ -3,9 +3,12 @@ package checkpoint
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +42,19 @@ type Key struct {
 	Name      string
 }
 
+// Name separates node and object identities without relying on UID format.
+func Name(node, uid string) string {
+	input := fmt.Sprintf("%d:%s%s", len(node), node, uid)
+	digest := sha256.Sum256([]byte(input))
+	return "od-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:]))
+}
+
+// IsOnDemandName keeps the disjoint, dot-free key format out of legacy
+// reconciliation. Legacy keys always separate the node and UID with a dot.
+func IsOnDemandName(name string) bool {
+	return strings.HasPrefix(name, "od-") && len(name) == 55 && !strings.Contains(name, ".")
+}
+
 type Reference struct {
 	Key
 	APIVersion, Kind, ObjectName string
@@ -50,6 +66,7 @@ type Record struct {
 	UID             types.UID
 	ResourceVersion string
 	Confirmed       string
+	object          *unstructured.Unstructured // immutable snapshot carrying the CAS version
 }
 
 type cacheItem struct {
@@ -77,6 +94,9 @@ func Permanent(err error) bool {
 		apierrors.IsMethodNotSupported(err) || apierrors.IsUnsupportedMediaType(err)
 }
 
+// AdmissionLimited distinguishes local capacity from failed HTTP operations.
+func AdmissionLimited(err error) bool { return errors.Is(err, errAdmission) }
+
 func missingCheckpoint(err error, k Key) bool {
 	var status apierrors.APIStatus
 	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
@@ -101,6 +121,7 @@ type Store struct {
 	limit     *rate.Limiter
 	admission time.Duration
 	request   time.Duration
+	namespace string
 
 	mu            sync.Mutex
 	lookups       map[Key]*lookup
@@ -112,13 +133,24 @@ type Store struct {
 	capacity      int
 }
 
-func New(ctx context.Context, client dynamic.Interface) *Store {
+func New(ctx context.Context, client dynamic.Interface, namespaces ...string) *Store {
+	namespace := ""
+	if len(namespaces) != 0 {
+		namespace = namespaces[0]
+	}
 	return &Store{
-		root: ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
+		namespace: namespace,
+		root:      ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
 		admission: admissionTimeout, request: requestTimeout,
 		order: list.New(), entries: make(map[Key]*list.Element), lookups: make(map[Key]*lookup),
 		ttl: positiveTTL, missingTTL: negativeTTL, capacity: cacheCapacity,
 	}
+}
+
+// Allows restricts namespaced checkpoints. Cluster-scoped checkpoints retain
+// their existing cluster scope.
+func (s *Store) Allows(k Key) bool {
+	return k.Namespace == "" || s.namespace == "" || k.Namespace == s.namespace
 }
 
 func (s *Store) resource(k Key) dynamic.ResourceInterface {
@@ -132,10 +164,17 @@ func (s *Store) resource(k Key) dynamic.ResourceInterface {
 func (s *Store) api(ctx context.Context, op string, fn func(context.Context) error) (err error) {
 	defer func() {
 		outcome := "ok"
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			monitor.ObjectSyncAPIPermissionDegraded.WithLabelValues(op).Set(1)
+		} else if err == nil {
+			monitor.ObjectSyncAPIPermissionDegraded.WithLabelValues(op).Set(0)
+		}
 		switch {
 		case err == nil:
 		case errors.Is(err, errAdmission):
 			outcome = "queue_timeout"
+		case apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err):
+			outcome = "permission_denied"
 		case apierrors.IsNotFound(err):
 			outcome = "not_found"
 		case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err):
@@ -229,7 +268,7 @@ func readRecord(o *unstructured.Unstructured) (Record, error) {
 	if o.GetUID() == "" || o.GetResourceVersion() == "" {
 		return Record{}, fmt.Errorf("%w: response omitted identity or resourceVersion", errInvalidRecord)
 	}
-	return Record{UID: o.GetUID(), ResourceVersion: o.GetResourceVersion(), Confirmed: rv}, nil
+	return Record{UID: o.GetUID(), ResourceVersion: o.GetResourceVersion(), Confirmed: rv, object: o}, nil
 }
 
 func (s *Store) get(ctx context.Context, k Key) (o *unstructured.Unstructured, err error) {
@@ -244,6 +283,9 @@ func (s *Store) get(ctx context.Context, k Key) (o *unstructured.Unstructured, e
 // Lookup coalesces point reads. Cancellation does not cancel another waiter,
 // but invalidation makes waiters retry rather than consume a stale result.
 func (s *Store) Lookup(ctx context.Context, k Key) (Record, error) {
+	if !s.Allows(k) {
+		return Record{}, fmt.Errorf("%w: checkpoint namespace outside canary scope", errInvalidRecord)
+	}
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		if v, ok := s.cachedLocked(k); ok {
@@ -254,7 +296,7 @@ func (s *Store) Lookup(ctx context.Context, k Key) (Record, error) {
 		if f == nil {
 			if s.activeLookups >= maxPendingLookups {
 				s.mu.Unlock()
-				monitor.ObjectSyncPointRequests.WithLabelValues("get", "queue_timeout").Inc()
+				monitor.ObjectSyncPointRequests.WithLabelValues("get", "lookup_capacity").Inc()
 				return Record{}, errAdmission
 			}
 			f = &lookup{done: make(chan struct{})}
@@ -359,6 +401,7 @@ func (s *Store) Prepare(ctx context.Context, ref Reference) (Record, error) {
 }
 
 func (s *Store) updateStatus(ctx context.Context, k Key, o *unstructured.Unstructured, rv string) (Record, error) {
+	o = o.DeepCopy() // Prepared and cached objects may be shared with other sessions.
 	if err := unstructured.SetNestedField(o.Object, rv, "status", "objectResourceVersion"); err != nil {
 		return Record{}, fmt.Errorf("%w: %v", errInvalidRecord, err)
 	}
@@ -368,39 +411,68 @@ func (s *Store) updateStatus(ctx context.Context, k Key, o *unstructured.Unstruc
 		updated, e = s.resource(k).UpdateStatus(c, o, metav1.UpdateOptions{})
 		return e
 	})
-	s.invalidate(k)
 	if err != nil {
+		s.invalidate(k)
 		return Record{}, err
 	}
-	return readRecord(updated)
+	record, err := readRecord(updated)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.lookups, k)
+	if err == nil {
+		// Reject an older successful response that arrived after a later
+		// ACK for the same incarnation.
+		old, cached := s.cachedLocked(k)
+		oldVersion, _ := ParseVersion(old.Confirmed)
+		currentVersion, _ := ParseVersion(record.Confirmed)
+		if !cached || old.UID != record.UID || oldVersion <= currentVersion {
+			s.rememberLocked(k, record)
+		}
+	} else if e := s.entries[k]; e != nil {
+		s.removeCache(e)
+	}
+	return record, err
 }
 
 // Acknowledge advances only the checkpoint incarnation that was prepared for
 // this send. In particular an ACK can never recreate a removed checkpoint.
 func (s *Store) Acknowledge(ctx context.Context, k Key, id types.UID, rv string) error {
+	return s.AcknowledgePrepared(ctx, k, Record{UID: id}, rv)
+}
+
+// AcknowledgePrepared tries the prepared CAS version first and reads only
+// when it wasn't available or when another writer changed the record.
+func (s *Store) AcknowledgePrepared(ctx context.Context, k Key, prepared Record, rv string) error {
+	if !s.Allows(k) {
+		return fmt.Errorf("%w: checkpoint namespace outside canary scope", errInvalidRecord)
+	}
 	version, err := ParseVersion(rv)
 	if err != nil {
 		return fmt.Errorf("%w: nonnumeric ACK version", errInvalidRecord)
 	}
+	record := prepared
 	for i := 0; i < maxConflicts; i++ {
-		o, err := s.get(ctx, k)
-		if missingCheckpoint(err, k) {
-			s.invalidate(k)
+		if record.object == nil {
+			o, err := s.get(ctx, k)
+			if missingCheckpoint(err, k) {
+				s.invalidate(k)
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			record, err = readRecord(o)
+			if err != nil {
+				return err
+			}
+		}
+		confirmed, _ := ParseVersion(record.Confirmed)
+		if record.UID != prepared.UID || (record.Confirmed != "" && confirmed >= version) {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		v, err := readRecord(o)
-		if err != nil {
-			return err
-		}
-		confirmed, _ := ParseVersion(v.Confirmed) // validated by readRecord when present
-		if v.UID != id || (v.Confirmed != "" && confirmed >= version) {
-			return nil
-		}
-		_, err = s.updateStatus(ctx, k, o, rv)
+		_, err = s.updateStatus(ctx, k, record.object, rv)
 		if apierrors.IsConflict(err) {
+			record = Record{}
 			continue
 		}
 		if missingCheckpoint(err, k) {
@@ -411,18 +483,43 @@ func (s *Store) Acknowledge(ctx context.Context, k Key, id types.UID, rv string)
 	return fmt.Errorf("checkpoint status update conflicted")
 }
 
-// Remove completes cleanup only for the exact checkpoint observed before the
-// delete was sent. A subsequent write wins over delayed cleanup.
+// Remove completes cleanup for the checkpoint incarnation observed before the
+// delete was sent. A replacement checkpoint always wins over delayed cleanup.
 func (s *Store) Remove(ctx context.Context, k Key, v Record) error {
+	if !s.Allows(k) {
+		return fmt.Errorf("%w: checkpoint namespace outside canary scope", errInvalidRecord)
+	}
 	if v.UID == "" {
 		return nil
 	}
-	err := s.api(ctx, "delete", func(c context.Context) error {
-		return s.resource(k).Delete(c, k.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &v.UID, ResourceVersion: &v.ResourceVersion}})
-	})
-	s.invalidate(k)
-	if missingCheckpoint(err, k) || apierrors.IsConflict(err) {
-		return nil
+	for i := 0; i < maxConflicts; i++ {
+		err := s.api(ctx, "delete", func(c context.Context) error {
+			return s.resource(k).Delete(c, k.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &v.UID, ResourceVersion: &v.ResourceVersion}})
+		})
+		s.invalidate(k)
+		if missingCheckpoint(err, k) {
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		o, err := s.get(ctx, k)
+		if missingCheckpoint(err, k) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		current, err := readRecord(o)
+		if err != nil {
+			return err
+		}
+		if current.UID != v.UID {
+			return nil // A replacement is not the delete's checkpoint.
+		}
+		// A status update can advance the metadata version without changing
+		// the checkpoint identity. Retry DELETE with fresh preconditions.
+		v = current
 	}
-	return err
+	return fmt.Errorf("checkpoint delete conflicted")
 }

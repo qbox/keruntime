@@ -96,11 +96,11 @@ type messageDispatcher struct {
 
 // NewOnDemandMessageDispatcher leaves reliable point requests to the owning
 // session's ACK worker, not the shared downstream dispatch loop.
-func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager, store *checkpoint.Store) MessageDispatcher {
-	if store == nil {
-		panic("on-demand dispatcher requires a checkpoint store")
+func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager, store *checkpoint.Store, namespace string) MessageDispatcher {
+	if store == nil || namespace == "" {
+		panic("on-demand dispatcher requires a checkpoint store and namespace")
 	}
-	return &messageDispatcher{SessionManager: sm, checkpointStore: store}
+	return &messageDispatcher{SessionManager: sm, checkpointStore: store, objectSyncNamespace: namespace}
 }
 
 func (md *messageDispatcher) CheckpointStore() *checkpoint.Store {
@@ -248,6 +248,8 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, nodeMessagePool *c
 		return
 	}
 
+	unlock := nodeMessagePool.LockAckMessages()
+	defer unlock()
 	shouldEnqueue := false
 	defer func() {
 		if shouldEnqueue {

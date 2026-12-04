@@ -90,6 +90,20 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 	}
 }
 
+func TestOnDemandRequiresExplicitNamespace(t *testing.T) {
+	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	hub.ObjectSyncOnDemand = true
+	errs := ValidateModuleCloudHub(*hub)
+	if len(errs) != 1 || errs[0].Field != "modules.cloudHub.objectSyncNamespace" {
+		t.Fatalf("unscoped on-demand config should fail: %v", errs)
+	}
+	hub.ObjectSyncNamespace = "canary"
+	if errs := ValidateModuleCloudHub(*hub); len(errs) != 0 {
+		t.Fatalf("scoped on-demand config should be accepted: %v", errs)
+	}
+}
+
 func TestDomainCertificateSyncExcludesDynamicController(t *testing.T) {
 	for _, tc := range []struct {
 		certificates, dynamic, blocked bool
