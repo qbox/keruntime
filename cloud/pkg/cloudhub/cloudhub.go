@@ -47,11 +47,10 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 
 	var messageDispatcher dispatcher.MessageDispatcher
 	var checkpointSynced []cache.InformerSynced
-	var pointLookup *checkpoint.Store
 	monitor.ObjectSyncOnDemand.Set(0)
 	if modules.CloudHub.ObjectSyncOnDemand {
-		pointLookup = checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient())
-		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager)
+		pointLookup := checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient())
+		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager, pointLookup)
 		monitor.ObjectSyncOnDemand.Set(1)
 	} else {
 		crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
@@ -104,7 +103,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection, pointLookup)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, access, enqueueNodeConnection)
 
 	ch := &cloudHub{
 		enable:               modules.CloudHub.Enable,

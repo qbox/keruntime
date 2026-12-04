@@ -163,7 +163,9 @@ func TestDeleteSendsUIDAndResourceVersion(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`)
+		status := apierrors.NewNotFound(schema.GroupResource{Group: "reliablesyncs.kubeedge.io", Resource: "objectsyncs"}, testKey.Name).ErrStatus
+		status.APIVersion, status.Kind = "v1", "Status"
+		_ = json.NewEncoder(w).Encode(status)
 	}))
 	defer srv.Close()
 	client := dynamic.NewForConfigOrDie(&rest.Config{Host: srv.URL})
@@ -246,5 +248,185 @@ func TestReadDeadlineIsNotCachedAsAbsence(t *testing.T) {
 	v, err := s.Lookup(context.Background(), testKey)
 	if err != nil || v.Confirmed != "42" {
 		t.Fatalf("retry: %+v %v", v, err)
+	}
+}
+
+func TestPrepareFirstSendUsesCreateAndStatusResponses(t *testing.T) {
+	s, d := testStore(t)
+	d.PrependReactor("create", "objectsyncs", func(a kt.Action) (bool, runtime.Object, error) {
+		o := a.(kt.CreateAction).GetObject().(*unstructured.Unstructured)
+		o.SetUID("checkpoint-created")
+		o.SetResourceVersion("11")
+		return false, nil, nil
+	})
+	calls := 0
+	d.PrependReactor("update", "objectsyncs", func(a kt.Action) (bool, runtime.Object, error) {
+		calls++
+		o := a.(kt.UpdateAction).GetObject().(*unstructured.Unstructured)
+		if a.GetSubresource() != "status" || o.GetUID() != "checkpoint-created" || o.GetResourceVersion() != "11" {
+			t.Fatalf("initial status update was not fenced: %v", a)
+		}
+		return false, nil, nil
+	})
+	v, err := s.Prepare(context.Background(), testRef)
+	if err != nil || v.Confirmed != "0" || calls != 1 {
+		t.Fatalf("prepared %+v after %d updates: %v", v, calls, err)
+	}
+	actions := d.Actions()
+	if len(actions) != 3 || actions[0].GetVerb() != "get" || actions[1].GetVerb() != "create" ||
+		actions[2].GetVerb() != "update" {
+		t.Fatalf("want GET / CREATE / UpdateStatus, got %v", actions)
+	}
+}
+
+func TestPrepareRepairsFailedInitialStatus(t *testing.T) {
+	initial := fakeRecord("")
+	delete(initial.Object, "status")
+	s, d := testStore(t, initial)
+	updates := 0
+	d.PrependReactor("update", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates == 1 {
+			return true, nil, apierrors.NewTooManyRequests("retry", 0)
+		}
+		return false, nil, nil
+	})
+	if _, err := s.Prepare(context.Background(), testRef); !apierrors.IsTooManyRequests(err) {
+		t.Fatalf("first prepare should not accept an uninitialized checkpoint: %v", err)
+	}
+	if v, err := s.Prepare(context.Background(), testRef); err != nil || v.UID != initial.GetUID() || v.Confirmed != "0" {
+		t.Fatalf("second prepare got %+v: %v", v, err)
+	}
+	for _, a := range d.Actions() {
+		if a.GetVerb() == "create" {
+			t.Fatal("attempted to re-create pending record")
+		}
+	}
+}
+
+func TestCollection404DoesNotCreateOrFinishCleanup(t *testing.T) {
+	s, d := testStore(t)
+	d.PrependReactor("*", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{Code: 404, Reason: metav1.StatusReasonNotFound}}
+	})
+	if _, err := s.Prepare(context.Background(), testRef); !Permanent(err) {
+		t.Fatalf("collection 404 = %v", err)
+	}
+	if err := s.Acknowledge(context.Background(), testKey, "cp", "42"); !Permanent(err) {
+		t.Fatalf("collection 404 disappeared on ACK: %v", err)
+	}
+	if err := s.Remove(context.Background(), testKey, Record{UID: "cp", ResourceVersion: "1"}); !Permanent(err) {
+		t.Fatalf("collection 404 disappeared on deletion: %v", err)
+	}
+	for _, a := range d.Actions() {
+		if a.GetVerb() == "create" {
+			t.Fatal("collection 404 caused create")
+		}
+	}
+}
+
+func TestInvalidResourceVersionsDoNotPanicOrMutate(t *testing.T) {
+	s, d := testStore(t, fakeRecord("bad-stored-version"))
+	if err := s.Acknowledge(context.Background(), testKey, "cp", "bad-message-version"); !Permanent(err) {
+		t.Fatalf("bad message version: %v", err)
+	}
+	if len(d.Actions()) != 0 {
+		t.Fatal("bad message version touched API")
+	}
+	if err := s.Acknowledge(context.Background(), testKey, "checkpoint-a", "42"); !Permanent(err) {
+		t.Fatalf("bad stored version: %v", err)
+	}
+	if len(d.Actions()) != 1 {
+		t.Fatal("bad stored version attempted mutation")
+	}
+}
+
+func TestReadAdmissionAndHTTPHaveSeparateBudgets(t *testing.T) {
+	s, _ := testStore(t)
+	s.gate = make(chan struct{}, 1)
+	s.request = 50 * time.Millisecond
+	s.admission = 3 * time.Second
+	s.gate <- struct{}{}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		result <- s.api(context.Background(), "get", func(ctx context.Context) error {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < 15*time.Millisecond {
+				return fmt.Errorf("HTTP deadline already spent in queue")
+			}
+			return ctx.Err()
+		})
+	}()
+	<-started
+	time.Sleep(85 * time.Millisecond)
+	<-s.gate
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+
+	s.admission = 20 * time.Millisecond
+	s.gate <- struct{}{}
+	defer func() { <-s.gate }()
+	err := s.api(context.Background(), "get", func(context.Context) error {
+		t.Fatal("saturated admission sent HTTP")
+		return nil
+	})
+	if !errors.Is(err, errAdmission) {
+		t.Fatalf("admission = %v", err)
+	}
+}
+
+func TestLookupInvalidationIsPerKeyAndDoesNotReturnStaleSnapshot(t *testing.T) {
+	for _, sameKey := range []bool{false, true} {
+		t.Run(fmt.Sprint(sameKey), func(t *testing.T) {
+			var calls int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := atomic.AddInt32(&calls, 1)
+				if n == 1 {
+					close(started)
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, "{\"apiVersion\":\"reliablesyncs.kubeedge.io/v1alpha1\",\"kind\":\"ObjectSync\",\"metadata\":{\"uid\":\"cp\",\"resourceVersion\":\"%d\"},\"status\":{\"objectResourceVersion\":\"%d\"}}", n, n)
+			}))
+			defer srv.Close()
+			defer unblock()
+			s := New(context.Background(), dynamic.NewForConfigOrDie(&rest.Config{Host: srv.URL}))
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			var expect string
+			invalidate := Key{Namespace: "default", Name: "other.uid"}
+			expect = "1"
+			if sameKey {
+				invalidate, expect = testKey, "2"
+			}
+			go func() {
+				v, err := s.Lookup(ctx, testKey)
+				if err == nil && v.Confirmed != expect {
+					err = fmt.Errorf("got confirmed version %q, want %q", v.Confirmed, expect)
+				}
+				result <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			s.invalidate(invalidate)
+			unblock()
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			v, err := s.Lookup(ctx, testKey)
+			if err != nil || v.Confirmed != expect || fmt.Sprint(atomic.LoadInt32(&calls)) != expect {
+				t.Fatalf("expected cached %s, got %+v error %v requests %d", expect, v, err, calls)
+			}
+		})
 	}
 }

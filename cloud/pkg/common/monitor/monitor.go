@@ -47,8 +47,12 @@ var (
 	})
 	ObjectSyncPointRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_point_requests_total",
-		Help: "Bounded on-demand reliable checkpoint operations.",
+		Help: "Bounded on-demand checkpoint operations, including local queue budget expirations before an HTTP request.",
 	}, []string{"operation", "result"})
+	ObjectSyncDeliveryEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_delivery_events_total",
+		Help: "On-demand reliable messages sent without checkpoint, rejected without source identity, or ACK persistence abandoned.",
+	}, []string{"result"})
 	ObjectSyncOnDemand = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_on_demand",
 		Help: "1 when on-demand checkpoints are enabled; this mode has no offline reconciliation.",
@@ -82,7 +86,7 @@ func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
 			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
-			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncOnDemand,
+			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncOnDemand,
 		)
 	})
 }
@@ -108,6 +112,7 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(DomainCertificateNodeBindingRejections).
 			Collector(ObjectSyncCollectionBlocked).
 			Collector(ObjectSyncPointRequests).
+			Collector(ObjectSyncDeliveryEvents).
 			Collector(ObjectSyncOnDemand).
 			Grouping("instance", mikunode.GetNodeId()).
 			Add()

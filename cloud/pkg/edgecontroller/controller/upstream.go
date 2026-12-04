@@ -462,6 +462,24 @@ func (uc *UpstreamController) podStatusResponse(msg model.Message, content inter
 	}
 }
 
+// orphanPodDelete sends the identity reported by the edge, not the UID of a
+// same-named replacement. MetaManager checks this UID before deleting locally.
+func orphanPodDelete(statusMsg model.Message, namespace string, status edgeapi.PodStatusRequest) (*model.Message, error) {
+	if status.UID == "" {
+		return nil, fmt.Errorf("pod status has no UID")
+	}
+	nodeID, err := messagelayer.GetNodeID(statusMsg)
+	if err != nil {
+		return nil, err
+	}
+	resource, err := messagelayer.BuildResource(nodeID, namespace, model.ResourceTypePod, status.Name)
+	if err != nil {
+		return nil, err
+	}
+	pod := &v1.Pod{ObjectMeta: metaV1.ObjectMeta{Namespace: namespace, Name: status.Name, UID: status.UID}}
+	return model.NewMessage("").BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.DeleteOperation).FillBody(pod), nil
+}
+
 func (uc *UpstreamController) updatePodStatus() {
 	for {
 		select {
@@ -482,22 +500,11 @@ func (uc *UpstreamController) updatePodStatus() {
 						// send response message to edged
 						uc.podStatusResponse(msg, common.MessageSuccessfulContent)
 
-						// Send request to delete this pod on edge side
-						delMsg := model.NewMessage("")
-						nodeID, err := messagelayer.GetNodeID(msg)
+						delMsg, err := orphanPodDelete(msg, namespace, podStatus)
 						if err != nil {
-							klog.Warningf("Get node ID failed with error: %s", err)
+							klog.Warningf("Cannot construct orphan Pod delete for %s/%s: %v", namespace, podStatus.Name, err)
 							continue
 						}
-						resource, err := messagelayer.BuildResource(nodeID, namespace, model.ResourceTypePod, podStatus.Name)
-						if err != nil {
-							klog.Warningf("Built message resource failed with error: %s", err)
-							continue
-						}
-						pod := &v1.Pod{}
-						pod.Namespace, pod.Name = namespace, podStatus.Name
-						delMsg.Content = pod
-						delMsg.BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.DeleteOperation)
 						if err := uc.messageLayer.Send(*delMsg); err != nil {
 							klog.Warningf("Send message failed with error: %s, operation: %s, resource: %s", err, delMsg.GetOperation(), delMsg.GetResource())
 						} else {

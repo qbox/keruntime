@@ -271,10 +271,10 @@ not a tenant isolation boundary or a general fix for a namespace containing
 both the large legacy inventory and the canary workloads. Leave the option
 unset to preserve the default cluster-wide behavior.
 
-Keep SyncController enabled when evaluating ordinary workload delivery. A
-canary may keep serving certificates and media with it off while missing a Pod
-deletion that occurred during a disconnect. Verify that deletion explicitly
-on reconnection before declaring the workload path healthy.
+Keep SyncController enabled when evaluating ordinary workload delivery with
+the **single-namespace informer canary**. This does not apply to the on-demand
+canary below, which is incompatible with SyncController. Serving certificates
+and media with SyncController off does not verify offline Pod deletion.
 
 For a separate CloudCore group in a shared test API server, optionally set
 `modules.cloudHub.stateNamespace` to isolate its CloudHub credential Secrets
@@ -284,23 +284,63 @@ state namespace, and use the same setting for replicas of one group.
 
 ### Experimental on-demand checkpoint canary
 
-`modules.cloudHub.objectSyncOnDemand: true` makes startup and the live
-downstream path independent of the ObjectSync and ClusterObjectSync list
-caches. It is an opt-in canary, incompatible with `objectSyncNamespace`,
-`syncController.enable: true`, or `dynamicController.enable: true`. Leave the
-new option unset to retain the current behavior.
+Set the following fields in the existing CloudCore config file. Do not set
+`modules.cloudHub.objectSyncNamespace`. The bundled Helm chart does not expose
+on-demand mode or the SyncController switch as chart values. Use a dedicated
+CloudCore YAML for this manual canary.
 
-The owning session does a bounded point lookup instead of blocking the
-shared dispatcher. The replica coalesces reads, caches briefly, and budgets
-all checkpoint API operations across sessions. Only a definite NotFound can
-create a pending checkpoint. Each ACK advances only the checkpoint
-incarnation prepared for that send, and older ACK versions cannot overwrite
-newer versions. A failed ACK persistence is retried without sending the ACKed
-message again. Delete cleanup uses the observed checkpoint UID and version;
-NotFound terminates cleanup and a conflicting version is preserved.
+```yaml
+modules:
+  cloudHub:
+    objectSyncOnDemand: true
+  syncController:
+    enable: false
+  dynamicController:
+    enable: false
+```
 
-This change does **not** implement a durable reconciliation queue. A missing
-notification during a disconnect can still leave old workloads running. A
-session replacement can also lose an in-memory pending ACK. Do not use this
-mode to expand production traffic before ordinary offline delete and
-cross-replica recovery have a verified replacement.
+On-demand mode skips both checkpoint informer caches and rejects collection
+requests for ObjectSync and ClusterObjectSync across the CloudCore process.
+CloudHub must be enabled. Leave `objectSyncOnDemand` unset to retain the
+existing behavior.
+
+The owning session performs lookups off the shared dispatcher. Each replica
+shares a 50 operations/s budget, a burst of 10, at most eight concurrent API
+calls and a bounded 4,096-entry short-lived cache. The local admission timeout
+and HTTP timeout are independent (two seconds each), subject to the enclosing
+operation deadline. Cache entries and in-flight reads of unrelated keys are
+not invalidated by another key's writes. A new checkpoint requires a definite
+object-level NotFound. In the normal first-send path it takes a GET, CREATE and
+UpdateStatus to prepare. The initial status uses the create response's UID
+and metadata version. An ACK can advance only the prepared UID, using a
+fresh metadata version for optimistic concurrency. Delete cleanup uses the
+UID and version observed before delivery. A missing checkpoint completes
+cleanup and a conflicting version is preserved.
+
+The ACK worker on that node pauses while persisting its current ACK. It stops
+on any permanent error or after at most three attempts within ten seconds,
+logs and counts the failure, then resumes the queue without resending the
+acknowledged wire message. Missing checkpoint metadata or a permanent or
+exhausted preparation failure can still allow normal wire delivery and ACK,
+but without persisting a checkpoint. A delete without a source UID is
+rejected. Orphan Pod deletes generated from edge status carry the reported old
+Pod UID, not the UID of a same-named replacement.
+
+Watch these CloudHub metrics for the canary:
+
+- `KeRuntime_CloudHub_objectsync_on_demand` is `1` when enabled.
+- `KeRuntime_CloudHub_objectsync_collection_blocked_total` counts rejected
+  collection requests. Investigate any increase from startup.
+- `KeRuntime_CloudHub_objectsync_point_requests_total` separates local
+  `queue_timeout` before HTTP from request `timeout`, server throttling and
+  other outcomes. Check saturation and workload latency before changing rates
+  or cache size; the current limits have not been validated under mass reconnect.
+- `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
+  sends, rejected UID-less deletes and abandoned ACK persistence. These are
+  degraded or failed operations, not evidence of reconciliation.
+
+This change does **not** implement a durable reconciliation queue. An offline
+Pod deletion without a later status report can still be missed. A session
+replacement can lose an in-memory pending ACK. Do not use this mode to expand
+production traffic before ordinary offline delete and cross-replica recovery
+have a verified replacement.

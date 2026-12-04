@@ -1,0 +1,174 @@
+package session
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/golang/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/fake"
+	kt "k8s.io/client-go/testing"
+
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	edgeconst "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
+	mockconn "github.com/kubeedge/viaduct/pkg/conn/testing"
+)
+
+func newCheckpointSession(t *testing.T, objects ...runtime.Object) (*NodeSession, *mockconn.MockConnection, *fake.FakeDynamicClient) {
+	t.Helper()
+	c := mockconn.NewMockConnection(gomock.NewController(t))
+	ns := NewNodeSession("edge-1", "project", "cloud", c, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
+	d := fake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
+	ns.WithCheckpointStore(checkpoint.New(context.Background(), d))
+	t.Cleanup(ns.cancelFunc)
+	t.Cleanup(ns.nodeMessagePool.ShutDown)
+	return ns, c, d
+}
+
+func onDemandMessage(op, rv string, content interface{}) *beehivemodel.Message {
+	return beehivemodel.NewMessage("").SetResourceVersion(rv).
+		BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource, "node/edge-1/default/pod/media", op).FillBody(content)
+}
+
+func checkpointPod() *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "media", UID: "media-pod"}}
+}
+
+func expectEdgeAck(t *testing.T, ns *NodeSession, c *mockconn.MockConnection, want *beehivemodel.Message) {
+	t.Helper()
+	c.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(sent *beehivemodel.Message) error {
+		if sent.GetID() != want.GetID() || sent.GetResource() != "default/pod/media" {
+			t.Fatalf("unexpected wire message %s %s", sent.GetID(), sent.GetResource())
+		}
+		ns.ReceiveMessageAck(sent.GetID())
+		return nil
+	}).Times(1)
+}
+
+func consumeOne(t *testing.T, ns *NodeSession) {
+	t.Helper()
+	if stop, err := ns.syncAckMessage(); stop || err != nil {
+		t.Fatalf("session stopped=%t, err=%v", stop, err)
+	}
+}
+
+func TestOnDemandMalformedMetadataStillDeliversWireACK(t *testing.T) {
+	for _, msg := range []*beehivemodel.Message{
+		onDemandMessage(beehivemodel.InsertOperation, "73", &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"namespace": "default", "name": "media", "uid": "media-pod"},
+		}}),
+		onDemandMessage(beehivemodel.ResponseOperation, "not-numeric", checkpointPod()),
+	} {
+		ns, c, d := newCheckpointSession(t)
+		enqueueAckMessage(ns.nodeMessagePool, msg)
+		expectEdgeAck(t, ns, c, msg)
+		consumeOne(t, ns)
+		if ns.pendingCheckpoint != nil || len(d.Actions()) != 0 {
+			t.Fatal("untracked delivery must not touch the checkpoint API")
+		}
+	}
+}
+
+func TestOnDemandUIDLessDeleteCannotReplaceUIDFencedDelete(t *testing.T) {
+	ns, c, d := newCheckpointSession(t)
+	pod := checkpointPod()
+	pod.UID = ""
+	enqueueAckMessage(ns.nodeMessagePool, onDemandMessage(beehivemodel.DeleteOperation, "", pod))
+	consumeOne(t, ns)
+	msg := onDemandMessage(beehivemodel.DeleteOperation, "", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, c, msg)
+	consumeOne(t, ns)
+	a := d.Actions()
+	if len(a) != 1 || a[0].(kt.GetAction).GetName() != "edge-1.media-pod" || ns.pendingCheckpoint != nil {
+		t.Fatalf("UID-fenced delete with no checkpoint should still get wire ACK: %v", a)
+	}
+}
+
+func TestOnDemandPreflightPermanentDoesNotRetryIndefinitely(t *testing.T) {
+	ns, c, d := newCheckpointSession(t)
+	d.PrependReactor("get", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "objectsyncs"}, "edge-1.media-pod", nil)
+	})
+	msg := onDemandMessage(beehivemodel.InsertOperation, "7", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, c, msg)
+	consumeOne(t, ns)
+	if len(d.Actions()) != 1 || ns.pendingCheckpoint != nil || ns.nodeMessagePool.AckMessageQueue.Len() != 0 {
+		t.Fatalf("preflight 403 did not fall back: %v", d.Actions())
+	}
+}
+
+func TestOnDemandACKPersistenceUnblocksNextMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		apiErr   error
+		attempts int
+	}{
+		{"permanent", apierrors.NewForbidden(schema.GroupResource{Resource: "objectsyncs"}, "edge-1.media-pod", nil), 1},
+		{"exhausted", apierrors.NewTooManyRequests("retry", 0), checkpointACKAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "reliablesyncs.kubeedge.io/v1alpha1", "kind": "ObjectSync",
+				"metadata": map[string]interface{}{"namespace": "default", "name": "edge-1.media-pod", "uid": "cp", "resourceVersion": "1"},
+				"status":   map[string]interface{}{"objectResourceVersion": "0"},
+			}}
+			ns, c, d := newCheckpointSession(t, cp)
+			attempts := 0
+			d.PrependReactor("update", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+				attempts++
+				return true, nil, tc.apiErr
+			})
+			first := onDemandMessage(beehivemodel.InsertOperation, "7", checkpointPod())
+			enqueueAckMessage(ns.nodeMessagePool, first)
+			expectEdgeAck(t, ns, c, first)
+			consumeOne(t, ns)
+			if ns.pendingCheckpoint == nil {
+				t.Fatal("expected pending ACK")
+			}
+
+			nextPod := checkpointPod()
+			nextPod.UID = "replacement"
+			next := onDemandMessage(beehivemodel.ResponseOperation, "nonnumeric", nextPod)
+			enqueueAckMessage(ns.nodeMessagePool, next)
+			expectEdgeAck(t, ns, c, next)
+			for i := 0; i < tc.attempts; i++ {
+				if ns.pendingCheckpoint == nil {
+					t.Fatal("ACK retry gave up early")
+				}
+				consumeOne(t, ns)
+			}
+			if ns.pendingCheckpoint != nil || attempts != tc.attempts {
+				t.Fatalf("ACK retry did not release worker after %d attempts", attempts)
+			}
+			consumeOne(t, ns)
+		})
+	}
+}
+
+func TestOnDemandPreflightRetriesThenDeliversWithoutCheckpoint(t *testing.T) {
+	ns, c, d := newCheckpointSession(t)
+	d.PrependReactor("get", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTooManyRequests("retry", 0)
+	})
+	msg := onDemandMessage(beehivemodel.InsertOperation, "7", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, c, msg)
+	for i := 0; i <= checkpointPrepareRetries; i++ {
+		consumeOne(t, ns)
+	}
+	if len(d.Actions()) != 1+checkpointPrepareRetries || ns.pendingCheckpoint != nil ||
+		ns.nodeMessagePool.AckMessageQueue.NumRequeues("media-pod") != 0 {
+		t.Fatalf("preflight retry did not end with untracked delivery: %v", d.Actions())
+	}
+}

@@ -53,7 +53,7 @@ func NewMessageHandler(
 	certificateSync *certsync.Controller,
 	certificateRate, certificateRepairRate *rate.Limiter,
 	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
-	enqueueNodeConnection func(nodeconnection.Event), pointLookup ...*checkpoint.Store) Handler {
+	enqueueNodeConnection func(nodeconnection.Event)) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -64,9 +64,7 @@ func NewMessageHandler(
 		certificateRepairRate: certificateRepairRate,
 		certificateAccess:     certificateAccess,
 		enqueueNodeConnection: enqueueNodeConnection,
-	}
-	if len(pointLookup) != 0 {
-		messageHandler.pointLookup = pointLookup[0]
+		pointLookup:           dispatcher.CheckpointStore(),
 	}
 
 	// init handler that process upstream message

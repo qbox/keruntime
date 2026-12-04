@@ -344,10 +344,7 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 
 	if ns.checkpointStore != nil {
 		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
-		var retry checkpointLookupError
-		if errors.As(err, &retry) && ns.ctx.Err() == nil {
-			ns.nodeMessagePool.AckMessageQueue.AddRateLimited(key)
-			klog.V(4).Infof("retrying on-demand checkpoint lookup for node %s: %v", ns.nodeID, err)
+		if err == errCheckpointRequeued {
 			return false, nil
 		}
 	} else {

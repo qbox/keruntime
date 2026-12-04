@@ -27,6 +27,7 @@ import (
 
 	beehivecontext "github.com/kubeedge/beehive/pkg/core/context"
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
@@ -65,6 +66,8 @@ import (
 // MessageDispatcher is responsible for the dispatch of upstream messages
 // (edge ​​to cloud) and downstream messages (cloud to edge)
 type MessageDispatcher interface {
+	CheckpointStore() *checkpoint.Store
+
 	// DispatchDownstream continuously reads the messages from cloudHub module,
 	// and according to the content of the message, the message is dispatched
 	// to the message queue of each edge node.
@@ -87,7 +90,7 @@ type messageDispatcher struct {
 	// objectSyncLister can list/get objectSync from the shared informer's store
 	objectSyncLister    synclisters.ObjectSyncLister
 	objectSyncNamespace string
-	onDemand            bool
+	checkpointStore     *checkpoint.Store
 
 	// clusterObjectSyncLister can list/get clusterObjectSync from the shared informer's store
 	clusterObjectSyncLister synclisters.ClusterObjectSyncLister
@@ -95,8 +98,15 @@ type messageDispatcher struct {
 
 // NewOnDemandMessageDispatcher leaves reliable point requests to the owning
 // session's ACK worker, not the shared downstream dispatch loop.
-func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager) MessageDispatcher {
-	return &messageDispatcher{SessionManager: sm, onDemand: true}
+func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager, store *checkpoint.Store) MessageDispatcher {
+	if store == nil {
+		panic("on-demand dispatcher requires a checkpoint store")
+	}
+	return &messageDispatcher{SessionManager: sm, checkpointStore: store}
+}
+
+func (md *messageDispatcher) CheckpointStore() *checkpoint.Store {
+	return md.checkpointStore
 }
 
 // NewMessageDispatcher initializes a new MessageDispatcher
@@ -250,14 +260,19 @@ func (md *messageDispatcher) enqueueAckMessage(nodeID string, nodeMessagePool *c
 		}
 	}()
 
-	if md.onDemand {
+	if md.checkpointStore != nil {
 		item, exists, _ := nodeStore.GetByKey(messageKey)
 		if exists && !isDeleteMessage(msg) {
 			previous := item.(*beehivemodel.Message)
-			if isDeleteMessage(previous) ||
-				(msg.GetOperation() == beehivemodel.UpdateOperation &&
-					synccontroller.CompareResourceVersion(msg.GetResourceVersion(), previous.GetResourceVersion()) <= 0) {
+			if isDeleteMessage(previous) {
 				return
+			}
+			if msg.GetOperation() == beehivemodel.UpdateOperation {
+				incoming, inErr := checkpoint.ParseVersion(msg.GetResourceVersion())
+				queued, queuedErr := checkpoint.ParseVersion(previous.GetResourceVersion())
+				if inErr == nil && queuedErr == nil && incoming <= queued {
+					return
+				}
 			}
 		}
 		shouldEnqueue = true
