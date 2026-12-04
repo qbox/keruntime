@@ -127,7 +127,8 @@ function start_cloudcore {
   # enable dynamic controller
   sed -i '/dynamicController:/{n;s/false/true/;}' ${CLOUD_CONFIGFILE}
 
-  sed -i -e "s|kubeConfig: .*|kubeConfig: ${KUBECONFIG}|g" \
+  test -s "$KUBECONFIG"
+  sed -i -e "s|^\([[:space:]]*\)kubeConfig:.*|\1kubeConfig: ${KUBECONFIG}|" \
     -e "s|/var/lib/kubeedge/|/tmp&|g" \
     -e "s|tlsCAFile: .*|tlsCAFile: /etc/kubeedge/ca/cloudhub/rootCA.crt|g" \
     -e "s|tlsCAKeyFile: .*|tlsCAKeyFile: /etc/kubeedge/ca/cloudhub/rootCA.key|g" \
@@ -137,14 +138,13 @@ function start_cloudcore {
     -e '/router:/{n;N;N;N;N;s/false/true/}' ${CLOUD_CONFIGFILE}
   CLOUDCORE_LOG=${LOG_DIR}/cloudcore.log
   echo "start cloudcore..."
-  nohup sudo ${CLOUD_BIN} --config=${CLOUD_CONFIGFILE} --v=${LOG_LEVEL} > "${CLOUDCORE_LOG}" 2>&1 &
+  nohup sudo env KUBECONFIG="$KUBECONFIG" "$CLOUD_BIN" --config="$CLOUD_CONFIGFILE" --v="$LOG_LEVEL" > "$CLOUDCORE_LOG" 2>&1 &
   CLOUDCORE_PID=$!
 
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge| grep -q tokensecret && break
-  done
+  if ! wait_for_kubeedge_join_token "$CLOUDCORE_PID"; then
+    echo "See $CLOUDCORE_LOG" >&2
+    return 1
+  fi
 }
 
 function start_edgecore {

@@ -80,22 +80,14 @@ function start_kubeedge() {
 
   /usr/local/bin/keadm init --advertise-address=$MASTER_IP --profile version=$KUBEEDGE_VERSION --set cloudCore.service.enable=false --kube-config=$KUBECONFIG --force
   
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge 2>/dev/null | grep -q tokensecret && break
-  done
+  wait_for_kubeedge_join_token
   
   cd $KUBEEDGE_ROOT
   export TOKEN=$(sudo /usr/local/bin/keadm gettoken --kube-config=$KUBECONFIG)
   sudo systemctl set-environment CHECK_EDGECORE_ENVIRONMENT="false"
   sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION "${join_runtime[@]}"
 
-  # ensure edgenode is ready
-  while true; do
-      sleep 3
-      kubectl get node | grep edge-node | grep -q -w Ready && break
-  done
+  wait_for_kubeedge_node_ready edge-node
 }
 
 function run_test() {

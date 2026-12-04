@@ -171,7 +171,8 @@ jobs:
         run: |
           command -v ginkgo || go install github.com/onsi/ginkgo/ginkgo@${{ env.GINKGO_VERSION }}
           go install sigs.k8s.io/kind@v0.14.0
-          curl -LO https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl && sudo install kubectl /usr/local/bin/kubectl
+          curl -fsSL https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          sudo install "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
 
       - name: Retrieve saved kubeedge/build-tools image
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -224,7 +225,8 @@ jobs:
         run: |
           command -v ginkgo || go install github.com/onsi/ginkgo/ginkgo@${{ env.GINKGO_VERSION }}
           go install sigs.k8s.io/kind@v0.14.0
-          curl -LO https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl && sudo install kubectl /usr/local/bin/kubectl
+          curl -fsSL https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          sudo install "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
 
       - name: Retrieve saved kubeedge/build-tools image
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -262,7 +264,8 @@ jobs:
         run: |
           command -v ginkgo || go install github.com/onsi/ginkgo/ginkgo@${{ env.GINKGO_VERSION }}
           go install sigs.k8s.io/kind@v0.14.0
-          curl -LO https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl && sudo install kubectl /usr/local/bin/kubectl
+          curl -fsSL https://storage.googleapis.com/kubernetes-release/release/v1.24.14/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          sudo install "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
 
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

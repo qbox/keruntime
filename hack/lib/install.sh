@@ -106,3 +106,34 @@ function install_cni_plugins() {
     echo "CNI plugins already installed and no need to install"
   fi
 }
+
+
+# Keep startup failures actionable in CI instead of waiting for the job timeout.
+wait_for_kubeedge_join_token() {
+  local pid="${1:-}" attempt
+  for attempt in {1..60}; do
+    if kubectl -n kubeedge get secret tokensecret --request-timeout=5s >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ -n "$pid" ]] && ! sudo kill -0 "$pid" 2>/dev/null; then
+      echo "CloudCore exited before creating tokensecret" >&2
+      return 1
+    fi
+    sleep 3
+  done
+  echo "CloudCore did not create tokensecret" >&2
+  return 1
+}
+
+wait_for_kubeedge_node_ready() {
+  local node="$1" status attempt
+  for attempt in {1..60}; do
+    status="$(kubectl get "node/$node" --request-timeout=5s -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+    if [[ "$status" == True ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  echo "Edge node $node did not become Ready" >&2
+  return 1
+}
