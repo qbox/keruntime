@@ -80,7 +80,9 @@ func TestCertificateWriteErrorClosesSession(t *testing.T) {
 
 func TestCertificateWithholdsWireWriteWhileIneligible(t *testing.T) {
 	conn := mockconn.NewMockConnection(gomock.NewController(t))
-	ns := NewNodeSession("edge-1", "p", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ns := newNodeSession(ctx, "edge-1", "p", "cloud", conn, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
 	conn.EXPECT().Close().Return(nil)
 	defer ns.Terminating()
 	limiter := rate.NewLimiter(rate.Every(time.Hour), 1)
@@ -101,9 +103,7 @@ func TestCertificateWithholdsWireWriteWhileIneligible(t *testing.T) {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(ns.ctx, time.Second)
-	defer cancel()
-	ns.ctx = ctx // The authorized revocation must still have the one available rate token.
+	// The authorized revocation must still have the one available rate token.
 	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeNotReady }})
 	msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge-1/default/secret/cert/app/domain", beehivemodel.DeleteOperation)
 	conn.EXPECT().WriteMessageAsync(msg).DoAndReturn(func(sent *beehivemodel.Message) error {
@@ -189,5 +189,40 @@ func TestLegacyACKCancellationIsNotATransportError(t *testing.T) {
 	})
 	if exit, err := ns.syncAckMessage(); !exit || err != nil || ns.GetTerminateErr() == TransportErr {
 		t.Fatalf("normal ACK cancellation: exit=%v error=%v reason=%v", exit, err, ns.GetTerminateErr())
+	}
+}
+
+func TestExpiredCertificateClosesItsSession(t *testing.T) {
+	c := mockconn.NewMockConnection(gomock.NewController(t))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ns := newNodeSession(ctx, "edge", "project", "cloud", c, time.Minute, common.InitNodeMessagePool("edge"), nil)
+	ns.WithCertificateSync(nil, nil, nil)
+	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateExpired }})
+	c.EXPECT().Close().Return(nil)
+	ns.syncCertificates()
+	if ns.GetTerminateErr() != CertificateExpiredErr || ns.ctx.Err() != context.Canceled {
+		t.Fatal("expired client was not disconnected to allow a new TLS handshake")
+	}
+}
+
+func TestCertificateRevocationUsesReservedBudget(t *testing.T) {
+	c := mockconn.NewMockConnection(gomock.NewController(t))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ns := newNodeSession(ctx, "edge", "project", "cloud", c, time.Minute, common.InitNodeMessagePool("edge"), nil)
+	upserts := rate.NewLimiter(rate.Every(time.Hour), 1)
+	upserts.Allow() // Replay has used all the update tokens.
+	ns.WithCertificateSync(nil, upserts, nil, rate.NewLimiter(1, 1))
+	ns.SetCertificateAccess(CertificateAccess{Check: func() CertificateAccessStatus { return CertificateNodeReady }})
+	c.EXPECT().Close().Return(nil)
+	defer ns.Terminating()
+	msg := beehivemodel.NewMessage("").BuildRouter("", "", "node/edge/default/secret/cert/app/domain", beehivemodel.DeleteOperation)
+	c.EXPECT().WriteMessageAsync(msg).DoAndReturn(func(sent *beehivemodel.Message) error {
+		ns.ReceiveMessageAck(sent.GetID())
+		return nil
+	})
+	if err := ns.deliverCertificate(msg, certsync.SourceID{}, 1, false); err != nil {
+		t.Fatal(err)
 	}
 }

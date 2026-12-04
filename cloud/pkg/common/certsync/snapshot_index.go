@@ -97,7 +97,6 @@ func (s *sourceScan) next() *sourcePlan {
 }
 
 func (s *Snapshot) indexRecipients() {
-	s.all = indexSources(s.plans)
 	var broadcast []*sourcePlan
 	directed := make(map[string][]*sourcePlan)
 	for _, p := range s.plans {

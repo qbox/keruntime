@@ -95,7 +95,8 @@ func (srv *WSServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		OnReadTransportErr: srv.options.OnReadTransportErr,
 	})
 
-	// connection callback
+	// Notify before starting the reader: the callback may install
+	// connection-local read failure handling.
 	if srv.options.ConnNotify != nil {
 		srv.options.ConnNotify(conn)
 	}

@@ -16,10 +16,12 @@ const (
 	maxCertificateRetriesPerPass    = 4
 	certificateRecoveryBatch        = 8
 	certificateReadyBatch           = 512
+	certificateScanBatch            = 64
 	certificateRecoveryDelay        = time.Minute
 )
 
 var (
+	errCertificateScanYield     = errors.New("certificate primary batch complete")
 	errCertificateRecoveryYield = errors.New("certificate recovery batch complete")
 	errCertificateWindowEnd     = errors.New("certificate recovery window complete")
 )
@@ -182,16 +184,24 @@ func (r *certificateReplay) reconcile(ctx context.Context, node string, plan cer
 		if r.scanThrough == 0 {
 			r.scanThrough = latest
 		}
-		if err := plan.VisitNodeSources(node, r.scanned, r.scanThrough, r.scanAfter, func(id certsync.SourceID) error {
+		remaining := certificateScanBatch
+		err := plan.VisitNodeSources(node, r.scanned, r.scanThrough, r.scanAfter, func(id certsync.SourceID) error {
+			if remaining == 0 {
+				return errCertificateScanYield
+			}
 			if err := unlessPending(id, false); err != nil {
 				return err
 			}
+			remaining--
 			r.scanAfter = id
 			return nil
-		}); err != nil {
+		})
+		switch {
+		case err == nil:
+			r.scanned, r.scanThrough, r.scanAfter = r.scanThrough, 0, certsync.SourceID{}
+		case !errors.Is(err, errCertificateScanYield):
 			return err
 		}
-		r.scanned, r.scanThrough, r.scanAfter = r.scanThrough, 0, certsync.SourceID{}
 	}
 	retried := 0
 	for id, retry := range r.failed {

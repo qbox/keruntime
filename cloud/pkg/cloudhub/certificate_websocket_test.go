@@ -119,7 +119,7 @@ func TestCertificateDeliveryOverMutualTLSWebSocket(t *testing.T) {
 	syncClient := syncfake.NewSimpleClientset()
 	manager := sessionmanager.NewSessionManager(config.Modules)
 	messages := dispatcher.NewMessageDispatcher(manager, nil, nil, syncClient, "")
-	h := handler.NewMessageHandler(60, manager, syncClient, messages, catalog, nil, nil,
+	h := handler.NewMessageHandler(60, manager, syncClient, messages, catalog, nil, nil, nil,
 		func(state conn.ConnectionState, id string) session.CertificateAccess {
 			return certificateAccess(nodes.Lister(), nodesSynced, ca.Raw, state, id, pins)
 		}, nil)

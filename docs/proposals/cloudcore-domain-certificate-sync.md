@@ -43,7 +43,7 @@ cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
 and `get` on the allowlisted source Secrets. Do not restrict Secret
 `list/watch` to the allowlist or the shared informer and legacy Secret
 delivery will fail. It also needs `list/watch` on Nodes and
-`list/create/update` on ConfigMaps in the catalog namespace. The standard
+`get/list/create/update` on ConfigMaps in the catalog namespace. The standard
 CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
 ConfigMap writes there to CloudCore and trusted operators. A writer can create a
 malformed marked shard that prevents refresh from publishing new rotations or
@@ -55,7 +55,12 @@ of `routes-v1` or `bindings-v1`. When the feature is disabled, those ConfigMaps 
 The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
-`native`, and both `appName` and `domain` are non-empty. `nodeName` absent means
+`native`, and both `appName` and `domain` are non-empty. The stream requires a nonempty
+AppSD `cert`/`key` pair, or a `kubernetes.io/tls` Secret with nonempty
+`tls.crt`/`tls.key`. It sends only these payload keys and AppSD expiration
+fields. A malformed payload with matching labels is not sent, including
+through legacy delivery. Restrict Secret create, update and patch in these
+namespaces to trusted certificate producers. `nodeName` absent means
 all eligible connected edge nodes. A non-empty `nodeName` limits updates to
 that node and requires the client key binding described below. An explicitly
 empty `nodeName` targets no node. These Secrets are pushed to the existing AppSD cache
@@ -76,9 +81,12 @@ Admission for pinned names is described below.
 CloudHub must receive the client certificate on its own TLS connection. Use
 TLS passthrough if a proxy stands in front of it. Terminating TLS before
 CloudHub without passing the original TLS connection can leave edges connected
-but without managed updates or deletes. After client certificate expiry or CA
-rotation, verify that EdgeCore reconnects with a currently trusted certificate.
-Reloading a renewed certificate alone cannot change an already-open connection.
+but without managed updates or deletes. CloudHub closes an established managed session after its verified client
+certificate expires so EdgeCore can reconnect with its renewed credential.
+After renewal or CA rotation, verify the edge reconnects successfully.
+Deleting or de-labeling a Node also blocks remote revocation delivery. Revoke
+while it is still enrolled and authenticated, or clear cached key material
+on the retired edge.
 Watch `KeRuntime_CloudHub_domain_certificate_blocked_sessions` by `reason` for
 missing or unverified certificates, expired certificates, ineligible nodes, and
 NotReady nodes. Catalog health can still be healthy when delivery is blocked.
@@ -128,12 +136,12 @@ updates and exact-key deletions over the existing edge connection protocol. It
 requires ACKs within each source; a missing ACK backs off only that source
 and lets other sources proceed. Each connection retains up to 32 active retry
 sources. When the set fills or a source exhausts five attempts, CloudCore logs
-that background repair was scheduled. New revisions continue to be delivered;
-small batched scans revisit the affected source and revision ranges. A single
-exhausted source does not trigger a full replay. A range can include already
-applied sources. Background scan traffic uses a separate limiter capped at 5%
-of the configured per-replica message rate and also counts against the overall
-limit. Repair does not forget pending revocations. Operations on the same source
+that background repair was scheduled. The primary scan yields after 64 sources. Repair starts after one minute and
+revisits up to eight sources per poll in the affected source and revision
+ranges, which can include already applied sources. Repair is capped at 5%
+of the configured replica rate and counts against the delivery budget. With
+a burst above one, tombstones have a separate 10% rate and at least one
+burst slot that other sessions' update replay cannot consume. Repair does not forget pending revocations. Operations on the same source
 remain ordered. A new connection replays current certificates and retired keys
 for that node, even after an EdgeCore restart or redeployment. Retired keys
 are retained without a TTL: a removed key might still be present on an edge
@@ -195,10 +203,15 @@ CloudHub admits connections while the certificate catalog initializes or is
 unhealthy. Existing non-certificate traffic still follows its normal path; new
 managed certificate routes are withheld until a valid plan is published. Watch
 `KeRuntime_CloudHub_domain_certificate_catalog_healthy` (`-2` CloudHub disabled,
-`-1` certificate sync disabled, `0` initializing/degraded, `1` healthy) and the catalog error logs. After startup a
-failed refresh retains the last valid plan. Initial and large reconciliations
-list complete Secret objects with `configType=native`, including native Secrets
-not managed by certificate sync. Unmatched known names use targeted full GETs
+`-1` certificate sync disabled, `0` initializing/degraded, `1` healthy) and
+the catalog error logs. After startup a failed refresh retains safe tombstones from the last valid plan, but pauses
+key delivery until a successful refresh. Live keys also must match the
+informer-observed Secret at send time. Quota-only rejections do not pause
+delivery for previously admitted routes. The catalog uses most-recent,
+paginated lists and reads only metadata and changed ConfigMaps after its
+initial read. Initial and large reconciliations list complete Secret objects
+with `configType=native`, including native Secrets not managed by certificate
+sync. Unmatched known names use targeted full GETs
 for small sets or a paged metadata-only LIST for larger sets. The latter does
 not return Secret `.data`. Stable quota rejections reuse confirmed metadata,
 not Secret bodies, until the observed Secret or applicable catalog state changes.
@@ -276,7 +289,8 @@ balancer, cluster, or reconnect load.
 ### Optional single-namespace CloudCore canary
 
 If the canary's ordinary reliable workloads are already isolated in a single
-namespace, set `modules.cloudHub.objectSyncNamespace` to that namespace.
+namespace, set `modules.cloudHub.objectSyncNamespace` to that namespace
+(`cloudCore.modules.cloudHub.objectSyncNamespace` in Helm).
 CloudHub and SyncController share one informer whose List and Watch requests
 target the namespaced API path. A client-side guard rejects all-namespace and
 out-of-scope ObjectSync API requests. Reliable downstream traffic for other
@@ -296,3 +310,17 @@ For a separate CloudCore group in a shared test API server, optionally set
 and its CloudCore startup ConfigMaps. This option does not change the
 ObjectSync or certificate catalog namespace. Leave it unset for the default
 state namespace, and use the same setting for replicas of one group.
+With Helm, set `cloudCore.modules.cloudHub.stateNamespace`. Keep this existing
+namespace exclusive to CloudCore because it contains the CA private key
+and join token. It cannot also be a configured certificate source or
+catalog namespace. Use `keadm gettoken --namespace <state-namespace>` with
+this version of keadm. Older versions and commands without this flag only
+read from `kubeedge`.
+
+## CI gates
+
+The repository-input job checks the vendored dependency graph, formatting
+and generated inputs with the same Go toolchain as the build. CloudCore
+verification separately runs build, tests and `go vet`. These checks do not
+run the previous whole-repository `golangci-lint` gate. The old lint target
+can still be run independently in an environment with its dependencies.

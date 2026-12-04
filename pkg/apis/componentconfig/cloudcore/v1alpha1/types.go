@@ -176,7 +176,7 @@ type CloudHub struct {
 	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
 	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
 	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
-	// Empty keeps the default kubeedge namespace.
+	// Use a CloudCore-exclusive namespace. Empty keeps the default kubeedge namespace.
 	StateNamespace string `json:"stateNamespace,omitempty"`
 	// DomainCertificateSyncNamespace is the existing DNS-1123 label namespace for the internal catalog.
 	// Empty disables sync. Otherwise CloudHub and WebSocket must be enabled and QUIC and DynamicController disabled.
@@ -186,7 +186,8 @@ type CloudHub struct {
 	// DomainCertificateSyncNodeKeyPins maps node names to lowercase hex SHA-256 digests of their client public keys (DER SPKI).
 	// Only pinned nodes can receive directed certificate updates. Connections claiming a pinned name must present a matching, valid certificate.
 	DomainCertificateSyncNodeKeyPins map[string][]string `json:"domainCertificateSyncNodeKeyPins,omitempty"`
-	// DomainCertificateSyncMaxRoutes bounds retained routes using a fixed quota per hash bucket (32 buckets). Zero uses 10000; otherwise at least 32.
+	// DomainCertificateSyncMaxRoutes limits new route admission across 32 hash buckets. It never removes history.
+	// Buckets differ by at most one slot. Zero uses 10000; otherwise at least 32.
 	DomainCertificateSyncMaxRoutes int `json:"domainCertificateSyncMaxRoutes,omitempty"`
 	// DomainCertificateSyncMessagesPerSecond is the rate shared by all certificate sessions on a CloudCore. Zero uses 1000.
 	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`

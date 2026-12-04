@@ -43,6 +43,13 @@ func Managed(secret *corev1.Secret) bool {
 		secret.Labels[constants.AppName] != "" && secret.Labels[constants.Domain] != ""
 }
 
+func validCertificatePayload(secret *corev1.Secret) bool {
+	// AppSD uses cert/key, including in existing Opaque Secrets. Also
+	// support Kubernetes TLS objects without requiring AppSD to migrate.
+	return len(secret.Data["cert"]) != 0 && len(secret.Data["key"]) != 0 ||
+		secret.Type == corev1.SecretTypeTLS && len(secret.Data[corev1.TLSCertKey]) != 0 && len(secret.Data[corev1.TLSPrivateKeyKey]) != 0
+}
+
 // Controller publishes immutable certificate delivery plans. The supplied
 // informer must cover the configured Secret namespaces and be started by the
 // caller. The durable catalog is stored only in its configured namespace.
@@ -59,10 +66,11 @@ type Controller struct {
 
 	// Only accessed by the reconciliation goroutine. Keep no Secret data for
 	// quota-blocked sources across refreshes.
-	catalog  *catalog
-	blocked  map[sourceKey]confirmation
-	mu       sync.RWMutex
-	snapshot *Snapshot
+	catalog   *catalog
+	blocked   map[sourceKey]confirmation
+	mu        sync.RWMutex
+	snapshot  *Snapshot
+	allowLive bool // False after a failed refresh that could not validate the catalog.
 }
 
 // Option configures a certificate sync controller before it starts.
@@ -171,6 +179,22 @@ func (c *Controller) hasHistory(namespace, name string) bool {
 	return false
 }
 
+// CanDeliverLive confirms that the current plan and informer still agree
+// about the key, and that the last refresh validated its durable routes.
+func (c *Controller) CanDeliverLive(id SourceID, revision uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.allowLive || c.snapshot == nil || c.lister == nil {
+		return false
+	}
+	p := c.snapshot.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
+	if p == nil || p.changed > revision || p.live == "" {
+		return false
+	}
+	secret, err := c.lister.Secrets(id.Namespace).Get(id.Name)
+	return err == nil && stateOf(secret) == p.state
+}
+
 // ProtectUnmanagedReplacement consults the same informer used by the legacy
 // delivery path. It guards pending typed deletes while refresh is debouncing.
 func (c *Controller) ProtectUnmanagedReplacement(id SourceID) bool {
@@ -237,6 +261,13 @@ func (c *Controller) refresh(ctx context.Context) error {
 		}
 		return c.reconcile(ctx, attempt)
 	})
+	if err != nil {
+		if _, quotaOnly := err.(catalogQuotaError); !quotaOnly {
+			c.mu.Lock()
+			c.allowLive = false
+			c.mu.Unlock()
+		}
+	}
 	if c.reportStatus != nil {
 		c.reportStatus(err == nil)
 	}
@@ -244,11 +275,12 @@ func (c *Controller) refresh(ctx context.Context) error {
 }
 
 type sourceState struct {
-	exists  bool
-	uid     types.UID
-	version string
-	managed bool
-	route   route
+	exists      bool
+	uid         types.UID
+	version     string
+	managed     bool
+	deliverable bool
+	route       route
 }
 
 func stateOf(secret *corev1.Secret) sourceState {
@@ -257,6 +289,7 @@ func stateOf(secret *corev1.Secret) sourceState {
 	}
 	state := sourceState{exists: true, uid: secret.UID, version: secret.ResourceVersion, managed: Managed(secret)}
 	if state.managed {
+		state.deliverable = validCertificatePayload(secret)
 		node, directed := secret.Labels[constants.NodeName]
 		state.route = route{
 			Namespace:  secret.Namespace,
@@ -315,7 +348,7 @@ type sourceInput struct {
 
 func (s *sourceInput) confirm(secret *corev1.Secret) error {
 	s.state = stateOf(secret)
-	if !s.state.managed {
+	if !s.state.deliverable {
 		return nil
 	}
 	var err error
@@ -393,8 +426,9 @@ func (c *Controller) cachedSources(catalog *catalog) (map[sourceKey]sourceState,
 
 func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) error {
 	previous := c.Snapshot()
-	configMaps := c.client.CoreV1().ConfigMaps(c.namespace)
-	catalog, err := readCatalog(ctx, configMaps, c.catalog)
+	core := c.client.CoreV1()
+	configMaps := core.ConfigMaps(c.namespace)
+	catalog, err := readCatalogWithMetadata(ctx, configMaps, c.catalog, core.RESTClient(), c.namespace)
 	if err != nil {
 		return err
 	}
@@ -435,7 +469,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			input.old = previous.bySource[key]
 		}
 		if old := input.old; old != nil && old.state == input.cached && old.binding == input.binding && equalRoutes(old.routes, input.routes) &&
-			(!old.state.managed || old.live != "") {
+			(!old.state.deliverable || old.live != "") {
 			input.state, input.live = old.state, old.live
 		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && blocked.binding == input.binding && equalRoutes(blocked.routes, input.routes) &&
 			quota.blocks(blocked.state.route.bucket(), 0) {
@@ -452,6 +486,10 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			needed = append(needed, input)
 		}
 	}
+	// For incremental updates, compare the wanted set to the known native
+	// population, not a fixed threshold that makes 16 updates fetch 10k bodies.
+	// Count native Secrets in the informer, including unmanaged objects.
+	selector := labels.SelectorFromSet(labels.Set{constants.ConfigType: constants.Native})
 	// A catalog from another replica may be newer than the local informer.
 	// Confirm after reading it rather than interpreting watch lag as absence.
 	// This is not a transaction: changes after confirmation are handled by a
@@ -462,7 +500,14 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		for n < len(needed) && needed[n].key.namespace == namespace {
 			n++
 		}
-		list := (previous == nil && !attempt.listed[namespace]) || n >= bulkConfirmation
+		list := previous == nil && !attempt.listed[namespace]
+		if !list && n >= bulkConfirmation {
+			native, err := c.lister.Secrets(namespace).List(selector)
+			if err != nil {
+				return err
+			}
+			list = n >= (len(native)+3)/4
+		}
 		if err := c.confirmNamespace(ctx, namespace, needed[:n], list); err != nil {
 			return err
 		}
@@ -475,7 +520,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 
 	var pending []route
 	for _, input := range inputs {
-		if input.state.managed {
+		if input.state.deliverable {
 			if _, registered := catalog.routes[input.state.route]; !registered {
 				pending = append(pending, input.state.route)
 			}
@@ -503,7 +548,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		active := input.binding
 		var preserved route
 		var rejected bool
-		if input.state.managed {
+		if input.state.deliverable {
 			r := input.state.route
 			if _, added := registered.added[r]; added {
 				routes = append(append([]route(nil), routes...), r)
@@ -554,16 +599,21 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	c.blocked = blocked
 	if changed {
 		next.indexRecipients()
-		c.mu.Lock()
-		c.snapshot = next
-		c.mu.Unlock()
 	}
+	c.mu.Lock()
+	if changed {
+		c.snapshot = next
+	}
+	c.allowLive = true
+	c.mu.Unlock()
 	if registered.overfull || registered.blocked > 0 {
-		return fmt.Errorf("certificate route catalog quota (limit %d): %d new routes blocked; existing history above a bucket's share: %t",
-			c.routeLimit, registered.blocked, registered.overfull)
+		return catalogQuotaError{fmt.Errorf("certificate route catalog quota (limit %d): %d new routes blocked; existing history above a bucket's share: %t",
+			c.routeLimit, registered.blocked, registered.overfull)}
 	}
 	return nil
 }
+
+type catalogQuotaError struct{ error }
 
 func sortRoutes(routes []route) {
 	sort.Slice(routes, func(i, j int) bool {

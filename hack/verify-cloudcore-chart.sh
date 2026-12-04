@@ -25,7 +25,18 @@ expect_failure() {
   fi
 }
 
-render >/dev/null
+default="$(render)"
+if grep -Eq '(objectSyncNamespace|stateNamespace):' <<<"$default"; then
+  echo "default Helm config must omit optional CloudHub namespace overrides" >&2
+  exit 1
+fi
+scoped="$(render --set "$hub.objectSyncNamespace=canary" --set "$hub.stateNamespace=canary-state")"
+grep -Fq 'objectSyncNamespace: "canary"' <<<"$scoped"
+grep -Fq 'stateNamespace: "canary-state"' <<<"$scoped"
+expect_failure 'stateNamespace must be separate' "${catalog[@]}" "${sources[@]}" --set "$hub.stateNamespace=cert-catalog"
+expect_failure 'stateNamespace must be separate' "${catalog[@]}" "${sources[@]}" --set "$hub.stateNamespace=app-certs"
+expect_failure 'requires cloudCore.modules.cloudHub.websocket' "${catalog[@]}" "${sources[@]}" --set "$hub.quic.enable=true"
+expect_failure 'dynamicController.enable must be false' --set "$hub.objectSyncNamespace=canary" --set cloudCore.modules.dynamicController.enable=true
 for quota in 0 32; do
   render "${catalog[@]}" "${sources[@]}" --set "$hub.domainCertificateSyncMaxRoutes=$quota" >/dev/null
 done

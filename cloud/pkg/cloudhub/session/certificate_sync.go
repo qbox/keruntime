@@ -50,12 +50,16 @@ type certificateStream struct {
 	catalog     *certsync.Controller
 	limit       *rate.Limiter
 	repairLimit *rate.Limiter
+	revokeLimit *rate.Limiter
 	access      CertificateAccess
 }
 
 // WithCertificateSync must be called before publishing or starting the session.
-func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit, repairLimit *rate.Limiter) {
+func (ns *NodeSession) WithCertificateSync(catalog *certsync.Controller, limit, repairLimit *rate.Limiter, revokeLimit ...*rate.Limiter) {
 	ns.certificateSync = &certificateStream{catalog: catalog, limit: limit, repairLimit: repairLimit}
+	if len(revokeLimit) != 0 {
+		ns.certificateSync.revokeLimit = revokeLimit[0]
+	}
 }
 
 // SetCertificateAccess installs the session's authorization check before it starts.
@@ -103,7 +107,9 @@ func (ns *NodeSession) syncCertificates() {
 		setStatus(status)
 		if status == CertificateExpired {
 			// An established connection cannot present a replacement certificate.
-			<-ns.ctx.Done()
+			// Reconnect so a renewed client certificate can be presented.
+			ns.SetTerminateErr(CertificateExpiredErr)
+			ns.Terminating()
 			return
 		}
 		if status.canRevoke() {
@@ -153,8 +159,9 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source cert
 		if !status.canRevoke() {
 			return errCertificateIneligible
 		}
-		if msg.GetOperation() != beehivemodel.DeleteOperation && status != CertificateNodeReady {
-			return errCertificateNotReady
+		if msg.GetOperation() != beehivemodel.DeleteOperation &&
+			(status != CertificateNodeReady || (stream.catalog != nil && !stream.catalog.CanDeliverLive(source, revision))) {
+			return errCertificateNotReady // Defer the live update, not preceding tombstones.
 		}
 		return nil
 	}
@@ -171,8 +178,12 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source cert
 				return err
 			}
 		}
-		if stream.limit != nil {
-			if err := stream.limit.Wait(ctx); err != nil {
+		limiter := stream.limit
+		if msg.GetOperation() == beehivemodel.DeleteOperation && stream.revokeLimit != nil {
+			limiter = stream.revokeLimit
+		}
+		if limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
 				return err
 			}
 		}
@@ -190,7 +201,7 @@ func (ns *NodeSession) deliverCertificate(msg *beehivemodel.Message, source cert
 	}
 	// An ACK is still required after the edge writes/deletes the Secret.
 	err := ns.writeWithAck(msg, beforeWrite, 1)
-	if err == errCertificateSuperseded {
+	if errors.Is(err, errCertificateSuperseded) {
 		return nil // The newer plan will deliver this source at its own revision.
 	}
 	var writeErr transportWriteError

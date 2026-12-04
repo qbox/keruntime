@@ -58,6 +58,9 @@ func TestValidateDomainCertificateConfig(t *testing.T) {
 		edit        func(*v1alpha1.CloudHub)
 	}{
 		{"valid", "", func(*v1alpha1.CloudHub) {}},
+		{"dedicated state", "", func(c *v1alpha1.CloudHub) { c.StateNamespace = "core-state" }},
+		{"state overlaps catalog", "stateNamespace", func(c *v1alpha1.CloudHub) { c.StateNamespace = c.DomainCertificateSyncNamespace }},
+		{"state overlaps source", "stateNamespace", func(c *v1alpha1.CloudHub) { c.StateNamespace = c.DomainCertificateSyncSourceNamespaces[0] }},
 		{"missing allowlist", "domainCertificateSyncSourceNamespaces", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncSourceNamespaces = nil }},
 		{"invalid catalog", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.DomainCertificateSyncNamespace = "Bad_Namespace" }},
 		{"disabled CloudHub", "domainCertificateSyncNamespace", func(c *v1alpha1.CloudHub) { c.Enable = false }},

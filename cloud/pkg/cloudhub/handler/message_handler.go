@@ -50,7 +50,7 @@ func NewMessageHandler(
 	reliableClient reliableclient.Interface,
 	dispatcher dispatcher.MessageDispatcher,
 	certificateSync *certsync.Controller,
-	certificateRate, certificateRepairRate *rate.Limiter,
+	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter,
 	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
 	enqueueNodeConnection func(nodeconnection.Event)) Handler {
 	messageHandler := &messageHandler{
@@ -61,6 +61,7 @@ func NewMessageHandler(
 		certificateSync:       certificateSync,
 		certificateRate:       certificateRate,
 		certificateRepairRate: certificateRepairRate,
+		certificateRevokeRate: certificateRevokeRate,
 		certificateAccess:     certificateAccess,
 		enqueueNodeConnection: enqueueNodeConnection,
 	}
@@ -81,10 +82,10 @@ type messageHandler struct {
 	MessageDispatcher dispatcher.MessageDispatcher
 
 	// reliableClient
-	reliableClient                         reliableclient.Interface
-	certificateSync                        *certsync.Controller
-	certificateRate, certificateRepairRate *rate.Limiter
-	certificateAccess                      func(conn.ConnectionState, string) session.CertificateAccess
+	reliableClient                                                reliableclient.Interface
+	certificateSync                                               *certsync.Controller
+	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
+	certificateAccess                                             func(conn.ConnectionState, string) session.CertificateAccess
 
 	enqueueNodeConnection func(nodeconnection.Event)
 
@@ -172,7 +173,7 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	if mh.certificateSync != nil {
-		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate)
+		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate, mh.certificateRevokeRate)
 		nodeSession.SetCertificateAccess(access)
 	}
 
@@ -191,6 +192,10 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 		transport.OnReadTransportErr = onReadTransportErr
 	case *conn.QuicConnection:
 		transport.OnReadTransportErr = onReadTransportErr
+	default:
+		klog.Warningf("rejecting connection for node %q: unsupported CloudHub transport %T", nodeID, connection)
+		nodeSession.Terminating()
+		return
 	}
 
 	go mh.serveSession(nodeInfo, nodeSession, readFailed)

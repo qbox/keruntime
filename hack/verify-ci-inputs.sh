@@ -16,13 +16,29 @@ git diff --check "$base" HEAD
 
 unformatted=()
 while IFS= read -r -d '' file; do
-  if [[ "$file" != vendor/* ]] && [[ -n "$(gofmt -l "$file")" ]]; then
-    unformatted+=("$file")
+  [[ "$file" != vendor/* ]] || continue
+  if ! formatted="$(gofmt -l "$file")"; then
+    printf 'gofmt failed on %s\n' "$file" >&2
+    exit 1
   fi
+  [[ -z "$formatted" ]] || unformatted+=("$file")
 done < <(git diff --diff-filter=ACMR --name-only -z "$base" HEAD -- '*.go')
 if (( ${#unformatted[@]} )); then
   printf 'Run gofmt on:\n' >&2
   printf '%s\n' "${unformatted[@]}" >&2
+  exit 1
+fi
+
+# Guard the E2E fixture against init logs being parsed as the YAML document.
+source hack/lib/install.sh
+rendered="$(
+  printf '%s\n' '{"level":"error","message":"init log"}' '# default config' \
+    'apiVersion: edgecore.config.kubeedge.io/v1alpha2' 'kind: EdgeCore' | extract_default_config
+)"
+expected=$'apiVersion: edgecore.config.kubeedge.io/v1alpha2\nkind: EdgeCore'
+[[ "$rendered" == "$expected" ]]
+if printf '%s\n' '{"level":"error","message":"init log only"}' | extract_default_config; then
+  echo "expected config extraction to reject missing YAML" >&2
   exit 1
 fi
 
