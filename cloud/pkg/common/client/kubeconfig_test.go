@@ -32,7 +32,7 @@ func TestBuildKubeEdgeConfigHonorsKubeconfigEnvironment(t *testing.T) {
 		{"", "https://192.0.2.1"},
 		{explicit, "https://192.0.2.2"},
 	} {
-		config, err := buildKubeEdgeConfig("", tc.path)
+		config, err := BuildKubeEdgeConfig("", tc.path)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -17,9 +17,11 @@
 KUBEEDGE_ROOT=$PWD
 WORKDIR=$(dirname $0)
 E2E_DIR=$(realpath $(dirname $0)/..)
-# keadm parses the test version as SemVer. Keep the local image tag in sync
-# without changing the repository's normal product image tagging.
-IMAGE_TAG=$(git describe --tags --match 'v[0-9]*')
+# The images built here contain the current EdgeCore config API. The
+# fork's historical v1.0.0 release tag is unrelated to that API version.
+release="$(awk -F'"' '/DefaultKubeEdgeVersion = / {print $2; exit}' "$KUBEEDGE_ROOT/keadm/cmd/keadm/app/cmd/common/constant.go")"
+test -n "$release"
+IMAGE_TAG="v${release}-ci.$(git rev-parse --short HEAD)"
 KUBEEDGE_VERSION=$IMAGE_TAG
 export KUBEEDGE_IMAGE_TAG="$IMAGE_TAG"
 CRI_ADDRESS="${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}"
