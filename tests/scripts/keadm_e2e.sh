@@ -26,7 +26,7 @@ CRI_ADDRESS="${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}"
 join_runtime=()
 ctr_address=()
 if [[ -n "$CRI_ADDRESS" ]]; then
-  join_runtime=(--remote-runtime-endpoint="unix://$CRI_ADDRESS" --cgroupdriver=systemd)
+  join_runtime=(--remote-runtime-endpoint="unix://$CRI_ADDRESS")
   ctr_address=(--address "$CRI_ADDRESS")
 fi
 

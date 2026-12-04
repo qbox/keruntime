@@ -48,7 +48,7 @@ var (
 
 func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespace ...string) {
 	initOnce.Do(func() {
-		kubeConfig, err := clientcmd.BuildConfigFromFlags(config.Master, config.KubeConfig)
+		kubeConfig, err := buildKubeEdgeConfig(config.Master, config.KubeConfig)
 		if err != nil {
 			klog.Errorf("Failed to build config, err: %v", err)
 			os.Exit(1)
@@ -80,6 +80,19 @@ func InitKubeEdgeClient(config *cloudcoreConfig.KubeAPIConfig, objectSyncNamespa
 		authKubeConfig.CAFile = kubeConfig.CAFile
 		authKubeConfig.ContentType = runtime.ContentTypeJSON
 	})
+}
+
+// BuildConfigFromFlags constructs explicit loading rules and does not read
+// KUBECONFIG when both flags are empty. Preserve in-cluster and configured
+// credentials, and honor KUBECONFIG for out-of-cluster deployments.
+func buildKubeEdgeConfig(master, kubeconfig string) (*rest.Config, error) {
+	if master == "" && kubeconfig == "" && os.Getenv(clientcmd.RecommendedConfigPathEnvVar) != "" {
+		if config, err := rest.InClusterConfig(); err == nil {
+			return config, nil
+		}
+		return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
+	}
+	return clientcmd.BuildConfigFromFlags(master, kubeconfig)
 }
 
 func GetKubeClient() kubernetes.Interface {

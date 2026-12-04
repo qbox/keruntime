@@ -24,7 +24,7 @@ kubeedge::version::get_version_info
 VERSION=${GIT_VERSION}
 join_runtime=()
 if [[ -n "${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}" ]]; then
-  join_runtime=(--remote-runtime-endpoint="unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS" --cgroupdriver=systemd)
+  join_runtime=(--remote-runtime-endpoint="unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS")
 fi
 
 function cleanup() {

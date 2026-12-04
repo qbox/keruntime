@@ -40,7 +40,6 @@ func CreateEdgeCoreConfigFile(nodeName string) error {
 	if socket := os.Getenv("KUBEEDGE_CI_CONTAINERD_ADDRESS"); socket != "" {
 		c.Modules.Edged.RemoteRuntimeEndpoint = "unix://" + socket
 		c.Modules.Edged.RemoteImageEndpoint = "unix://" + socket
-		c.Modules.Edged.TailoredKubeletConfig.CgroupDriver = edgecore.CGroupDriverSystemd
 	}
 	c.Modules.EdgeHub.TLSCAFile = "/tmp/edgecore/rootCA.crt"
 	c.Modules.EdgeHub.TLSCertFile = "/tmp/edgecore/kubeedge.crt"

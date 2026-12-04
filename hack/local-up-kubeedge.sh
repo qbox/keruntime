@@ -168,8 +168,7 @@ function start_edgecore {
     sed -i 's|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix:///var/run/dockershim.sock|' ${EDGE_CONFIGFILE}
   elif [[ -n "${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}" ]]; then
     sed -i -e "s|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" \
-      -e "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" \
-      -e 's|cgroupDriver: .*|cgroupDriver: systemd|' "${EDGE_CONFIGFILE}"
+      -e "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS|" "${EDGE_CONFIGFILE}"
   fi
 
   token=`kubectl get secret -nkubeedge tokensecret -o=jsonpath='{.data.tokendata}' | base64 -d`
