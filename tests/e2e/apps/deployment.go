@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
 
@@ -302,24 +301,20 @@ var _ = GroupDescribe("Application deployment test in E2E scenario", func() {
 			ginkgo.By(fmt.Sprintf("wait for pod of StatefulSet %s running", UID))
 			utils.WaitForPodsRunning(clientSet, podList, 240*time.Second)
 
-			deletePodName := fmt.Sprintf("%s-1", UID)
+			pods := clientSet.CoreV1().Pods(metav1.NamespaceDefault)
+			podName := fmt.Sprintf("%s-1", UID)
+			pod, err := pods.Get(context.TODO(), podName, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			for i := 0; i < 5; i++ {
-				ginkgo.By(fmt.Sprintf("delete pod %s", deletePodName))
-				err = utils.DeletePod(clientSet, "default", deletePodName)
-				gomega.Expect(err).To(gomega.BeNil())
-
-				ginkgo.By(fmt.Sprintf("wait for pod %s running again", fmt.Sprintf("%s-1", UID)))
-				err = wait.Poll(5*time.Second, 120*time.Second, func() (bool, error) {
-					pod, err := clientSet.CoreV1().Pods("default").Get(context.TODO(), deletePodName, metav1.GetOptions{})
-					if err != nil {
-						return false, err
-					}
-					if pod.Status.Phase == corev1.PodRunning {
-						return true, nil
-					}
-					return false, nil
+				ginkgo.By(fmt.Sprintf("delete pod %s (uid %s)", podName, pod.UID))
+				err = pods.Delete(context.TODO(), podName, metav1.DeleteOptions{
+					Preconditions: &metav1.Preconditions{UID: &pod.UID},
 				})
-				gomega.Expect(err).To(gomega.BeNil())
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				ginkgo.By(fmt.Sprintf("wait for a replacement of pod %s to run", podName))
+				pod, err = utils.WaitForReplacementPodRunning(pods, pod, constants.Interval, 120*time.Second)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			}
 		})
 	})
