@@ -23,11 +23,11 @@ COPY . /go/src/github.com/kubeedge/kubeedge
 RUN cp /go/src/github.com/kubeedge/kubeedge/build/conformance/kubernetes/kube_node_conformance_test.go \
     /go/src/github.com/kubeedge/kubeedge/tests/e2e/
 
-WORKDIR /go/src/github.com/kubeedge/kubeedge
+# Use the dependencies copied from the checked-in vendor directory.
 
-RUN CGO_ENABLED=0 GOFLAGS=-mod=vendor ginkgo build -ldflags "-w -s -extldflags -static" -r /go/src/github.com/kubeedge/kubeedge/tests/e2e
+RUN CGO_ENABLED=0 GO111MODULE=off ginkgo build -ldflags "-w -s -extldflags -static" -r /go/src/github.com/kubeedge/kubeedge/tests/e2e
 
-RUN CGO_ENABLED=0 go build -mod=vendor -v -o /usr/local/bin/node-e2e-runner -ldflags "$GO_LDFLAGS -w -s" \
+RUN CGO_ENABLED=0 GO111MODULE=off go build -v -o /usr/local/bin/node-e2e-runner -ldflags "$GO_LDFLAGS -w -s" \
    /go/src/github.com/kubeedge/kubeedge/build/conformance/node-e2e-runner
 
 FROM alpine:3.13

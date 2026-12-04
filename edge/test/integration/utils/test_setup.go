@@ -37,6 +37,11 @@ func CfgToFile(c *edgecore.EdgeCoreConfig) error {
 func CreateEdgeCoreConfigFile(nodeName string) error {
 	c := edgecore.NewDefaultEdgeCoreConfig()
 	c.Modules.Edged.HostnameOverride = nodeName
+	if socket := os.Getenv("KUBEEDGE_CI_CONTAINERD_ADDRESS"); socket != "" {
+		c.Modules.Edged.RemoteRuntimeEndpoint = "unix://" + socket
+		c.Modules.Edged.RemoteImageEndpoint = "unix://" + socket
+		c.Modules.Edged.TailoredKubeletConfig.CgroupDriver = edgecore.CGroupDriverSystemd
+	}
 	c.Modules.EdgeHub.TLSCAFile = "/tmp/edgecore/rootCA.crt"
 	c.Modules.EdgeHub.TLSCertFile = "/tmp/edgecore/kubeedge.crt"
 	c.Modules.EdgeHub.TLSPrivateKeyFile = "/tmp/edgecore/kubeedge.key"

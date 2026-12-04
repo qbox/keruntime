@@ -14,34 +14,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License
 
+set -euo pipefail
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd -P)"
-TEST_DIR=$(dirname $(dirname "${BASH_SOURCE[0]}"))
-APPS_CRD_DIR="${ROOT_DIR}/build/crds/apps"
-ENVTEST_DOWNLOAD_DIR="/tmp/envtest/bin"
-ENVTEST_BIN_DIR=""
+ENVTEST_BIN_DIR="${KUBEBUILDER_ASSETS:-}"
+if [[ -z "$ENVTEST_BIN_DIR" ]]; then
+    version=v1.24.2
+    archive="envtest-${version}-$(go env GOOS)-$(go env GOARCH).tar.gz"
+    release="https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-${version}"
+    temp_dir="$(mktemp -d)"
+    trap 'rm -rf "$temp_dir"' EXIT
 
-function do_preparation() {
-    which setup-envtest &> /dev/null || {
-        go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
-        sudo cp $GOPATH/bin/setup-envtest /usr/bin/
-    }
+    curl -fsSL --retry 3 "$release/$archive" -o "$temp_dir/$archive"
+    curl -fsSL --retry 3 "$release/$archive.sha512" -o "$temp_dir/$archive.sha512"
+    expected="$(awk '{print $1}' "$temp_dir/$archive.sha512")"
+    actual="$(shasum -a 512 "$temp_dir/$archive" | awk '{print $1}')"
+    if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+        echo "envtest archive checksum did not match" >&2
+        exit 1
+    fi
 
-    ENVTEST_BIN_DIR=$(setup-envtest use 1.22.1 --bin-dir=${ENVTEST_DOWNLOAD_DIR} -p path)
+    tar -xzf "$temp_dir/$archive" -C "$temp_dir"
+    apiserver="$(find "$temp_dir" -type f -name kube-apiserver -print -quit)"
+    if [[ -z "$apiserver" ]]; then
+        echo "envtest archive does not contain kube-apiserver" >&2
+        exit 1
+    fi
+    ENVTEST_BIN_DIR="$(dirname "$apiserver")"
+fi
 
-    which ginkgo &>/dev/null || {
-        go install github.com/onsi/ginkgo/ginkgo@latest
-        sudo cp $GOPATH/bin/ginkgo /usr/bin/
-    }
-}
-
-function run_test() {
-    modpkg="$(head -1 ${ROOT_DIR}/go.mod | awk '{print $2}')"/cloud/test/integration/controllermanager
-    ldflags="-X ${modpkg}.appsCRDDirectoryPath=${APPS_CRD_DIR} \
-             -X ${modpkg}.envtestBinDir=${ENVTEST_BIN_DIR}"
-
-    ginkgo --ldflags "${ldflags}" -v ${TEST_DIR}/controllermanager
-}
-
-do_preparation
-
-run_test
+cd "$ROOT_DIR"
+package=github.com/kubeedge/kubeedge/cloud/test/integration/controllermanager
+ldflags="-X '$package.appsCRDDirectoryPath=$ROOT_DIR/build/crds/apps' -X '$package.envtestBinDir=$ENVTEST_BIN_DIR'"
+go test -mod=vendor -count=1 -v -ldflags "$ldflags" "./cloud/test/integration/controllermanager"
