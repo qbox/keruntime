@@ -90,6 +90,12 @@ jobs:
 
       - run: make smallbuild
 
+      - name: Install ARM C cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf libc6-dev-arm64-cross libc6-dev-armhf-cross
+
       - run: make crossbuild
 
       - run: make crossbuild ARM_VERSION=GOARM7
@@ -135,6 +141,9 @@ jobs:
           verbose: true
 
 
+      - name: Set up EdgeCore integration test identity
+        run: hack/ci-edge-node-id.sh
+
       - run: make integrationtest
 
   e2e_test:
@@ -176,9 +185,9 @@ jobs:
         run: |
           docker load < /home/runner/build-tools/build-tools.tar
 
-      # for QUIC protocol, we will use docker as edgecore container runtime
-      # for WebSocket protocol, we will use containerd as edgecore container runtime
-      # just for covering both docker and CRI runtime e2e cases
+      - name: Start a compatible CRI runtime for EdgeCore E2E
+        run: hack/ci-containerd.sh
+
       - run: |
           export PROTOCOL=${{ matrix.PROTOCOL }}
           export CONTAINER_RUNTIME="remote"
@@ -255,6 +264,9 @@ jobs:
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: v3.4.0
+
+      - name: Start a compatible CRI runtime for keadm E2E
+        run: hack/ci-containerd.sh
 
       - run: make keadm_e2e
 

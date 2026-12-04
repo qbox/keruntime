@@ -166,6 +166,9 @@ function start_edgecore {
     sed -i 's|containerRuntime: .*|containerRuntime: docker|' ${EDGE_CONFIGFILE}
     sed -i 's|remoteImageEndpoint: .*|remoteImageEndpoint: unix:///var/run/dockershim.sock|' ${EDGE_CONFIGFILE}
     sed -i 's|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix:///var/run/dockershim.sock|' ${EDGE_CONFIGFILE}
+  elif [[ -n "${E2E_CRI_SOCKET:-}" ]]; then
+    sed -i "s|remoteImageEndpoint: .*|remoteImageEndpoint: unix://${E2E_CRI_SOCKET}|" "${EDGE_CONFIGFILE}"
+    sed -i "s|remoteRuntimeEndpoint: .*|remoteRuntimeEndpoint: unix://${E2E_CRI_SOCKET}|" "${EDGE_CONFIGFILE}"
   fi
 
   token=`kubectl get secret -nkubeedge tokensecret -o=jsonpath='{.data.tokendata}' | base64 -d`

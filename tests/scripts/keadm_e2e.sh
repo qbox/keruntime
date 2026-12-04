@@ -22,6 +22,7 @@ E2E_DIR=$(realpath $(dirname $0)/..)
 IMAGE_TAG=$(git describe --tags --match 'v[0-9]*')
 KUBEEDGE_VERSION=$IMAGE_TAG
 export KUBEEDGE_IMAGE_TAG="$IMAGE_TAG"
+cri_socket="${E2E_CRI_SOCKET:-/run/containerd/containerd.sock}"
 
 source "${KUBEEDGE_ROOT}/hack/lib/install.sh"
 
@@ -57,8 +58,8 @@ function build_image() {
   echo "save docker images to cri images"
   docker save kubeedge/cloudcore:$IMAGE_TAG > cloudcore.tar
   docker save kubeedge/installation-package:$IMAGE_TAG > installation-package.tar
-  sudo ctr -n=k8s.io image import cloudcore.tar
-  sudo ctr -n=k8s.io image import installation-package.tar
+  sudo ctr --address "$cri_socket" -n=k8s.io image import cloudcore.tar
+  sudo ctr --address "$cri_socket" -n=k8s.io image import installation-package.tar
   # load image to test cluster
   kind load docker-image docker.io/kubeedge/cloudcore:$IMAGE_TAG --name test
   kind load docker-image docker.io/kubeedge/installation-package:$IMAGE_TAG --name test
@@ -82,7 +83,7 @@ function start_kubeedge() {
   cd $KUBEEDGE_ROOT
   export TOKEN=$(sudo /usr/local/bin/keadm gettoken --kube-config=$KUBECONFIG)
   sudo systemctl set-environment CHECK_EDGECORE_ENVIRONMENT="false"
-  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION
+  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION --remote-runtime-endpoint="unix://${cri_socket}"
 
   # ensure edgenode is ready
   while true; do
