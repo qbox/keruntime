@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -54,6 +55,7 @@ func validCertificatePayload(secret *corev1.Secret) bool {
 // informer must cover the configured Secret namespaces and be started by the
 // caller. The durable catalog is stored only in its configured namespace.
 type Controller struct {
+	sourceGeneration uint64 // atomically incremented by informer events
 	namespace        string
 	client           kubernetes.Interface
 	informer         cache.SharedIndexInformer
@@ -66,11 +68,13 @@ type Controller struct {
 
 	// Only accessed by the reconciliation goroutine. Keep no Secret data for
 	// quota-blocked sources across refreshes.
-	catalog   *catalog
-	blocked   map[sourceKey]confirmation
-	mu        sync.RWMutex
-	snapshot  *Snapshot
-	allowLive bool // False after a failed refresh that could not validate the catalog.
+	catalog           *catalog
+	settledCatalog    *catalog
+	settledGeneration uint64
+	blocked           map[sourceKey]confirmation
+	mu                sync.RWMutex
+	snapshot          *Snapshot
+	allowLive         bool // False after a failed refresh that could not validate the catalog.
 }
 
 // Option configures a certificate sync controller before it starts.
@@ -133,6 +137,7 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 	}
 
 	signal := func() {
+		atomic.AddUint64(&c.sourceGeneration, 1)
 		select {
 		case c.dirty <- struct{}{}:
 		default:
@@ -213,7 +218,7 @@ func (c *Controller) Run(ctx context.Context) {
 		return
 	}
 	refresh := func() {
-		if err := c.refresh(ctx); err != nil && ctx.Err() == nil {
+		if err := c.refreshObserved(ctx, true); err != nil && ctx.Err() == nil {
 			klog.ErrorS(err, "Certificate sync refresh is degraded")
 		}
 	}
@@ -249,9 +254,14 @@ func (c *Controller) Snapshot() *Snapshot {
 }
 
 func (c *Controller) refresh(ctx context.Context) error {
+	return c.refreshObserved(ctx, false)
+}
+
+func (c *Controller) refreshObserved(ctx context.Context, skipStable bool) error {
 	attempt := &refreshAttempt{
-		confirmed: make(map[sourceKey]confirmation),
-		listed:    make(map[string]bool),
+		confirmed:  make(map[sourceKey]confirmation),
+		listed:     make(map[string]bool),
+		skipStable: skipStable, generation: atomic.LoadUint64(&c.sourceGeneration),
 	}
 	err := retry.OnError(retry.DefaultRetry, func(err error) bool {
 		return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
@@ -262,6 +272,7 @@ func (c *Controller) refresh(ctx context.Context) error {
 		return c.reconcile(ctx, attempt)
 	})
 	if err != nil {
+		c.settledCatalog = nil
 		if _, quotaOnly := err.(catalogQuotaError); !quotaOnly {
 			c.mu.Lock()
 			c.allowLive = false
@@ -307,8 +318,10 @@ func stateOf(secret *corev1.Secret) sourceState {
 // valid. An informer change or new history other than the route just confirmed
 // is evidence of a possible concurrent change and requires a fresh read.
 type refreshAttempt struct {
-	confirmed map[sourceKey]confirmation
-	listed    map[string]bool
+	skipStable bool
+	generation uint64
+	confirmed  map[sourceKey]confirmation
+	listed     map[string]bool
 }
 
 type confirmation struct {
@@ -432,6 +445,12 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if err != nil {
 		return err
 	}
+	// Always read catalog metadata for remote writes. Reuse the verified
+	// plan only if neither the catalog nor observed sources changed.
+	if attempt.skipStable && catalog == c.settledCatalog && attempt.generation == c.settledGeneration &&
+		attempt.generation == atomic.LoadUint64(&c.sourceGeneration) {
+		return nil
+	}
 	if previous != nil {
 		// The last snapshot may include successful appends that aren't yet in
 		// the decoded read cache. Do not silently lose any of their tombstones.
@@ -458,7 +477,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].less(keys[j]) })
 
-	quota := catalog.quota(c.routeLimit)
+	quota := catalog.quota(c.routeLimit, c.ownsNamespace)
 	inputs := make([]sourceInput, len(keys))
 	var needed []*sourceInput
 	for i, key := range keys {
@@ -560,10 +579,25 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		}
 		if live != "" && input.state.uid != "" {
 			active = binding{Route: input.state.route, UID: input.state.uid}
-		} else if rejected && active.preserves(input.state) {
-			// The same Secret and recipient scope still apply. Leave the
-			// previous key at the edge without replaying old key material.
-			preserved = active.Route
+		} else if input.state.managed && (rejected || !input.state.deliverable) {
+			// Do not revoke the last valid suffix just because a rotation
+			// was blocked or has an incomplete payload. Prefer our last
+			// admitted route while running; cold starts use the durable binding.
+			if old := input.old; old != nil && old.state.uid == input.state.uid &&
+				old.state.route.NodeScoped == input.state.route.NodeScoped &&
+				old.state.route.NodeName == input.state.route.NodeName {
+				if old.preserved.AppName != "" {
+					preserved = old.preserved
+				} else if old.binding.preserves(input.state) {
+					preserved = old.binding.Route
+				}
+			}
+			if preserved.AppName == "" && active.preserves(input.state) {
+				preserved = active.Route
+			}
+			if !active.preserves(input.state) {
+				active = active.inactive()
+			}
 		} else {
 			// True removals and scope/UID changes still revoke old keys.
 			// Retire the durable pointer before publishing any deletes.
@@ -609,6 +643,11 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if registered.overfull || registered.blocked > 0 {
 		return catalogQuotaError{fmt.Errorf("certificate route catalog quota (limit %d): %d new routes blocked; existing history above a bucket's share: %t",
 			c.routeLimit, registered.blocked, registered.overfull)}
+	}
+	if len(registered.added) == 0 && len(bindingUpdates) == 0 {
+		c.settledCatalog, c.settledGeneration = catalog, attempt.generation
+	} else {
+		c.settledCatalog = nil // Read back our writes before considering it stable.
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -185,21 +186,21 @@ func TestCertificatePrimaryScanYieldsAndResumes(t *testing.T) {
 	}
 	var r certificateReplay
 	var delivered []string
-	step := func() {
+	step := func(want error) {
 		t.Helper()
 		err := r.reconcile(context.Background(), "edge", p, time.Now, true, func(id certsync.SourceID, _ bool) error {
 			delivered = append(delivered, id.Name)
 			return nil
 		}, func() { t.Error("unexpected repair") })
-		if err != nil {
-			t.Fatal(err)
+		if !errors.Is(err, want) {
+			t.Fatalf("scan result = %v; want %v", err, want)
 		}
 	}
-	step()
+	step(errCertificateScanYield)
 	if len(delivered) != certificateScanBatch || r.scanned != 0 {
 		t.Fatalf("did not yield after %d sources: got %d", certificateScanBatch, len(delivered))
 	}
-	step()
+	step(nil)
 	if len(delivered) != len(p.sources) || r.scanned != 1 || delivered[len(delivered)-1] != p.sources[len(p.sources)-1].name {
 		t.Fatalf("did not finish at the next source: got %v", delivered)
 	}

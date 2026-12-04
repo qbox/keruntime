@@ -58,6 +58,21 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 		return
 	}
 
+	if gvr == corev1.SchemeGroupVersion.WithResource("secrets") && hubconfig.Config.IsStateCredential(object.GetNamespace(), object.GetName(), func(key string) bool {
+		switch secret := ret.(type) {
+		case *corev1.Secret:
+			_, ok := secret.Data[key]
+			return ok
+		case *unstructured.Unstructured:
+			_, found, _ := unstructured.NestedFieldNoCopy(secret.Object, "data", key)
+			return found
+		default:
+			return false
+		}
+	}) {
+		return
+	}
+
 	syncObjUID := getObjectUID(sync.Name)
 	if syncObjUID != string(object.GetUID()) {
 		sctl.gcOrphanedObjectSync(sync)

@@ -20,6 +20,8 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubeedge/kubeedge/common/constants"
 )
 
 // CloudCoreConfig indicates the config of cloudCore which get from cloudCore config file
@@ -193,6 +195,14 @@ type CloudHub struct {
 	DomainCertificateSyncMessagesPerSecond int `json:"domainCertificateSyncMessagesPerSecond,omitempty"`
 	// DomainCertificateSyncBurst is the burst capacity of the shared certificate limiter. Zero uses 100.
 	DomainCertificateSyncBurst int `json:"domainCertificateSyncBurst,omitempty"`
+}
+
+// ResolvedStateNamespace returns the namespace used for CloudHub persistent state.
+func (c CloudHub) ResolvedStateNamespace() string {
+	if c.StateNamespace != "" {
+		return c.StateNamespace
+	}
+	return constants.SystemNamespace
 }
 
 // ManagesDomainCertificateNamespace reports whether the dedicated certificate stream owns Secrets in namespace.

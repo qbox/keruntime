@@ -49,6 +49,7 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	ordinary := directed.DeepCopy()
 	ordinary.Name = "ordinary"
 	delete(ordinary.Labels, constants.Domain)
+	delete(ordinary.Labels, constants.NodeName)
 	outsideSource := broadcast.DeepCopy()
 	outsideSource.Namespace = "outside"
 	secrets := []*v1.Secret{broadcast, directed, emptyTarget, ordinary, outsideSource}
@@ -85,8 +86,8 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	hubconfig.Config = hubconfig.Configure{}
 	uc.dispatchSecretList("node", secrets)
 	uc.dispatchConfigMapList("node", configMaps)
-	if got, want := len(layer.sent), len(secrets)+len(configMaps); got != want || layer.sent[got-1].GetContent() != prefixOnly {
-		t.Errorf("disabled feature: expected all Secrets and ConfigMaps, got %d messages", got)
+	if got, want := len(layer.sent), len(secrets)+len(configMaps)-2; got != want || layer.sent[got-1].GetContent() != prefixOnly {
+		t.Errorf("disabled feature: expected eligible Secrets and all ConfigMaps, got %d messages", got)
 	}
 
 	hubconfig.Config.DomainCertificateSyncNamespace = catalogNamespace
@@ -151,6 +152,38 @@ func TestDomainCertificateLegacyRoutes(t *testing.T) {
 	for _, cm := range []*v1.ConfigMap{catalog, otherNamespace} {
 		if obj, err := kubeClientGet(uc, cm.Namespace, cm.Name, model.ResourceTypeConfigmap, model.Message{}); err != nil || obj != cm {
 			t.Errorf("disabled feature excluded ConfigMap %s/%s: %v", cm.Namespace, cm.Name, err)
+		}
+	}
+}
+
+func TestCloudHubCredentialsStayOutOfLegacySecretPaths(t *testing.T) {
+	oldConfig := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = oldConfig })
+	hubconfig.Config = hubconfig.Configure{}
+	hubconfig.Config.StateNamespace = "state"
+	secrets := []*v1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "state", Name: hubconfig.CaSecretName}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "kubeedge", Name: hubconfig.TokenSecretName}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "another-state", Name: hubconfig.CloudCoreSecretName},
+			Data: map[string][]byte{hubconfig.CloudCoreKeyDataName: []byte("not-for-edge")}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "workloads", Name: hubconfig.CaSecretName}},
+	}
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, secret := range secrets {
+		if err := index.Add(secret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	layer := &certsyncRecordingLayer{}
+	controller := &UpstreamController{messageLayer: layer, secretLister: corelisters.NewSecretLister(index)}
+	controller.dispatchSecretList("edge", secrets)
+	if len(layer.sent) != 1 || layer.sent[0].GetContent() != secrets[3] {
+		t.Fatal("reconnect should replay only the ordinary same-named Secret")
+	}
+	for _, secret := range secrets[:3] {
+		_, err := kubeClientGet(controller, secret.Namespace, secret.Name, model.ResourceTypeSecret, model.Message{})
+		if !errors.IsNotFound(err) {
+			t.Fatalf("credential query should be hidden: %s/%s: %v", secret.Namespace, secret.Name, err)
 		}
 	}
 }

@@ -27,8 +27,8 @@ modules:
     enable: false
 ```
 
-Omit `domainCertificateSyncNamespace` (or set it to an empty string) to keep
-legacy sync. Enable CloudHub and WebSocket, and disable QUIC: the bundled
+Omit `domainCertificateSyncNamespace` (or set it to an empty string) and
+clear the source list and node key pins to use legacy sync. Enable CloudHub and WebSocket, and disable QUIC: the bundled
 QUIC transport cannot authenticate the client certificate for this stream.
 DynamicController must also be disabled. Its edge-facing MetaServer API
 forwards Kubernetes operations as CloudCore, including writes and reads that
@@ -36,7 +36,9 @@ could bypass the managed Secret restrictions. CloudCore rejects configurations
 that enable both. Leave certificate sync disabled where QUIC or
 DynamicController is required. Both the catalog namespace
 and source namespaces must be DNS-1123 labels; the source list must be nonempty
-and must not contain duplicates. `domainCertificateSyncMaxRoutes` must be `0`
+and must not contain duplicates. The catalog and source namespaces must
+be distinct from each other and from the CloudHub state namespace, even
+when the latter defaults to `kubeedge`. `domainCertificateSyncMaxRoutes` must be `0`
 (use the default of 10000) or at least 32. Set the same fields under
 `cloudCore.modules.cloudHub` in Helm values. CloudCore uses the shared
 cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
@@ -45,9 +47,10 @@ and `get` on the allowlisted source Secrets. Do not restrict Secret
 delivery will fail. It also needs `list/watch` on Nodes and
 `get/list/create/update` on ConfigMaps in the catalog namespace. The standard
 CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
-ConfigMap writes there to CloudCore and trusted operators. A writer can create a
-malformed marked shard that prevents refresh from publishing new rotations or
-revocations. The chart does not create the namespace or narrow the standard
+ConfigMap writes there to CloudCore and trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
+rotations or revocations. A well-formed but incorrect history or binding can
+also affect revocation, especially after a restart when there is no trusted
+in-memory snapshot. The chart does not create the namespace or narrow the standard
 CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
 configured catalog namespace and only with both the reserved
 `kubeedge-certsync-routes-` prefix and a `certsync.kubeedge.io/catalog` label
@@ -58,8 +61,12 @@ This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
 `native`, and both `appName` and `domain` are non-empty. The stream requires a nonempty
 AppSD `cert`/`key` pair, or a `kubernetes.io/tls` Secret with nonempty
 `tls.crt`/`tls.key`. It sends only these payload keys and AppSD expiration
-fields. A malformed payload with matching labels is not sent, including
-through legacy delivery. Restrict Secret create, update and patch in these
+fields. Standard TLS keys are also emitted as `cert`/`key` for existing AppSD
+readers when that pair is missing or incomplete. A malformed payload with
+matching labels is not sent on either path. For the same Secret UID and
+recipient scope, an incomplete rotation retains the last admitted suffix
+without replaying old private key bytes. Actual deletion, replacement or
+recipient scope changes still revoke the old routes. Restrict Secret create, update and patch in these
 namespaces to trusted certificate producers. `nodeName` absent means
 all eligible connected edge nodes. A non-empty `nodeName` limits updates to
 that node and requires the client key binding described below. An explicitly
@@ -136,7 +143,10 @@ updates and exact-key deletions over the existing edge connection protocol. It
 requires ACKs within each source; a missing ACK backs off only that source
 and lets other sources proceed. Each connection retains up to 32 active retry
 sources. When the set fills or a source exhausts five attempts, CloudCore logs
-that background repair was scheduled. The primary scan yields after 64 sources. Repair starts after one minute and
+that background repair was scheduled. After 64 sources the primary scan
+rechecks authorization and the current
+plan and resumes promptly when it has more work. The idle poll interval does
+not cap the replay rate. Repair starts after one minute and
 revisits up to eight sources per poll in the affected source and revision
 ranges, which can include already applied sources. Repair is capped at 5%
 of the configured replica rate and counts against the delivery budget. With
@@ -174,8 +184,8 @@ generate about 5 million messages. At 1,000 messages/s that is at least
 ACK times and history counts to size canary batches. Replay intentionally has
 no TTL, compression, or window of parallel writes across sources yet.
 
-The route limit is divided
-across 32 hash buckets, so a bucket can fill before reaching the total. When a
+The admission quota counts routes from the current source allowlist and is
+divided across 32 hash buckets, so a bucket can fill before reaching the total. When a
 bucket is full, new routes in that bucket are withheld. If the configured limit
 is lowered so that any bucket's existing history exceeds its new share,
 **all** new routes are withheld until the limit is raised above the existing
@@ -209,7 +219,9 @@ key delivery until a successful refresh. Live keys also must match the
 informer-observed Secret at send time. Quota-only rejections do not pause
 delivery for previously admitted routes. The catalog uses most-recent,
 paginated lists and reads only metadata and changed ConfigMaps after its
-initial read. Initial and large reconciliations list complete Secret objects
+initial read. If the catalog and observed sources are unchanged, a stable
+replica skips source reconciliation. Changed catalogs still rebuild the
+validated indexes and check for lost history. Initial and large reconciliations list complete Secret objects
 with `configType=native`, including native Secrets not managed by certificate
 sync. Unmatched known names use targeted full GETs
 for small sets or a paged metadata-only LIST for larger sets. The latter does
@@ -315,7 +327,8 @@ namespace exclusive to CloudCore because it contains the CA private key
 and join token. It cannot also be a configured certificate source or
 catalog namespace. Use `keadm gettoken --namespace <state-namespace>` with
 this version of keadm. Older versions and commands without this flag only
-read from `kubeedge`.
+read from `kubeedge`. When running the external iptables manager, pass the
+same namespace with `--state-namespace`.
 
 ## CI gates
 

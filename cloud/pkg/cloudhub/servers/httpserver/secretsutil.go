@@ -14,25 +14,21 @@ import (
 
 	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
-	"github.com/kubeedge/kubeedge/common/constants"
 )
 
 func stateNamespace() string {
-	if h := hubconfig.Config.CloudHub; h.StateNamespace != "" {
-		return h.StateNamespace
-	}
-	return constants.SystemNamespace
+	return hubconfig.Config.ResolvedStateNamespace()
 }
 
 const (
-	TokenSecretName      string = "tokensecret"
-	TokenDataName        string = "tokendata"
-	CaSecretName         string = "casecret"
-	CloudCoreSecretName  string = "cloudcoresecret"
+	TokenSecretName      string = hubconfig.TokenSecretName
+	TokenDataName        string = hubconfig.TokenDataName
+	CaSecretName         string = hubconfig.CaSecretName
+	CloudCoreSecretName  string = hubconfig.CloudCoreSecretName
 	CaDataName           string = "cadata"
-	CaKeyDataName        string = "cakeydata"
+	CaKeyDataName        string = hubconfig.CaKeyDataName
 	CloudCoreCertName    string = "cloudcoredata"
-	CloudCoreKeyDataName string = "cloudcorekeydata"
+	CloudCoreKeyDataName string = hubconfig.CloudCoreKeyDataName
 )
 
 func GetSecret(secretName string, ns string) (*corev1.Secret, error) {

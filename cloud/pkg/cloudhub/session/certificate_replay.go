@@ -180,6 +180,7 @@ func (r *certificateReplay) reconcile(ctx context.Context, node string, plan cer
 		}
 		return attempt(id, repair)
 	}
+	yielded := false
 	if latest := plan.Revision(); latest > r.scanned {
 		if r.scanThrough == 0 {
 			r.scanThrough = latest
@@ -199,7 +200,9 @@ func (r *certificateReplay) reconcile(ctx context.Context, node string, plan cer
 		switch {
 		case err == nil:
 			r.scanned, r.scanThrough, r.scanAfter = r.scanThrough, 0, certsync.SourceID{}
-		case !errors.Is(err, errCertificateScanYield):
+		case errors.Is(err, errCertificateScanYield):
+			yielded = true
+		default:
 			return err
 		}
 	}
@@ -227,7 +230,13 @@ func (r *certificateReplay) reconcile(ctx context.Context, node string, plan cer
 		r.repair.start()
 		r.repairAt = time.Time{}
 	}
-	return r.repair.run(node, plan, certificateRecoveryBatch, func(id certsync.SourceID) error {
+	if err := r.repair.run(node, plan, certificateRecoveryBatch, func(id certsync.SourceID) error {
 		return unlessPending(id, true)
-	})
+	}); err != nil {
+		return err
+	}
+	if yielded {
+		return errCertificateScanYield
+	}
+	return nil
 }

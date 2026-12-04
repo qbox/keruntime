@@ -132,6 +132,9 @@ func (ns *NodeSession) syncCertificates() {
 				}, func() {
 					klog.Warningf("domain certificate sync for node %s: retry capacity or attempt budget exceeded; scheduled background repair", ns.nodeID)
 				})
+				if errors.Is(err, errCertificateScanYield) {
+					continue // Recheck access and the catalog, without a five-second pause.
+				}
 				if err != nil && !errors.Is(err, errCertificateIneligible) {
 					return
 				}

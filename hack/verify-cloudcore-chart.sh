@@ -41,6 +41,11 @@ for quota in 0 32; do
   render "${catalog[@]}" "${sources[@]}" --set "$hub.domainCertificateSyncMaxRoutes=$quota" >/dev/null
 done
 expect_failure 'non-empty namespace list' "${catalog[@]}"
+expect_failure 'domainCertificateSyncNamespace is required' "${sources[@]}"
+expect_failure 'domainCertificateSyncNamespace is required' --set "$hub.domainCertificateSyncNodeKeyPins.edge[0]=pin"
+expect_failure 'stateNamespace must be separate' "${catalog[@]}" --set "$hub.domainCertificateSyncSourceNamespaces[0]=kubeedge"
+expect_failure 'stateNamespace must be separate' --set "$hub.domainCertificateSyncNamespace=kubeedge" "${sources[@]}"
+expect_failure 'catalog namespace must be separate' "${catalog[@]}" --set "$hub.domainCertificateSyncSourceNamespaces[0]=cert-catalog"
 expect_failure 'non-empty namespace list' "${catalog[@]}" --set-string "$hub.domainCertificateSyncSourceNamespaces=app-certs"
 expect_failure 'duplicate namespaces' "${catalog[@]}" "${sources[@]}" --set "$hub.domainCertificateSyncSourceNamespaces[1]=app-certs"
 expect_failure 'DNS-1123 namespace labels' "${catalog[@]}" --set "$hub.domainCertificateSyncSourceNamespaces[0]=Invalid"

@@ -347,7 +347,12 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 		return
 	}
 	for _, secret := range secretList {
-		if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
+		if hubconfig.Config.IsStateSecret(secret) ||
+			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
+			continue
+		}
+		if node, directed := secret.Labels[constants.NodeName]; directed && secret.Labels[constants.ConfigType] == constants.Native &&
+			(node == "" || node != nodeId) {
 			continue
 		}
 		appName, domain := parseNativeLabels(secret.Labels)
@@ -757,7 +762,8 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 		if err != nil {
 			return nil, err
 		}
-		if hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret) {
+		if hubconfig.Config.IsStateSecret(secret) ||
+			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
 			// Edge MetaManager caches successful query responses under the same
 			// native certificate key. Keep that cache owned by certificate sync.
 			return nil, errors.NewNotFound(v1.Resource(model.ResourceTypeSecret), name)
