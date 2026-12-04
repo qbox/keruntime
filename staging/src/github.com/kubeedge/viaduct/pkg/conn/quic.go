@@ -44,6 +44,8 @@ type QuicConnection struct {
 	autoRoute          bool
 	OnReadTransportErr func(nodeID, projectID string)
 	locker             sync.Mutex
+	closeOnce          sync.Once
+	closeErr           error
 }
 
 // NewQuicConn new quic connection
@@ -256,9 +258,13 @@ func (conn *QuicConnection) handleMessage(stream *smgr.Stream) {
 // Close will cancel write and read
 // close the session
 func (conn *QuicConnection) Close() error {
-	conn.state.State = api.StatDisconnected
-	conn.streamManager.Destroy()
-	return conn.session.Close()
+	conn.closeOnce.Do(func() {
+		conn.state.State = api.StatDisconnected
+		// Closing the session first unblocks any stream acquisition.
+		conn.closeErr = conn.session.Close()
+		conn.streamManager.Destroy()
+	})
+	return conn.closeErr
 }
 
 // WriteMessageSync write sync message
@@ -319,7 +325,7 @@ func (conn *QuicConnection) WriteMessageAsync(msg *model.Message) error {
 // ReadMessage read message from fifo
 // it will blocked when no message received
 func (conn *QuicConnection) ReadMessage(msg *model.Message) error {
-	return conn.messageFifo.Get(msg)
+	return conn.messageFifo.GetContext(conn.session.Sess.Context(), msg)
 }
 
 func (conn *QuicConnection) SetReadDeadline(t time.Time) error {
