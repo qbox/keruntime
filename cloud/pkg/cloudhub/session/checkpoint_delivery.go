@@ -26,6 +26,7 @@ const (
 	checkpointACKBudget       = 10 * time.Second
 	checkpointACKAttempts     = 3
 	checkpointACKCapacity     = 32
+	checkpointDeleteCapacity  = 32
 	checkpointPrepareWindow   = 30 * time.Second
 	checkpointPrepareCapacity = 256
 )
@@ -54,6 +55,7 @@ func (ns *NodeSession) WithCheckpointStore(store *checkpoint.Store) {
 	ns.checkpointStore = store
 	if store != nil {
 		ns.checkpointACKs = make(chan onDemandAck, checkpointACKCapacity)
+		ns.checkpointDeletes = make(chan onDemandAck, checkpointDeleteCapacity)
 		ns.checkpointRetries = make(map[string]preparationRetry)
 	}
 }
@@ -73,7 +75,7 @@ func (ns *NodeSession) checkpointReference(msg *beehivemodel.Message) (checkpoin
 	}
 	ref.Name = checkpoint.Name(ns.nodeID, uid)
 	if !ns.checkpointStore.Allows(ref.Key) {
-		return checkpoint.Reference{}, errCheckpointScope
+		return checkpoint.Reference{}, fmt.Errorf("%w: namespace %q", errCheckpointScope, ref.Namespace)
 	}
 	if msg.GetOperation() == beehivemodel.DeleteOperation {
 		return ref, nil
@@ -108,6 +110,7 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 		// In particular the orphan-Pod producer must report the old Pod's UID.
 		if errors.Is(err, errCheckpointScope) {
 			monitor.ObjectSyncDeliveryEvents.WithLabelValues("scope_rejected").Inc()
+			klog.Warningf("rejecting reliable message %s for node %s: %v", msg.GetID(), ns.nodeID, err)
 			return nil
 		}
 		if uid, _ := common.GetMessageUID(*msg); deleted && uid == "" {
@@ -127,7 +130,7 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 
 	retry := ns.checkpointRetries[key]
 	if retry.id != msg.GetID() {
-		retry = preparationRetry{id: msg.GetID(), expires: time.Now().Add(checkpointPrepareWindow)}
+		retry = preparationRetry{id: msg.GetID(), expires: time.Now().Add(nextCheckpointPrepareWindow())}
 	}
 	if !time.Now().Before(retry.expires) {
 		delete(ns.checkpointRetries, key)
@@ -161,7 +164,10 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 			return ns.sendUntracked(copyMsg, msg, key, "untracked_prepare_exhausted", err)
 		}
 		if _, exists := ns.checkpointRetries[key]; !exists && len(ns.checkpointRetries) >= checkpointPrepareCapacity {
-			return ns.sendUntracked(copyMsg, msg, key, "untracked_prepare_queue_full", err)
+			ns.clearExpiredCheckpointRetries(time.Now())
+			if len(ns.checkpointRetries) >= checkpointPrepareCapacity {
+				return ns.sendUntracked(copyMsg, msg, key, "untracked_prepare_queue_full", err)
+			}
 		}
 		if ns.isCurrentMessage(key, msg) {
 			ns.checkpointRetries[key] = retry
@@ -185,12 +191,24 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 	if !ns.isCurrentMessage(key, msg) {
 		return nil
 	}
+	// This ACK worker is the sole producer. Reserve capacity logically
+	// before sending a tracked deletion: the persistence worker can only
+	// remove entries while the wire ACK is in flight.
+	if deleted && record.UID != "" && len(ns.checkpointDeletes) == cap(ns.checkpointDeletes) {
+		monitor.ObjectSyncDeliveryEvents.WithLabelValues("delete_persist_backpressure").Inc()
+		ns.nodeMessagePool.AckMessageQueue.AddAfter(key, time.Second+time.Duration(rand.Int63n(int64(time.Second))))
+		return errCheckpointRequeued
+	}
 	if err = ns.writeWithAck(copyMsg, nil, 5); err != nil {
 		return err
 	}
 	// A delete without a checkpoint only needs confirmation from the edge.
 	if record.UID != "" {
 		ack := onDemandAck{key: ref.Key, record: record, version: msg.GetResourceVersion(), deleted: deleted}
+		if deleted {
+			ns.checkpointDeletes <- ack
+			return nil
+		}
 		select {
 		case ns.checkpointACKs <- ack:
 		default:
@@ -198,6 +216,19 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 		}
 	}
 	return nil
+}
+
+func nextCheckpointPrepareWindow() time.Duration {
+	spread := checkpointPrepareWindow / 5
+	return checkpointPrepareWindow - spread + time.Duration(rand.Int63n(int64(2*spread+1)))
+}
+
+func (ns *NodeSession) clearExpiredCheckpointRetries(now time.Time) {
+	for key, retry := range ns.checkpointRetries {
+		if !now.Before(retry.expires) {
+			delete(ns.checkpointRetries, key)
+		}
+	}
 }
 
 func (ns *NodeSession) isCurrentMessage(key string, msg *beehivemodel.Message) bool {
@@ -227,6 +258,8 @@ func (ns *NodeSession) persistCheckpointACKs() {
 		select {
 		case <-ns.ctx.Done():
 			return
+		case ack := <-ns.checkpointDeletes:
+			ns.persistCheckpoint(ack)
 		case ack := <-ns.checkpointACKs:
 			ns.persistCheckpoint(ack)
 		}

@@ -103,6 +103,7 @@ type NodeSession struct {
 	// reliable worker. A single pending ACK prevents unbounded retry state.
 	checkpointStore   *checkpoint.Store
 	checkpointACKs    chan onDemandAck
+	checkpointDeletes chan onDemandAck
 	checkpointRetries map[string]preparationRetry
 }
 

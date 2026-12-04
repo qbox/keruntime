@@ -42,17 +42,31 @@ type Key struct {
 	Name      string
 }
 
+const onDemandNamePrefix = "od-"
+
 // Name separates node and object identities without relying on UID format.
 func Name(node, uid string) string {
 	input := fmt.Sprintf("%d:%s%s", len(node), node, uid)
 	digest := sha256.Sum256([]byte(input))
-	return "od-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:]))
+	return onDemandNamePrefix + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:]))
 }
 
 // IsOnDemandName keeps the disjoint, dot-free key format out of legacy
 // reconciliation. Legacy keys always separate the node and UID with a dot.
 func IsOnDemandName(name string) bool {
-	return strings.HasPrefix(name, "od-") && len(name) == 55 && !strings.Contains(name, ".")
+	if !strings.HasPrefix(name, onDemandNamePrefix) {
+		return false
+	}
+	encoded := strings.TrimPrefix(name, onDemandNamePrefix)
+	if len(encoded) != base32.StdEncoding.WithPadding(base32.NoPadding).EncodedLen(sha256.Size) {
+		return false
+	}
+	for _, char := range encoded {
+		if !(char >= 'a' && char <= 'z' || char >= '2' && char <= '7') {
+			return false
+		}
+	}
+	return true
 }
 
 type Reference struct {

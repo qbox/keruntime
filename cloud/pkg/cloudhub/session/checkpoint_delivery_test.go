@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -177,5 +178,53 @@ func TestOnDemandACKedDeleteReleasesMessageStore(t *testing.T) {
 	key, _ := common.AckMessageKeyFunc(msg)
 	if _, err := ns.nodeMessagePool.GetAckMessage(key); err == nil {
 		t.Fatal("delete ACK retained its full message")
+	}
+}
+
+func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
+	record := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "reliablesyncs.kubeedge.io/v1alpha1", "kind": "ObjectSync",
+		"metadata": map[string]interface{}{"namespace": "default", "name": checkpoint.Name("edge-1", "media-pod"), "uid": "cp", "resourceVersion": "1"},
+		"status":   map[string]interface{}{"objectResourceVersion": "1"},
+	}}
+	ns, c, d := newCheckpointSession(t, record)
+	for i := 0; i < checkpointDeleteCapacity; i++ {
+		ns.checkpointDeletes <- onDemandAck{}
+	}
+	msg := onDemandMessage(beehivemodel.DeleteOperation, "", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	consumeOne(t, ns) // A full cleanup queue must not send the delete at all.
+	key, _ := common.AckMessageKeyFunc(msg)
+	if _, err := ns.nodeMessagePool.GetAckMessage(key); err != nil {
+		t.Fatal("deferred deletion was lost")
+	}
+	<-ns.checkpointDeletes
+	expectEdgeAck(t, ns, c, msg)
+	ns.nodeMessagePool.AckMessageQueue.Add(key)
+	consumeOne(t, ns)
+	for len(ns.checkpointDeletes) > 1 {
+		<-ns.checkpointDeletes
+	}
+	ack := <-ns.checkpointDeletes
+	if !ack.deleted || ack.record.UID != "cp" {
+		t.Fatalf("tracked delete lost its cleanup record: %+v", ack)
+	}
+	ns.persistCheckpoint(ack)
+	actions := d.Actions()
+	if actions[len(actions)-1].GetVerb() != "delete" {
+		t.Fatalf("tracked delete did not clean its checkpoint: %v", actions)
+	}
+}
+
+func TestExpiredCheckpointRetriesReleaseCapacity(t *testing.T) {
+	ns, _, _ := newCheckpointSession(t)
+	now := time.Now()
+	for i := 0; i < checkpointPrepareCapacity; i++ {
+		ns.checkpointRetries[fmt.Sprint(i)] = preparationRetry{expires: now}
+	}
+	ns.checkpointRetries["active"] = preparationRetry{expires: now.Add(time.Second)}
+	ns.clearExpiredCheckpointRetries(now)
+	if len(ns.checkpointRetries) != 1 || ns.checkpointRetries["active"].expires.IsZero() {
+		t.Fatalf("expected only nonexpired retry, got %v", ns.checkpointRetries)
 	}
 }

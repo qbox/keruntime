@@ -377,15 +377,18 @@ name and source UID. They do not reuse older experimental or legacy
 checkpoints. Plan for one replay of live resources on migration. Do not
 bulk-delete either set of records as part of enabling this mode.
 
-Each session has a separate FIFO for persistence, bounded to 32 pending ACKs,
-so persistence does not block later wire sends. It makes at most three attempts
-within ten seconds after dequeuing an ACK. Full queues, permanent failures and
-exhausted attempts are counted and logged. Acknowledged messages are not
-resent. Preparation has an independent error budget and a 30-second retry
-window with jitter. Local admission pressure defers a message without
-consuming its HTTP error budget. Missing metadata or permanent or exhausted
-preparation may still allow wire delivery and ACK without a checkpoint. A delete without a source UID is
-rejected. Orphan Pod deletes generated from edge status carry the reported old
+Each session has a separate persistence worker with bounded 32-entry queues
+for update ACKs and tracked delete ACKs. A tracked delete waits for cleanup
+queue capacity before it is sent. A full update queue cannot discard delete
+cleanup. Saturation defers that delete with backoff without delaying other
+wire sends. The worker makes at most three attempts within ten seconds
+after dequeuing an ACK. Queue saturation, permanent failures and exhausted
+attempts are counted. ACKs that are abandoned are also logged, but the
+messages are not resent. Preparation has an independent error budget,
+a jittered 24–36 second retry window and jitter between retries. Local
+admission pressure defers a message without consuming its HTTP error budget.
+Missing metadata or permanent or exhausted preparation may still allow wire
+delivery and ACK without a checkpoint. A delete without a source UID is rejected. Orphan Pod deletes generated from edge status carry the reported old
 Pod UID, not the UID of a same-named replacement.
 
 Watch these CloudHub metrics for the canary:
@@ -416,7 +419,11 @@ together and restart CloudCore. Keep `objectSyncNamespace` only if returning
 to the single-namespace informer mode. The informer and SyncController
 resume collection reads and the associated cold-start cost. Check for
 missed deletes using the legacy inventory and actual edge state. Legacy
-reconciliation does not use the on-demand hashed checkpoints.
+reconciliation does not use the on-demand hashed checkpoints. After all on-demand replicas are
+stopped, inventory the canary's `od-` records from a legacy or administrative
+client. Check their identity and the corresponding edge state before deleting
+only confirmed stale records, and use UID/version preconditions. Do not drop
+all hashed checkpoints during a partial rollback.
 
 ## CI gates
 
