@@ -17,6 +17,7 @@ limitations under the License.
 package sessionmanager
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -64,6 +65,63 @@ func TestDeleteSession(t *testing.T) {
 	_, exist := manager.GetSession(tf.TestNodeID)
 	if exist {
 		t.Errorf("expected session not exist but got it")
+	}
+}
+
+func TestReplacedSessionCannotRemoveCurrentOwner(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	mocks := gomock.NewController(t)
+	oldConn := mockcon.NewMockConnection(mocks)
+	newConn := mockcon.NewMockConnection(mocks)
+	oldConn.EXPECT().Close().Return(nil)
+	newConn.EXPECT().Close().Return(nil)
+
+	old := session2.NewNodeSession(tf.TestNodeID, tf.TestProjectID, tf.TestCloudID, oldConn, tf.KeepaliveInterval, common.InitNodeMessagePool(tf.TestNodeID), client)
+	current := session2.NewNodeSession(tf.TestNodeID, tf.TestProjectID, tf.TestCloudID, newConn, tf.KeepaliveInterval, common.InitNodeMessagePool(tf.TestNodeID), client)
+	defer current.Terminating()
+	manager := NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules)
+	manager.AddSession(old)
+	manager.AddSession(current)
+
+	if manager.DeleteSession(old) {
+		t.Fatal("replaced session was still registered")
+	}
+	if got, _ := manager.GetSession(tf.TestNodeID); got != current || manager.NodeNumber != 1 {
+		t.Fatalf("old connection removed its replacement: session=%v, count=%d", got, manager.NodeNumber)
+	}
+	if !manager.DeleteSession(current) || manager.NodeNumber != 0 {
+		t.Fatal("failed to remove the current connection")
+	}
+}
+
+type limitTestSession struct {
+	NodeSession
+	id string
+}
+
+func (s *limitTestSession) GetNodeID() string { return s.id }
+
+func TestConcurrentAdmissionsRespectNodeLimit(t *testing.T) {
+	const contenders = 32
+	manager := NewSessionManager(v1alpha1.NewDefaultCloudCoreConfig().Modules)
+	manager.NodeLimit = 1
+	start := make(chan struct{})
+	results := make(chan bool, contenders)
+	for i := 0; i < contenders; i++ {
+		go func(i int) {
+			<-start
+			results <- manager.AddSession(&limitTestSession{id: fmt.Sprintf("node-%d", i)})
+		}(i)
+	}
+	close(start)
+	admitted := 0
+	for i := 0; i < contenders; i++ {
+		if <-results {
+			admitted++
+		}
+	}
+	if admitted != 1 || manager.NodeNumber != 1 {
+		t.Fatalf("admitted=%d, counted=%d; want one session", admitted, manager.NodeNumber)
 	}
 }
 

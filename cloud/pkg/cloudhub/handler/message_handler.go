@@ -17,14 +17,19 @@ limitations under the License.
 package handler
 
 import (
+	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	reliableclient "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
 	"github.com/kubeedge/viaduct/pkg/conn"
@@ -37,27 +42,28 @@ type Handler interface {
 
 	// HandleMessage is invoked when a new message arrives.
 	HandleMessage(container *mux.MessageContainer, writer mux.ResponseWriter)
-
-	// OnEdgeNodeConnect is invoked when a new connection is established
-	OnEdgeNodeConnect(info *model.HubInfo, connection conn.Connection) error
-
-	// OnEdgeNodeDisconnect is invoked when a connection is lost
-	OnEdgeNodeDisconnect(info *model.HubInfo, connection conn.Connection)
-
-	// OnReadTransportErr is invoked when the connection read message err
-	OnReadTransportErr(nodeID, projectID string)
 }
 
 func NewMessageHandler(
 	KeepaliveInterval int,
 	manager *sessionmanager.SessionManager,
 	reliableClient reliableclient.Interface,
-	dispatcher dispatcher.MessageDispatcher) Handler {
+	dispatcher dispatcher.MessageDispatcher,
+	certificateSync *certsync.Controller,
+	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter,
+	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
+	enqueueNodeConnection func(nodeconnection.Event)) Handler {
 	messageHandler := &messageHandler{
-		KeepaliveInterval: KeepaliveInterval,
-		SessionManager:    manager,
-		MessageDispatcher: dispatcher,
-		reliableClient:    reliableClient,
+		KeepaliveInterval:     KeepaliveInterval,
+		SessionManager:        manager,
+		MessageDispatcher:     dispatcher,
+		reliableClient:        reliableClient,
+		certificateSync:       certificateSync,
+		certificateRate:       certificateRate,
+		certificateRepairRate: certificateRepairRate,
+		certificateRevokeRate: certificateRevokeRate,
+		certificateAccess:     certificateAccess,
+		enqueueNodeConnection: enqueueNodeConnection,
 	}
 
 	// init handler that process upstream message
@@ -76,7 +82,48 @@ type messageHandler struct {
 	MessageDispatcher dispatcher.MessageDispatcher
 
 	// reliableClient
-	reliableClient reliableclient.Interface
+	reliableClient                                                reliableclient.Interface
+	certificateSync                                               *certsync.Controller
+	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
+	certificateAccess                                             func(conn.ConnectionState, string) session.CertificateAccess
+
+	enqueueNodeConnection func(nodeconnection.Event)
+
+	lifecycleMu sync.Mutex
+	lifecycles  map[string]*nodeLifecycle
+}
+
+type nodeLifecycle struct {
+	sync.Mutex
+	users int // guarded by lifecycleMu
+}
+
+// lockNodeLifecycle serializes membership changes and event publication for one
+// node. Publication uses a dedicated queue and does not wait for the
+// EdgeController dispatcher or HTTP reporting.
+func (mh *messageHandler) lockNodeLifecycle(nodeID string) func() {
+	mh.lifecycleMu.Lock()
+	if mh.lifecycles == nil {
+		mh.lifecycles = make(map[string]*nodeLifecycle)
+	}
+	lifecycle := mh.lifecycles[nodeID]
+	if lifecycle == nil {
+		lifecycle = &nodeLifecycle{}
+		mh.lifecycles[nodeID] = lifecycle
+	}
+	lifecycle.users++
+	mh.lifecycleMu.Unlock()
+
+	lifecycle.Lock()
+	return func() {
+		lifecycle.Unlock()
+		mh.lifecycleMu.Lock()
+		lifecycle.users--
+		if lifecycle.users == 0 {
+			delete(mh.lifecycles, nodeID)
+		}
+		mh.lifecycleMu.Unlock()
+	}
 }
 
 // initServerEntries register handler func
@@ -101,78 +148,95 @@ func (mh *messageHandler) HandleMessage(container *mux.MessageContainer, writer 
 	mh.MessageDispatcher.DispatchUpstream(container.Message, &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()})
 }
 
-// HandleConnection is invoked when a new connection is established
+// HandleConnection is called by viaduct before starting the transport reader.
 func (mh *messageHandler) HandleConnection(connection conn.Connection) {
-	nodeID := connection.ConnectionState().Headers.Get("node_id")
-	projectID := connection.ConnectionState().Headers.Get("project_id")
-
-	if mh.SessionManager.ReachLimit() {
-		klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
-		return
+	state := connection.ConnectionState()
+	nodeID, projectID := state.Headers.Get("node_id"), state.Headers.Get("project_id")
+	var access session.CertificateAccess
+	if mh.certificateAccess != nil {
+		access = mh.certificateAccess(state, nodeID)
+		if access.RejectConnection {
+			// Protect pinned sessions before allocating queues or replacing the
+			// current connection. Viaduct may still start its reader on the
+			// closed socket, but no session or lifecycle event was published.
+			monitor.DomainCertificateNodeBindingRejections.WithLabelValues("connection").Inc()
+			klog.Warningf("rejecting connection for pinned node %q: client certificate could not verify its identity", nodeID)
+			_ = connection.Close()
+			return
+		}
 	}
-
 	nodeInfo := &model.HubInfo{ProjectID: projectID, NodeID: nodeID, CloudID: mh.SessionManager.GetCloudID()}
 
-	if err := mh.OnEdgeNodeConnect(nodeInfo, connection); err != nil {
-		klog.Errorf("publish connect event for node %s, err %v", nodeInfo.NodeID, err)
+	// A connection owns its queues in both modes; replacing it can never
+	// shut down the new connection's queues.
+	keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
+	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
+		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
+	if mh.certificateSync != nil {
+		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate, mh.certificateRevokeRate)
+		nodeSession.SetCertificateAccess(access)
+	}
+
+	readFailed := make(chan struct{})
+	// Each transport has one serving loop and returns after invoking this callback.
+	onReadTransportErr := func(nodeID, projectID string) {
+		klog.Errorf("projectID %s node %s read message err", projectID, nodeID)
+		close(readFailed)
+		nodeSession.OnReadTransportErr()
+	}
+	// Bind the callback to this connection before either server calls
+	// ServeConn. The ID-only server callback cannot distinguish reconnects,
+	// and reading another connection's mutable state would race its reader.
+	switch transport := connection.(type) {
+	case *conn.WSConnection:
+		transport.OnReadTransportErr = onReadTransportErr
+	case *conn.QuicConnection:
+		transport.OnReadTransportErr = onReadTransportErr
+	default:
+		klog.Warningf("rejecting connection for node %q: unsupported CloudHub transport %T", nodeID, connection)
+		nodeSession.Terminating()
 		return
 	}
 
-	// start a goroutine for serving the node connection
-	go func() {
-		klog.Infof("edge node %s for project %s connected", nodeInfo.NodeID, nodeInfo.ProjectID)
-
-		// init node message pool and add to the dispatcher
-		// nodeMessagePool := common.InitNodeMessagePool(nodeID)
-		// mh.MessageDispatcher.AddNodeMessagePool(nodeID, nodeMessagePool)
-		// check for an exist one
-		nodeMessagePool := mh.MessageDispatcher.GetNodeMessagePool(nodeID)
-
-		keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
-		// create a node session for each edge node
-		nodeSession := session.NewNodeSession(nodeID, projectID, mh.SessionManager.GetCloudID(), connection,
-			keepaliveInterval, nodeMessagePool, mh.reliableClient)
-		// add node session to the session manager
-		mh.SessionManager.AddSession(nodeSession)
-
-		// start session for each edge node and it will keep running until
-		// it encounters some Transport Error from underlying connection.
-		nodeSession.Start()
-
-		klog.Infof("edge node %s for project %s disConnected", nodeInfo.NodeID, nodeInfo.ProjectID)
-
-		// clean node message pool and session
-		mh.MessageDispatcher.DeleteNodeMessagePool(nodeInfo.NodeID, nodeMessagePool)
-		mh.SessionManager.DeleteSession(nodeSession)
-		mh.OnEdgeNodeDisconnect(nodeInfo, connection)
-	}()
+	go mh.serveSession(nodeInfo, nodeSession, readFailed)
 }
 
-func (mh *messageHandler) OnEdgeNodeConnect(info *model.HubInfo, connection conn.Connection) error {
-	err := mh.MessageDispatcher.Publish(common.ConstructConnectMessage(info, true))
-	if err != nil {
-		common.NotifyEventQueueError(connection, info.NodeID)
-		return err
+func (mh *messageHandler) serveSession(nodeInfo *model.HubInfo, nodeSession sessionmanager.NodeSession, readFailed <-chan struct{}) {
+	nodeID := nodeInfo.NodeID
+	unlock := mh.lockNodeLifecycle(nodeID)
+	select {
+	case <-readFailed:
+		// The reader stopped before this goroutine could admit the session.
+		unlock()
+		return
+	default:
 	}
-
-	return nil
-}
-
-func (mh *messageHandler) OnEdgeNodeDisconnect(info *model.HubInfo, connection conn.Connection) {
-	err := mh.MessageDispatcher.Publish(common.ConstructConnectMessage(info, false))
-	if err != nil {
-		klog.Errorf("fail to publish node disconnect event for node %s, reason %s", info.NodeID, err.Error())
-	}
-}
-
-func (mh *messageHandler) OnReadTransportErr(nodeID, projectID string) {
-	klog.Errorf("projectID %s node %s read message err", projectID, nodeID)
-
-	nodeSession, exist := mh.SessionManager.GetSession(nodeID)
-	if !exist {
-		klog.Errorf("session not found for node %s", nodeID)
+	// Make the queues discoverable before publishing: the connect event can
+	// cause EdgeController to start dispatching snapshots for this node.
+	if !mh.SessionManager.AddSession(nodeSession) {
+		unlock()
+		klog.Errorf("Fail to serve node %s, reach node limit", nodeID)
+		nodeSession.Terminating()
 		return
 	}
+	mh.reportNodeConnection(nodeInfo, true)
+	unlock()
 
-	nodeSession.Terminating()
+	klog.Infof("edge node %s for project %s connected", nodeID, nodeInfo.ProjectID)
+	nodeSession.Start()
+	klog.Infof("edge node %s for project %s disconnected", nodeID, nodeInfo.ProjectID)
+
+	// Keep removal and publication ordered relative to a same-node
+	// replacement. An old connection cannot publish after a successor.
+	unlock = mh.lockNodeLifecycle(nodeID)
+	defer unlock()
+	if mh.SessionManager.DeleteSession(nodeSession) {
+		mh.reportNodeConnection(nodeInfo, false)
+	}
+}
+
+func (mh *messageHandler) reportNodeConnection(info *model.HubInfo, connected bool) {
+	if mh.enqueueNodeConnection != nil {
+		mh.enqueueNodeConnection(nodeconnection.Event{NodeID: info.NodeID, Message: *common.ConstructConnectMessage(info, connected)})
+	}
 }

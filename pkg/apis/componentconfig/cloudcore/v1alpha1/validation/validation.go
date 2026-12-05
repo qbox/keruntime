@@ -17,14 +17,18 @@ limitations under the License.
 package validation
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
+	kubevalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 	netutils "k8s.io/utils/net"
@@ -43,6 +47,14 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 	allErrs = append(allErrs, ValidateModuleDeviceController(*c.Modules.DeviceController)...)
 	allErrs = append(allErrs, ValidateModuleSyncController(*c.Modules.SyncController)...)
 	allErrs = append(allErrs, ValidateModuleDynamicController(*c.Modules.DynamicController)...)
+	if c.Modules.CloudHub.DomainCertificateSyncNamespace != "" && c.Modules.DynamicController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+			"must be disabled with domain certificate sync: its edge-facing Kubernetes API can bypass managed Secret delivery restrictions"))
+	}
+	if c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+			"must be disabled with namespaced ObjectSync"))
+	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
 }
@@ -75,11 +87,81 @@ func validateHostPort(input string, fldPath *field.Path) field.ErrorList {
 
 // ValidateModuleCloudHub validates `c` and returns an errorList if it is invalid
 func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
-	if !c.Enable {
-		return field.ErrorList{}
-	}
-
+	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
+	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	allErrs := field.ErrorList{}
+	if c.DomainCertificateSyncNamespace == "" &&
+		(len(c.DomainCertificateSyncSourceNamespaces) != 0 || len(c.DomainCertificateSyncNodeKeyPins) != 0) {
+		allErrs = append(allErrs, field.Required(catalogPath, "required when certificate source namespaces or node key pins are configured"))
+	}
+	if !c.Enable {
+		if c.DomainCertificateSyncNamespace != "" {
+			allErrs = append(allErrs, field.Forbidden(catalogPath, "requires CloudHub to be enabled"))
+		}
+		if c.ObjectSyncNamespace != "" {
+			allErrs = append(allErrs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
+		}
+		return allErrs
+	}
+	if namespace := c.ObjectSyncNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(objectSyncPath, namespace, reason))
+		}
+	}
+	statePath := field.NewPath("modules", "cloudHub", "stateNamespace")
+	if namespace := c.StateNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(statePath, namespace, reason))
+		}
+	}
+	if namespace := c.DomainCertificateSyncNamespace; namespace != "" {
+		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {
+			allErrs = append(allErrs, field.Invalid(catalogPath, namespace, reason))
+		}
+		hubPath := field.NewPath("modules", "cloudHub")
+		if !c.WebSocket.Enable || c.Quic.Enable {
+			allErrs = append(allErrs, field.Forbidden(catalogPath, "requires WebSocket enabled and QUIC disabled: the bundled QUIC transport cannot authenticate client certificates"))
+		}
+		sourcesPath := hubPath.Child("domainCertificateSyncSourceNamespaces")
+		if len(c.DomainCertificateSyncSourceNamespaces) == 0 {
+			allErrs = append(allErrs, field.Required(sourcesPath, "provide an explicit allowlist of certificate Secret namespaces"))
+		}
+		stateNamespace := c.ResolvedStateNamespace()
+		if stateNamespace == namespace {
+			allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from the certificate catalog namespace"))
+		}
+		seen := make(map[string]bool)
+		for i, source := range c.DomainCertificateSyncSourceNamespaces {
+			for _, reason := range kubevalidation.IsDNS1123Label(source) {
+				allErrs = append(allErrs, field.Invalid(sourcesPath.Index(i), source, reason))
+			}
+			if source == namespace && !seen[source] {
+				allErrs = append(allErrs, field.Forbidden(sourcesPath.Index(i), "must be separate from the certificate catalog namespace"))
+			}
+			if stateNamespace == source && !seen[source] {
+				allErrs = append(allErrs, field.Forbidden(statePath, "must be separate from certificate source namespaces"))
+			}
+			if seen[source] {
+				allErrs = append(allErrs, field.Duplicate(sourcesPath.Index(i), source))
+			}
+			seen[source] = true
+		}
+		allErrs = append(allErrs, validateCertificateNodeKeyPins(c.DomainCertificateSyncNodeKeyPins, hubPath.Child("domainCertificateSyncNodeKeyPins"))...)
+		if n := c.DomainCertificateSyncMaxRoutes; n != 0 && n < 32 {
+			allErrs = append(allErrs, field.Invalid(hubPath.Child("domainCertificateSyncMaxRoutes"), n, "must be at least 32 (one slot per hash bucket), or zero to use the default"))
+		}
+		for _, knob := range []struct {
+			name  string
+			value int
+		}{
+			{"domainCertificateSyncMessagesPerSecond", c.DomainCertificateSyncMessagesPerSecond},
+			{"domainCertificateSyncBurst", c.DomainCertificateSyncBurst},
+		} {
+			if knob.value < 0 {
+				allErrs = append(allErrs, field.Invalid(hubPath.Child(knob.name), knob.value, "must be positive or zero to use the default"))
+			}
+		}
+	}
 	validHTTPSPort := utilvalidation.IsValidPortNum(int(c.HTTPS.Port))
 	validWPort := utilvalidation.IsValidPortNum(int(c.WebSocket.Port))
 	validAddress := utilvalidation.IsValidIP(c.WebSocket.Address)
@@ -128,6 +210,42 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 			c.TokenRefreshDuration, "TokenRefreshDuration must be positive"))
 	}
 	return allErrs
+}
+
+func validateCertificateNodeKeyPins(pins map[string][]string, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	nodes := make([]string, 0, len(pins))
+	for node := range pins {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
+	owners := make(map[string]string)
+	for _, node := range nodes {
+		nodePath := path.Key(node)
+		for _, reason := range kubevalidation.IsDNS1123Subdomain(node) {
+			errs = append(errs, field.Invalid(nodePath, node, reason))
+		}
+		if len(pins[node]) == 0 {
+			errs = append(errs, field.Required(nodePath, "provide at least one trusted client public-key fingerprint"))
+		}
+		for i, pin := range pins[node] {
+			pinPath := nodePath.Index(i)
+			if key, err := hex.DecodeString(pin); err != nil || len(key) != sha256.Size || strings.ToLower(pin) != pin {
+				errs = append(errs, field.Invalid(pinPath, pin, "must be a lowercase hex SHA-256 digest of the DER SubjectPublicKeyInfo"))
+				continue
+			}
+			if owner, ok := owners[pin]; ok {
+				if owner == node {
+					errs = append(errs, field.Duplicate(pinPath, pin))
+				} else {
+					errs = append(errs, field.Invalid(pinPath, pin, fmt.Sprintf("public key already pinned to node %q", owner)))
+				}
+			} else {
+				owners[pin] = node
+			}
+		}
+	}
+	return errs
 }
 
 // ValidateModuleEdgeController validates `e` and returns an errorList if it is invalid

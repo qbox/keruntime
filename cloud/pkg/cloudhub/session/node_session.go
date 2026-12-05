@@ -50,6 +50,7 @@ const (
 	TransportErr
 	NodeStopErr
 	QueueShutdownErr
+	CertificateExpiredErr
 )
 
 // ErrWaitTimeout is returned when the condition exited without success.
@@ -93,6 +94,9 @@ type NodeSession struct {
 
 	ctx        context.Context
 	cancelFunc context.CancelFunc
+
+	// certificateSync is set before this session starts, when explicitly enabled.
+	certificateSync *certificateStream
 }
 
 func NewNodeSession(
@@ -102,7 +106,18 @@ func NewNodeSession(
 	nodeMessagePool *common.NodeMessagePool,
 	reliableClient reliableclient.Interface,
 ) *NodeSession {
-	ctx, cancelFunc := context.WithCancel(context.Background())
+	return newNodeSession(context.Background(), nodeID, projectID, cloudID, connection, keepaliveInterval, nodeMessagePool, reliableClient)
+}
+
+func newNodeSession(
+	parent context.Context,
+	nodeID, projectID, cloudID string,
+	connection conn.Connection,
+	keepaliveInterval time.Duration,
+	nodeMessagePool *common.NodeMessagePool,
+	reliableClient reliableclient.Interface,
+) *NodeSession {
+	ctx, cancelFunc := context.WithCancel(parent)
 	return &NodeSession{
 		ctx:               ctx,
 		cancelFunc:        cancelFunc,
@@ -133,10 +148,8 @@ func (ns *NodeSession) KeepAliveMessage() {
 
 // ReceiveMessageAck receive the message ack from edge node
 func (ns *NodeSession) ReceiveMessageAck(parentID string) {
-	ackChan, exist := ns.ackMessageCache.Load(parentID)
-	if exist {
+	if ackChan, exists := ns.ackMessageCache.LoadAndDelete(parentID); exists {
 		close(ackChan.(chan struct{}))
-		ns.ackMessageCache.Delete(parentID)
 	}
 }
 
@@ -147,6 +160,9 @@ func (ns *NodeSession) Start() {
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
 	go ns.SendNoAckMessage()
+	if ns.certificateSync != nil {
+		go ns.syncCertificates()
+	}
 
 	<-ns.ctx.Done()
 }
@@ -240,22 +256,27 @@ func (ns *NodeSession) SendNoAckMessage() {
 // Terminating terminates the node session and it is called when the client goes offline,
 // It will shutdown the message queue and the goroutine associated with it will exit.
 func (ns *NodeSession) Terminating() {
+	ns.terminate(true)
+}
+
+// OnReadTransportErr stops this exact session after the transport has already closed.
+func (ns *NodeSession) OnReadTransportErr() {
+	ns.SetTerminateErr(TransportErr)
+	ns.terminate(false)
+}
+
+func (ns *NodeSession) terminate(closeTransport bool) {
 	ns.stopOnce.Do(func() {
 		ns.cancelFunc()
-
 		ns.nodeMessagePool.ShutDown()
-
-		// ignore close error
-		_ = ns.connection.Close()
+		if closeTransport {
+			_ = ns.connection.Close()
+		}
 	})
 }
 
 func (ns *NodeSession) SetTerminateErr(terminateErr int32) {
-	if atomic.LoadInt32(&ns.terminateErr) != NoErr {
-		return
-	}
-
-	atomic.StoreInt32(&ns.terminateErr, terminateErr)
+	atomic.CompareAndSwapInt32(&ns.terminateErr, NoErr, terminateErr)
 }
 
 func (ns *NodeSession) GetTerminateErr() int32 {
@@ -331,6 +352,9 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 		ns.nodeMessagePool.AckMessageQueue.Forget(key)
 		return false, nil
 
+	case errors.Is(err, context.Canceled) && ns.ctx.Err() != nil:
+		return true, nil // The session has already stopped or been replaced.
+
 	case err == ErrWaitTimeout:
 		// if err is timeout err, we will add the message to queue again
 		ns.nodeMessagePool.AckMessageQueue.AddRateLimited(key)
@@ -344,38 +368,61 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 }
 
 func (ns *NodeSession) sendMessageWithRetry(copyMsg, msg *beehivemodel.Message) error {
-	ackChan := make(chan struct{})
-	ns.ackMessageCache.Store(copyMsg.GetID(), ackChan)
-
-	// initialize retry count and timer for sending message
-	retryCount := 0
-	ticker := time.NewTimer(sendRetryInterval)
-
-	err := ns.connection.WriteMessageAsync(copyMsg)
-	if err != nil {
+	if err := ns.writeWithAck(copyMsg, nil, 5); err != nil {
 		return err
 	}
+	ns.saveSuccessPoint(msg)
+	return nil
+}
 
-	for {
-		select {
-		case <-ackChan:
-			ns.saveSuccessPoint(msg)
-			return nil
+type transportWriteError struct{ error }
 
-		case <-ticker.C:
-			if retryCount == 4 {
-				return ErrWaitTimeout
-			}
+func (e transportWriteError) Unwrap() error { return e.error }
 
-			err := ns.connection.WriteMessageAsync(copyMsg)
-			if err != nil {
+// writeWithAck implements the existing wire acknowledgement independently of
+// where (or whether) the caller persists a sync point.
+func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(context.Context) error, attempts int) error {
+	ackChan := make(chan struct{})
+	ns.ackMessageCache.Store(msg.GetID(), ackChan)
+	defer ns.ackMessageCache.Delete(msg.GetID())
+
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for attempt := 0; attempt < attempts; attempt++ {
+		if beforeWrite != nil {
+			if err := beforeWrite(ns.ctx); err != nil {
 				return err
 			}
-
-			retryCount++
-			ticker.Reset(sendRetryInterval)
+		}
+		if err := ns.ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-ackChan:
+			return nil
+		default:
+		}
+		if err := ns.connection.WriteMessageAsync(msg); err != nil {
+			return transportWriteError{err}
+		}
+		if timer == nil {
+			timer = time.NewTimer(sendRetryInterval)
+		} else {
+			timer.Reset(sendRetryInterval)
+		}
+		select {
+		case <-ackChan:
+			return nil
+		case <-ns.ctx.Done():
+			return ns.ctx.Err()
+		case <-timer.C:
 		}
 	}
+	return ErrWaitTimeout
 }
 
 func (ns *NodeSession) saveSuccessPoint(msg *beehivemodel.Message) {

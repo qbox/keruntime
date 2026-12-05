@@ -31,7 +31,6 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	edgecon "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/common/constants"
-	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
 // VolumePattern constants for error message
@@ -82,7 +81,7 @@ func TrimMessage(msg *beehivemodel.Message) {
 }
 
 func ConstructConnectMessage(info *model.HubInfo, isConnected bool) *beehivemodel.Message {
-	connected := model.OpConnect  // TODO: handle a NodeConnect Event
+	connected := model.OpConnect // TODO: handle a NodeConnect Event
 	if !isConnected {
 		connected = model.OpDisConnect
 	}
@@ -107,16 +106,6 @@ func DeepCopy(msg *beehivemodel.Message) *beehivemodel.Message {
 	out.Router = msg.Router
 	out.Content = msg.Content
 	return out
-}
-
-func NotifyEventQueueError(conn conn.Connection, nodeID string) {
-	msg := beehivemodel.NewMessage("").BuildRouter(model.GpResource, model.SrcCloudHub,
-		model.NewResource(model.ResNode, nodeID, nil), model.OpDisConnect)
-
-	err := conn.WriteMessageAsync(msg)
-	if err != nil {
-		klog.Errorf("fail to notify node %s event queue disconnected, reason: %s", nodeID, err.Error())
-	}
 }
 
 func AckMessageKeyFunc(obj interface{}) (string, error) {

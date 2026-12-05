@@ -1,6 +1,7 @@
 package fifo
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -44,6 +45,20 @@ func (f *MessageFifo) Get(msg *model.Message) error {
 		return fmt.Errorf("the fifo is broken")
 	}
 	return nil
+}
+
+// GetContext stops a blocked read when its transport session closes.
+func (f *MessageFifo) GetContext(ctx context.Context, msg *model.Message) error {
+	select {
+	case value, ok := <-f.fifo:
+		if !ok {
+			return fmt.Errorf("the fifo is broken")
+		}
+		*msg = value
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f *MessageFifo) Close() {

@@ -1,3 +1,53 @@
+{{- $hub := .Values.cloudCore.modules.cloudHub }}
+{{- range $field := list "objectSyncNamespace" "stateNamespace" }}
+{{- $ns := index $hub $field }}
+{{- if and $ns (or (not (kindIs "string" $ns)) (gt (len (toString $ns)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString $ns)))) }}
+{{- fail (printf "%s must be a DNS-1123 namespace label" $field) }}
+{{- end }}
+{{- end }}
+{{- if and $hub.objectSyncNamespace .Values.cloudCore.modules.dynamicController.enable }}
+{{- fail "dynamicController.enable must be false when objectSyncNamespace is set" }}
+{{- end }}
+{{- $stateNamespace := default "kubeedge" $hub.stateNamespace }}
+{{- if and (not $hub.domainCertificateSyncNamespace) (or $hub.domainCertificateSyncSourceNamespaces $hub.domainCertificateSyncNodeKeyPins) }}
+{{- fail "domainCertificateSyncNamespace is required when certificate source namespaces or node key pins are configured" }}
+{{- end }}
+{{- if $hub.domainCertificateSyncNamespace }}
+{{- if eq (toString $stateNamespace) $hub.domainCertificateSyncNamespace }}
+{{- fail "stateNamespace must be separate from the certificate catalog namespace" }}
+{{- end }}
+{{- if .Values.cloudCore.modules.dynamicController.enable }}
+{{- fail "cloudCore.modules.dynamicController.enable must be false when domain certificate sync is enabled" }}
+{{- end }}
+{{- if or (not .Values.cloudCore.modules.cloudHub.websocket.enable) .Values.cloudCore.modules.cloudHub.quic.enable }}
+{{- fail "domain certificate sync requires cloudCore.modules.cloudHub.websocket.enable=true and quic.enable=false" }}
+{{- end }}
+{{- $sources := $hub.domainCertificateSyncSourceNamespaces }}
+{{- if or (not (kindIs "slice" $sources)) (empty $sources) }}
+{{- fail "domainCertificateSyncSourceNamespaces must be a non-empty namespace list when domain certificate sync is enabled" }}
+{{- end }}
+{{- $seen := dict }}
+{{- range $sources }}
+{{- if or (not (kindIs "string" .)) (gt (len (toString .)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString .))) }}
+{{- fail "domainCertificateSyncSourceNamespaces must contain DNS-1123 namespace labels" }}
+{{- end }}
+{{- if eq $hub.domainCertificateSyncNamespace . }}
+{{- fail "certificate catalog namespace must be separate from certificate source namespaces" }}
+{{- end }}
+{{- if eq (toString $stateNamespace) . }}
+{{- fail "stateNamespace must be separate from certificate source namespaces" }}
+{{- end }}
+{{- if hasKey $seen . }}
+{{- fail "domainCertificateSyncSourceNamespaces must not contain duplicate namespaces" }}
+{{- end }}
+{{- $_ := set $seen . true }}
+{{- end }}
+{{- $maxRoutes := toString $hub.domainCertificateSyncMaxRoutes }}
+{{- $limit := int64 $maxRoutes }}
+{{- if or (not (regexMatch "^(0|[1-9][0-9]*)$" $maxRoutes)) (ne (toString $limit) $maxRoutes) (and (ne $limit (int64 0)) (lt $limit (int64 32))) }}
+{{- fail "domainCertificateSyncMaxRoutes must be zero or an integer of at least 32" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -22,7 +72,21 @@ data:
         {{- range .Values.cloudCore.modules.cloudHub.dnsNames }}
         - {{  .  }}
         {{- end}}
-        nodeLimit: {{ .Values.cloudCore.modules.cloudHub.nodeLimit }}
+        nodeLimit: {{ $hub.nodeLimit }}
+        {{- with $hub.objectSyncNamespace }}
+        objectSyncNamespace: {{ . | quote }}
+        {{- end }}
+        {{- with $hub.stateNamespace }}
+        stateNamespace: {{ . | quote }}
+        {{- end }}
+        {{- if .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace }}
+        domainCertificateSyncNamespace: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNamespace | quote }}
+        domainCertificateSyncSourceNamespaces: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces | toJson }}
+        domainCertificateSyncNodeKeyPins: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncNodeKeyPins | toJson }}
+        domainCertificateSyncMaxRoutes: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes }}
+        domainCertificateSyncMessagesPerSecond: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncMessagesPerSecond }}
+        domainCertificateSyncBurst: {{ .Values.cloudCore.modules.cloudHub.domainCertificateSyncBurst }}
+        {{- end }}
         tlsCAFile: /etc/kubeedge/ca/rootCA.crt
         tlsCertFile: /etc/kubeedge/certs/edge.crt
         tlsPrivateKeyFile: /etc/kubeedge/certs/edge.key

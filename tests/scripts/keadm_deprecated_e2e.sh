@@ -22,6 +22,10 @@ source "${KUBEEDGE_ROOT}/hack/lib/golang.sh"
 source "${KUBEEDGE_ROOT}/hack/lib/install.sh"
 kubeedge::version::get_version_info
 VERSION=${GIT_VERSION}
+join_runtime=()
+if [[ -n "${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}" ]]; then
+  join_runtime=(--remote-runtime-endpoint="unix://$KUBEEDGE_CI_CONTAINERD_ADDRESS")
+fi
 
 function cleanup() {
   sudo pkill edgecore || true
@@ -62,21 +66,13 @@ function start_kubeedge() {
   sudo -E _output/local/bin/keadm deprecated init --kube-config=$KUBECONFIG --advertise-address=127.0.0.1 --kubeedge-version=${KUBEEDGE_VERSION}
   export MASTER_IP=`docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' test-control-plane`
 
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge 2>/dev/null | grep -q tokensecret && break
-  done
+  wait_for_kubeedge_join_token
 
   export TOKEN=$(sudo _output/local/bin/keadm gettoken --kube-config=$KUBECONFIG)
   sudo systemctl set-environment CHECK_EDGECORE_ENVIRONMENT="false"
-  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" _output/local/bin/keadm deprecated join --token=$TOKEN --cloudcore-ipport=127.0.0.1:10000 --edgenode-name=edge-node --kubeedge-version=${KUBEEDGE_VERSION}
+  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" _output/local/bin/keadm deprecated join --token=$TOKEN --cloudcore-ipport=127.0.0.1:10000 --edgenode-name=edge-node --kubeedge-version=${KUBEEDGE_VERSION} "${join_runtime[@]}"
 
-  # ensure edgenode is ready
-  while true; do
-      sleep 3
-      kubectl get node | grep edge-node | grep -q -w Ready && break
-  done
+  wait_for_kubeedge_node_ready edge-node
 }
 
 function run_test() {
@@ -113,7 +109,6 @@ function run_test() {
 }
 
 trap cleanup EXIT
-trap cleanup ERR
 
 echo -e "\nUsing latest commit code to do keadm_deprecated_e2e test..."
 
@@ -129,7 +124,11 @@ install_cni_plugins
 
 kubeedge_version=${VERSION: 1}
 #if we use the local release version compiled with the latest codes, we need to copy release file and checksum file.
-sudo mkdir -p /etc/kubeedge
+# Test this checkout's packaged release, not the unrelated upstream release
+# branch selected by the fork's version number.
+sudo mkdir -p /etc/kubeedge/crds
+sudo cp -R "$KUBEEDGE_ROOT/build/crds/." /etc/kubeedge/crds/
+sudo cp "$KUBEEDGE_ROOT/build/tools/cloudcore.service" "$KUBEEDGE_ROOT/build/tools/edgecore.service" /etc/kubeedge/
 
 sudo cp ${KUBEEDGE_ROOT}/_output/release/${VERSION}/kubeedge-${VERSION}-linux-amd64.tar.gz ${KUBEEDGE_ROOT}/_output/release/${VERSION}/checksum_kubeedge-${VERSION}-linux-amd64.tar.gz.txt /etc/kubeedge
 

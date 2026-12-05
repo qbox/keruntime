@@ -23,6 +23,7 @@ import (
 	configv1alpha1 "github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/apis/reliablesyncs/v1alpha1"
 	crdClientset "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
+	syncinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions/reliablesyncs/v1alpha1"
 	reliablesyncslisters "github.com/kubeedge/kubeedge/pkg/client/listers/reliablesyncs/v1alpha1"
 )
 
@@ -46,7 +47,7 @@ type SyncController struct {
 
 var _ core.Module = (*SyncController)(nil)
 
-func newSyncController(enable bool) *SyncController {
+func newSyncController(enable bool, supplied ...syncinformers.ObjectSyncInformer) *SyncController {
 	var sctl = &SyncController{
 		enable:          enable,
 		crdclient:       keclient.GetCRDClient(),
@@ -57,14 +58,21 @@ func newSyncController(enable bool) *SyncController {
 	k8sInformerFactory := informers.GetInformersManager().GetKubeInformerFactory()
 	crdInformerFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
 
-	objectSyncsInformer := crdInformerFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
+	var objectSyncsInformer syncinformers.ObjectSyncInformer
+	if len(supplied) != 0 {
+		objectSyncsInformer = supplied[0]
+	} else {
+		objectSyncsInformer = crdInformerFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
+	}
 	clusterObjectSyncsInformer := crdInformerFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
 	nodesInformer := k8sInformerFactory.Core().V1().Nodes()
-	nodesInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		DeleteFunc: func(obj interface{}) {
-			sctl.deleteObjectSyncs()
-		},
-	})
+	if enable {
+		nodesInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			DeleteFunc: func(obj interface{}) {
+				sctl.deleteObjectSyncs()
+			},
+		})
+	}
 	// lister
 	sctl.nodeLister = nodesInformer.Lister()
 
@@ -78,9 +86,9 @@ func newSyncController(enable bool) *SyncController {
 	return sctl
 }
 
-func Register(ec *configv1alpha1.SyncController) {
+func Register(ec *configv1alpha1.SyncController, objectSyncInformer ...syncinformers.ObjectSyncInformer) {
 	config.InitConfigure(ec)
-	core.Register(newSyncController(ec.Enable))
+	core.Register(newSyncController(ec.Enable, objectSyncInformer...))
 }
 
 // Name of controller

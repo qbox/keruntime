@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +16,8 @@ import (
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
 	"github.com/kubeedge/beehive/pkg/core/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	edgectrconst "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
@@ -55,10 +58,32 @@ func (sctl *SyncController) reconcileObjectSync(sync *v1alpha1.ObjectSync) {
 		return
 	}
 
+	if gvr == corev1.SchemeGroupVersion.WithResource("secrets") && hubconfig.Config.IsStateCredential(object.GetNamespace(), object.GetName(), func(key string) bool {
+		switch secret := ret.(type) {
+		case *corev1.Secret:
+			_, ok := secret.Data[key]
+			return ok
+		case *unstructured.Unstructured:
+			_, found, _ := unstructured.NestedFieldNoCopy(secret.Object, "data", key)
+			return found
+		default:
+			return false
+		}
+	}) {
+		return
+	}
+
 	syncObjUID := getObjectUID(sync.Name)
 	if syncObjUID != string(object.GetUID()) {
 		sctl.gcOrphanedObjectSync(sync)
 		return
+	}
+
+	if hubconfig.Config.ManagesDomainCertificateNamespace(sync.Namespace) && gvr == corev1.SchemeGroupVersion.WithResource("secrets") {
+		// The generic lister may return unstructured objects. Managed only needs the labels.
+		if certsync.Managed(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Labels: object.GetLabels()}}) {
+			return
+		}
 	}
 
 	sendEvents(nodeName, sync, resourceType, object.GetResourceVersion(), object)

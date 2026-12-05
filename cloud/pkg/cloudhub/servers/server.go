@@ -27,7 +27,7 @@ func StartCloudHub(messageHandler handler.Handler) {
 	}
 }
 
-func createTLSConfig(ca, cert, key []byte) tls.Config {
+func createTLSConfig(ca, cert, key []byte, requestClientCert bool) tls.Config {
 	// init certificate
 	pool := x509.NewCertPool()
 	ok := pool.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: certutil.CertificateBlockType, Bytes: ca}))
@@ -39,9 +39,15 @@ func createTLSConfig(ca, cert, key []byte) tls.Config {
 	if err != nil {
 		panic(err)
 	}
+	clientAuth := tls.NoClientCert
+	if requestClientCert {
+		// Keep legacy admission working. CloudHub verifies the presented
+		// client certificate before enabling the private-key stream.
+		clientAuth = tls.RequestClientCert
+	}
 	return tls.Config{
 		ClientCAs:    pool,
-		ClientAuth:   tls.NoClientCert,
+		ClientAuth:   clientAuth,
 		Certificates: []tls.Certificate{certificate},
 		MinVersion:   tls.VersionTLS12,
 		// has to match cipher used by NewPrivateKey method, currently is ECDSA
@@ -52,31 +58,37 @@ func createTLSConfig(ca, cert, key []byte) tls.Config {
 	}
 }
 
+// NewWebSocketTLSConfig uses the same client-certificate policy for every
+// CloudHub WebSocket listener. The HTTP server still admits legacy peers.
+func NewWebSocketTLSConfig(config hubconfig.Configure) *tls.Config {
+	tlsConfig := createTLSConfig(config.Ca, config.Cert, config.Key, config.DomainCertificateSyncNamespace != "")
+	return &tlsConfig
+}
+
 func startWebsocketServer(messageHandler handler.Handler) {
-	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key)
 	svc := server.Server{
-		Type:               api.ProtocolTypeWS,
-		TLSConfig:          &tlsConfig,
-		AutoRoute:          true,
-		ConnNotify:         messageHandler.HandleConnection,
-		OnReadTransportErr: messageHandler.OnReadTransportErr,
-		Addr:               fmt.Sprintf("%s:%d", hubconfig.Config.WebSocket.Address, hubconfig.Config.WebSocket.Port),
-		ExOpts:             api.WSServerOption{Path: "/"},
+		Type:       api.ProtocolTypeWS,
+		TLSConfig:  NewWebSocketTLSConfig(hubconfig.Config),
+		AutoRoute:  true,
+		ConnNotify: messageHandler.HandleConnection,
+		Addr:       fmt.Sprintf("%s:%d", hubconfig.Config.WebSocket.Address, hubconfig.Config.WebSocket.Port),
+		ExOpts:     api.WSServerOption{Path: "/"},
 	}
 	klog.Infof("Starting cloudhub %s server", api.ProtocolTypeWS)
 	klog.Exit(svc.ListenAndServeTLS("", ""))
 }
 
 func startQuicServer(messageHandler handler.Handler) {
-	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key)
+	// The bundled gQUIC transport does not present client certificates to
+	// CloudHub. The managed certificate stream is WebSocket-only.
+	tlsConfig := createTLSConfig(hubconfig.Config.Ca, hubconfig.Config.Cert, hubconfig.Config.Key, false)
 	svc := server.Server{
-		Type:               api.ProtocolTypeQuic,
-		TLSConfig:          &tlsConfig,
-		AutoRoute:          true,
-		ConnNotify:         messageHandler.HandleConnection,
-		OnReadTransportErr: messageHandler.OnReadTransportErr,
-		Addr:               fmt.Sprintf("%s:%d", hubconfig.Config.Quic.Address, hubconfig.Config.Quic.Port),
-		ExOpts:             api.QuicServerOption{MaxIncomingStreams: int(hubconfig.Config.Quic.MaxIncomingStreams)},
+		Type:       api.ProtocolTypeQuic,
+		TLSConfig:  &tlsConfig,
+		AutoRoute:  true,
+		ConnNotify: messageHandler.HandleConnection,
+		Addr:       fmt.Sprintf("%s:%d", hubconfig.Config.Quic.Address, hubconfig.Config.Quic.Port),
+		ExOpts:     api.QuicServerOption{MaxIncomingStreams: int(hubconfig.Config.Quic.MaxIncomingStreams)},
 	}
 
 	klog.Infof("Starting cloudhub %s server", api.ProtocolTypeQuic)

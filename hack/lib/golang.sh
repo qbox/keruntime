@@ -53,7 +53,12 @@ kubeedge::version::get_version_info() {
     GIT_TREE_STATE="dirty"
   fi
 
-  GIT_VERSION=$(git describe --tags --abbrev=14 "${GIT_COMMIT}^{commit}" 2>/dev/null)
+  # Product tags such as MIKUV... are not KubeEdge release versions.
+  # Keep using the closest semantic release tag for binary version metadata.
+  if ! GIT_VERSION=$(git describe --tags --match 'v[0-9]*' --abbrev=14 "${GIT_COMMIT}^{commit}"); then
+    echo "Could not find a KubeEdge version tag (vN.N.N) for ${GIT_COMMIT}" >&2
+    return 1
+  fi
 
   # This translates the "git describe" to an actual semver.org
   # compatible semantic version that looks something like this:
@@ -97,8 +102,8 @@ kubeedge::version::get_version_info() {
 
   # If GIT_VERSION is not a valid Semantic Version, then refuse to build.
   if ! [[ "${GIT_VERSION}" =~ ^v([0-9]+)\.([0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-      echo "GIT_VERSION should be a valid Semantic Version. Current value: ${GIT_VERSION}"
-      echo "Please see more details here: https://semver.org"
+      echo "GIT_VERSION should be a valid Semantic Version. Current value: ${GIT_VERSION}" >&2
+      echo "Please see more details here: https://semver.org" >&2
       exit 1
   fi
 }

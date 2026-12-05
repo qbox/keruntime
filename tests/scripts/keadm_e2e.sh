@@ -17,8 +17,20 @@
 KUBEEDGE_ROOT=$PWD
 WORKDIR=$(dirname $0)
 E2E_DIR=$(realpath $(dirname $0)/..)
-IMAGE_TAG=$(git describe --tags)
+# The images built here contain the current EdgeCore config API. The
+# fork's historical v1.0.0 release tag is unrelated to that API version.
+release="$(awk -F'"' '/DefaultKubeEdgeVersion = / {print $2; exit}' "$KUBEEDGE_ROOT/keadm/cmd/keadm/app/cmd/common/constant.go")"
+test -n "$release"
+IMAGE_TAG="v${release}-ci.$(git rev-parse --short HEAD)"
 KUBEEDGE_VERSION=$IMAGE_TAG
+export KUBEEDGE_IMAGE_TAG="$IMAGE_TAG"
+CRI_ADDRESS="${KUBEEDGE_CI_CONTAINERD_ADDRESS:-}"
+join_runtime=()
+ctr_address=()
+if [[ -n "$CRI_ADDRESS" ]]; then
+  join_runtime=(--remote-runtime-endpoint="unix://$CRI_ADDRESS")
+  ctr_address=(--address "$CRI_ADDRESS")
+fi
 
 source "${KUBEEDGE_ROOT}/hack/lib/install.sh"
 
@@ -54,8 +66,8 @@ function build_image() {
   echo "save docker images to cri images"
   docker save kubeedge/cloudcore:$IMAGE_TAG > cloudcore.tar
   docker save kubeedge/installation-package:$IMAGE_TAG > installation-package.tar
-  sudo ctr -n=k8s.io image import cloudcore.tar
-  sudo ctr -n=k8s.io image import installation-package.tar
+  sudo "${KUBEEDGE_CI_CTR:-ctr}" "${ctr_address[@]}" -n=k8s.io image import cloudcore.tar
+  sudo "${KUBEEDGE_CI_CTR:-ctr}" "${ctr_address[@]}" -n=k8s.io image import installation-package.tar
   # load image to test cluster
   kind load docker-image docker.io/kubeedge/cloudcore:$IMAGE_TAG --name test
   kind load docker-image docker.io/kubeedge/installation-package:$IMAGE_TAG --name test
@@ -70,22 +82,14 @@ function start_kubeedge() {
 
   /usr/local/bin/keadm init --advertise-address=$MASTER_IP --profile version=$KUBEEDGE_VERSION --set cloudCore.service.enable=false --kube-config=$KUBECONFIG --force
   
-  # ensure tokensecret is generated
-  while true; do
-      sleep 3
-      kubectl get secret -nkubeedge 2>/dev/null | grep -q tokensecret && break
-  done
+  wait_for_kubeedge_join_token
   
   cd $KUBEEDGE_ROOT
   export TOKEN=$(sudo /usr/local/bin/keadm gettoken --kube-config=$KUBECONFIG)
   sudo systemctl set-environment CHECK_EDGECORE_ENVIRONMENT="false"
-  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION
+  sudo -E CHECK_EDGECORE_ENVIRONMENT="false" /usr/local/bin/keadm join --token=$TOKEN --cloudcore-ipport=$MASTER_IP:10000 --edgenode-name=edge-node --kubeedge-version=$KUBEEDGE_VERSION "${join_runtime[@]}"
 
-  # ensure edgenode is ready
-  while true; do
-      sleep 3
-      kubectl get node | grep edge-node | grep -q -w Ready && break
-  done
+  wait_for_kubeedge_node_ready edge-node
 }
 
 function run_test() {
@@ -111,7 +115,6 @@ function run_test() {
 
 set -Ee
 trap cleanup EXIT
-trap cleanup ERR
 
 echo -e "\nBuilding ginkgo test cases..."
 build_ginkgo

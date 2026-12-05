@@ -18,248 +18,139 @@ package quicclient
 
 import (
 	"crypto/tls"
-	"fmt"
 	"net"
-	"os"
-	"reflect"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-	"k8s.io/klog/v2"
+	"github.com/lucas-clemente/quic-go"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/util"
 	"github.com/kubeedge/viaduct/pkg/api"
-	"github.com/kubeedge/viaduct/pkg/conn"
-	"github.com/kubeedge/viaduct/pkg/mux"
-	"github.com/kubeedge/viaduct/pkg/server"
+	"github.com/kubeedge/viaduct/pkg/comm"
+	"github.com/kubeedge/viaduct/pkg/lane"
+	"github.com/kubeedge/viaduct/pkg/smgr"
 )
 
-func init() {
-	_, err := os.Stat("/tmp/edge.crt")
+func TestQUICClientReceivesAndUnblocksOnDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	if err := util.GenerateTestCertificate(dir+string(filepath.Separator), "edge", "edge"); err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath := filepath.Join(dir, "edge.crt"), filepath.Join(dir, "edge.key")
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
-		err := util.GenerateTestCertificate("/tmp/", "edge", "edge")
-
-		if err != nil {
-			fmt.Printf("Failed to create certificate: %v\n", err)
-		}
+		t.Fatal(err)
 	}
-}
-
-func newTestQuicClient(api string, certPath string, keyPath string, cacertPath string) *QuicClient {
-	return &QuicClient{
-		config: &QuicConfig{
-			Addr:             net.JoinHostPort("127.0.0.1", "10001"),
-			CaFilePath:       cacertPath,
-			CertFilePath:     certPath,
-			KeyFilePath:      keyPath,
-			HandshakeTimeout: 500 * time.Second,
-			WriteDeadline:    100 * time.Second,
-			ReadDeadline:     100 * time.Second,
-			NodeID:           "test-nodeid",
-			ProjectID:        "test-projectid",
-		},
-	}
-}
-
-func connNotify(conn conn.Connection) {
-	klog.Info("receive a connection")
-}
-
-func handleServer(container *mux.MessageContainer, writer mux.ResponseWriter) {
-	klog.Infof("receive message: %s", container.Message.GetContent())
-	writer.WriteResponse(&model.Message{}, container.Message.GetContent())
-}
-
-func newTestServer(t *testing.T) {
-	exOpts := api.QuicServerOption{
-		MaxIncomingStreams: 100,
-	}
-
-	cert, err := tls.LoadX509KeyPair("/tmp/edge.crt", "/tmp/edge.key")
-	if err != nil {
-		t.Fatalf("failed to load certificate: %v", err)
-	}
-
-	tlsConfig := &tls.Config{
+	listener, err := quic.ListenAddr(net.JoinHostPort("127.0.0.1", "0"), &tls.Config{
 		Certificates: []tls.Certificate{cert},
+	}, &quic.Config{HandshakeTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer listener.Close()
 
-	httpServer := server.Server{
-		Type:       "quic",
-		Addr:       net.JoinHostPort("127.0.0.1", "10001"),
-		TLSConfig:  tlsConfig,
-		AutoRoute:  true,
-		ConnNotify: connNotify,
-		ExOpts:     exOpts,
-	}
-
-	mux.Entry(mux.NewPattern("*").Op("*"), handleServer)
+	accepted := make(chan quic.Session, 1)
+	serverErr := make(chan error, 1)
 	go func() {
-		err = httpServer.ListenAndServeTLS("/tmp/edge.crt", "/tmp/edge.key")
+		session, err := listener.Accept()
 		if err != nil {
-			klog.Errorf("listen and serve tls failed, error: %+v", err)
+			serverErr <- err
+			return
 		}
+		accepted <- session
+		stream, err := session.AcceptStream()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+		control := lane.NewLane(api.ProtocolTypeQuic, stream)
+		var req model.Message
+		if err := control.ReadMessage(&req); err != nil {
+			serverErr <- err
+			return
+		}
+		if err := control.WriteMessage(req.NewRespByMessage(&req, comm.RespTypeAck)); err != nil {
+			serverErr <- err
+			return
+		}
+		server := smgr.Session{Sess: session}
+		in, err := server.AcceptStream()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		_ = in.Stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var registration model.Message
+		if err := lane.NewLane(api.ProtocolTypeQuic, in.Stream).ReadMessage(&registration); err != nil {
+			serverErr <- err
+			return
+		}
+		content, err := registration.GetContentData()
+		if err != nil || string(content) != "register node" {
+			t.Errorf("unexpected upstream content: %q, %v", content, err)
+		}
+		out, err := server.OpenStreamSync(api.UseTypeMessage)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		_ = out.Stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		serverErr <- lane.NewLane(api.ProtocolTypeQuic, out.Stream).WriteMessage(model.NewMessage("").FillBody("node registered"))
 	}()
-}
-func TestNewQuicClient(t *testing.T) {
-	tests := []struct {
-		name string
-		conf *QuicConfig
-		want *QuicClient
-	}{
-		{
-			"TestNewQuicClient",
-			&QuicConfig{
-				Addr:             "",
-				CaFilePath:       "",
-				CertFilePath:     "",
-				KeyFilePath:      "",
-				HandshakeTimeout: time.Second * 2,
-				ReadDeadline:     time.Second * 2,
-				WriteDeadline:    time.Second * 2,
-				NodeID:           "nodeid",
-				ProjectID:        "project_id",
-			},
-			&QuicClient{
-				config: &QuicConfig{
-					Addr:             "",
-					CaFilePath:       "",
-					CertFilePath:     "",
-					KeyFilePath:      "",
-					HandshakeTimeout: time.Second * 2,
-					ReadDeadline:     time.Second * 2,
-					WriteDeadline:    time.Second * 2,
-					NodeID:           "nodeid",
-					ProjectID:        "project_id",
-				},
-			},
-		},
+
+	client := NewQuicClient(&QuicConfig{
+		Addr: listener.Addr().String(), CaFilePath: certPath, CertFilePath: certPath, KeyFilePath: keyPath,
+		HandshakeTimeout: 5 * time.Second, NodeID: "edge-node", ProjectID: "test",
+	})
+	if err := client.Init(); err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := NewQuicClient(tt.conf); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("NewQuicClient() got = %v, want = %v", got, tt.want)
+	defer client.UnInit()
+	if err := client.Send(*model.NewMessage("").FillBody("register node")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not send downstream")
+	}
+
+	read := make(chan error, 1)
+	go func() {
+		message, err := client.Receive()
+		if err == nil {
+			content, decodeErr := message.GetContentData()
+			if decodeErr != nil || string(content) != "node registered" {
+				t.Errorf("unexpected downstream content: %q, %v", content, decodeErr)
 			}
-		})
+		}
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connected QUIC client never received a downstream message")
 	}
-}
-
-func TestInit(t *testing.T) {
-	newTestServer(t)
-
-	tests := []struct {
-		name          string
-		client        *QuicClient
-		expectedError error
-	}{
-		{
-			name:          "QuicClient with valid config",
-			client:        newTestQuicClient("success", "/tmp/edge.crt", "/tmp/edge.key", "/tmp/edge.crt"),
-			expectedError: nil,
-		},
-		{
-			name:          "QuicClient with invalid cert and key",
-			client:        newTestQuicClient("fail", "/tmp/invalid/edge.crt", "/tmp/invalid/edge.key", "/tmp/invalid/edge.crt"),
-			expectedError: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.client.Init()
-			if tt.expectedError != nil && err != nil && err.Error() != tt.expectedError.Error() {
-				t.Errorf("Init() failed. got = %v, want = %v", err, tt.expectedError)
-			}
-		})
-	}
-}
-
-func TestSend(t *testing.T) {
-	newTestServer(t)
-
-	var msg = model.Message{
-		Header: model.MessageHeader{
-			ID:        uuid.New().String(),
-			ParentID:  "1",
-			Timestamp: time.Now().UnixNano() / 1e6,
-		},
-		Content: "test",
-	}
-	tests := []struct {
-		name          string
-		fields        *QuicClient
-		message       model.Message
-		expectedError error
-	}{
-		{
-			name:          "Test sending small message",
-			fields:        newTestQuicClient("normal", "/tmp/edge.crt", "/tmp/edge.key", "/tmp/edge.crt"),
-			message:       msg,
-			expectedError: nil,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			qc := tt.fields
-
-			if err := qc.Init(); err != nil {
-				t.Errorf("failed to init, err: %v", err)
-			}
-
-			if err := qc.Send(tt.message); !reflect.DeepEqual(err, tt.expectedError) {
-				t.Errorf("QuicClient.Send() error = %v, expectedError = %v", err, tt.expectedError)
-			}
-		})
-	}
-}
-
-func TestReceive(t *testing.T) {
-	newTestServer(t)
-
-	var msg = model.Message{
-		Header: model.MessageHeader{
-			ID:        uuid.New().String(),
-			ParentID:  "12",
-			Timestamp: time.Now().UnixNano() / 1e6,
-		},
-		Content: "test",
-	}
-	tests := []struct {
-		name          string
-		fields        *QuicClient
-		want          model.Message
-		sent          model.Message
-		expectedError error
-	}{
-		{name: "Test Receiving the send message: Success in receiving",
-			fields:        newTestQuicClient("normal", "/tmp/edge.crt", "/tmp/edge.key", "/tmp/edge.crt"),
-			want:          msg,
-			sent:          msg,
-			expectedError: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			qc := tt.fields
-			if err := qc.Init(); err != nil {
-				t.Errorf("failed to init, err: %v", err)
-			}
-
-			if err := qc.Send(tt.sent); err != nil {
-				t.Errorf("failed to send, err: %v", err)
-			}
-
-			got, err := qc.Receive()
-			if !reflect.DeepEqual(err, tt.expectedError) {
-				t.Errorf("QuicClient.Receive() error = %v, expectedError = %v", err, tt.expectedError)
-				return
-			}
-			if !reflect.DeepEqual(fmt.Sprintf("%s", got.GetContent()), fmt.Sprintf("%s", tt.want.GetContent())) {
-				t.Errorf("QuicClient.Receive() message content: got = %s, want = %s", got.GetContent(), tt.want.GetContent())
-			}
-		})
+	go func() {
+		_, err := client.Receive()
+		read <- err
+	}()
+	_ = (<-accepted).Close()
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Fatal("expected a receive error after the peer closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("QUIC receive stuck after the peer closed")
 	}
 }

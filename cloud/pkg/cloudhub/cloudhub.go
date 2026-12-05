@@ -3,6 +3,7 @@ package cloudhub
 import (
 	"os"
 
+	"golang.org/x/time/rate"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -14,11 +15,17 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/httpserver"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/servers/udsserver"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
+	syncinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions/reliablesyncs/v1alpha1"
+	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
 var DoneTLSTunnelCerts = make(chan bool, 1)
@@ -27,43 +34,101 @@ type cloudHub struct {
 	enable               bool
 	informersSyncedFuncs []cache.InformerSynced
 
-	messageHandler handler.Handler
-	dispatcher     dispatcher.MessageDispatcher
+	messageHandler  handler.Handler
+	dispatcher      dispatcher.MessageDispatcher
+	certificateSync *certsync.Controller
 }
 
 var _ core.Module = (*cloudHub)(nil)
 
-func newCloudHub(modules *v1alpha1.Modules) *cloudHub {
+func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) *cloudHub {
 	crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
 	// declare used informer
 	clusterObjectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ClusterObjectSyncs()
-	objectSyncInformer := crdFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
 
 	sessionManager := sessionmanager.NewSessionManager(modules)
 
 	messageDispatcher := dispatcher.NewMessageDispatcher(
 		sessionManager, objectSyncInformer.Lister(),
-		clusterObjectSyncInformer.Lister(), client.GetCRDClient())
+		clusterObjectSyncInformer.Lister(), client.GetCRDClient(), modules.CloudHub.ObjectSyncNamespace)
 
+	var certificateSync *certsync.Controller
+	var certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
+	var access func(conn.ConnectionState, string) session.CertificateAccess
+	namespace := modules.CloudHub.DomainCertificateSyncNamespace
+	if !modules.CloudHub.Enable {
+		monitor.DomainCertificateCatalogHealthy.Set(-2)
+	} else if namespace == "" {
+		monitor.DomainCertificateCatalogHealthy.Set(-1)
+	} else {
+		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
+		secrets, nodes := core.Secrets(), core.Nodes()
+		nodeLister, nodesSynced := nodes.Lister(), nodes.Informer().HasSynced
+		access = func(state conn.ConnectionState, nodeID string) session.CertificateAccess {
+			return certificateAccess(nodeLister, nodesSynced, hubconfig.Config.Ca, state, nodeID, hubconfig.Config.DomainCertificateSyncNodeKeyPins[nodeID])
+		}
+		routeLimit, perSecond, burst := modules.CloudHub.DomainCertificateSyncMaxRoutes, modules.CloudHub.DomainCertificateSyncMessagesPerSecond, modules.CloudHub.DomainCertificateSyncBurst
+		if routeLimit == 0 {
+			routeLimit = 10000
+		}
+		if perSecond == 0 {
+			perSecond = 1000
+		}
+		if burst == 0 {
+			burst = 100
+		}
+		monitor.DomainCertificateCatalogHealthy.Set(0)
+		certificateSync = certsync.New(namespace, client.GetKubeClient(), secrets,
+			certsync.WithSourceNamespaces(modules.CloudHub.DomainCertificateSyncSourceNamespaces),
+			certsync.WithRouteLimit(routeLimit), certsync.WithStatusReporter(func(healthy bool) {
+				if healthy {
+					monitor.DomainCertificateCatalogHealthy.Set(1)
+				} else {
+					monitor.DomainCertificateCatalogHealthy.Set(0)
+				}
+			}))
+		// Bound the per-CloudCore load when many edges reconnect together.
+		// Keep a portion of the configured budget for revocations, so other
+		// sessions' reconnect replays cannot take those reservations.
+		if burst > 1 {
+			revokeBurst := burst / 10
+			if revokeBurst == 0 {
+				revokeBurst = 1
+			}
+			revokeRate := rate.Limit(perSecond) / 10
+			certificateRevokeRate = rate.NewLimiter(revokeRate, revokeBurst)
+			certificateRate = rate.NewLimiter(rate.Limit(perSecond)-revokeRate, burst-revokeBurst)
+		} else {
+			certificateRate = rate.NewLimiter(rate.Limit(perSecond), burst)
+		}
+		// Background repair uses at most 5% of the steady-state replica budget.
+		certificateRepairRate = rate.NewLimiter(rate.Limit(perSecond)/20, 1)
+	}
+	var enqueueNodeConnection func(nodeconnection.Event)
+	if nodeConnections != nil {
+		enqueueNodeConnection = nodeConnections.Add
+	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection)
 
 	ch := &cloudHub{
-		enable:         modules.CloudHub.Enable,
-		dispatcher:     messageDispatcher,
-		messageHandler: messageHandler,
+		enable:          modules.CloudHub.Enable,
+		dispatcher:      messageDispatcher,
+		messageHandler:  messageHandler,
+		certificateSync: certificateSync,
 	}
 
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, clusterObjectSyncInformer.Informer().HasSynced)
 	ch.informersSyncedFuncs = append(ch.informersSyncedFuncs, objectSyncInformer.Informer().HasSynced)
-
+	// The certificate stream stays idle until its own first valid plan. Catalog
+	// failures must not block admission or the regular CloudHub queues.
 	return ch
 }
 
-func Register(modules *v1alpha1.Modules) {
+func Register(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) {
 	hubconfig.InitConfigure(modules.CloudHub, modules.CloudIdentity.ID)
-	core.Register(newCloudHub(modules))
+	core.Register(newCloudHub(modules, nodeConnections, objectSyncInformer))
 }
 
 func (ch *cloudHub) Name() string {
@@ -80,16 +145,16 @@ func (ch *cloudHub) Enable() bool {
 }
 
 func (ch *cloudHub) Start() {
+	if ch.certificateSync != nil {
+		go ch.certificateSync.Run(beehiveContext.GetContext())
+	}
 	if !cache.WaitForCacheSync(beehiveContext.Done(), ch.informersSyncedFuncs...) {
-		klog.Errorf("unable to sync caches for objectSyncController")
+		klog.Errorf("unable to initialize CloudHub sync caches")
 		os.Exit(1)
 	}
 
 	// start dispatch message from the cloud to edge node
 	go ch.dispatcher.DispatchDownstream()
-
-	// close check pool
-	//go ch.dispatcher.CheckPools()
 
 	// check whether the certificates exist in the local directory,
 	// and then check whether certificates exist in the secret, generate if they don't exist

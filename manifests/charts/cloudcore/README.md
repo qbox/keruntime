@@ -28,6 +28,14 @@ helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-names
 - `cloudCore.affinity`, `cloudCore.nodeSelector`, `cloudCore.tolerations`, defines the node scheduling policies.
 - `cloudCore.resources`, defines the resources limits and requests.
 - `cloudCore.modules.cloudHub.nodeLimit`, defines the edge nodes limits.
+- `cloudCore.modules.cloudHub.objectSyncNamespace`, optionally restrict namespaced ObjectSync to one workload namespace. Requires DynamicController disabled.
+- `cloudCore.modules.cloudHub.stateNamespace`, the dedicated CloudHub state namespace (default `kubeedge`). Keep it separate from the certificate catalog and sources. For a custom namespace, use `keadm gettoken --namespace`.
+- `cloudCore.modules.cloudHub.domainCertificateSyncNamespace`, an existing catalog namespace. Leave empty (default) to disable native domain certificate sync.
+- `cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces`, explicit allowlist of source Secret namespaces, required when enabled.
+- `cloudCore.modules.cloudHub.domainCertificateSyncNodeKeyPins`, a map from node names to lists of lowercase SHA-256 DER SPKI fingerprints. Required for each node receiving directed updates.
+- `cloudCore.modules.cloudHub.domainCertificateSyncMaxRoutes`, admission quota for new routes, split among 32 hash buckets. Existing history is not deleted and may already exceed the quota. Use at least 32, or 0 for the default of 10000.
+- `cloudCore.modules.cloudHub.domainCertificateSyncMessagesPerSecond`, per-replica send rate. Default 1000.
+- `cloudCore.modules.cloudHub.domainCertificateSyncBurst`, per-replica send burst. Default 100.
 - `cloudCore.modules.cloudHub.websocket.enable`, default `true`.
 - `cloudCore.modules.cloudHub.quic.enable`, default `false`.
 - `cloudCore.modules.cloudHub.https.enable`, default `true`.
@@ -41,6 +49,10 @@ helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-names
 - `cloudCore.service.cloudstreamNodePort`,  default `30003`, which defines the exposed node port for cloud stream service.
 - `cloudCore.service.tunnelNodePort`,  default `30004`, which defines the exposed node port for cloud tunnel service.
 - `cloudCore.service.annotations`, defines the annotations for service.
+
+Domain certificate sync requires WebSocket and disables coexistence with QUIC
+and DynamicController. EdgeCore must present a CloudCore CA client-auth certificate
+directly to CloudHub. Use TLS passthrough for a proxy or load balancer. See the [domain certificate sync proposal](../../../docs/proposals/cloudcore-domain-certificate-sync.md) for permissions, node pinning, and rollout.
 
 ### iptables-manager
 - `iptablesManager.enable`,  default `true`

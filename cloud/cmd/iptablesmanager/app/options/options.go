@@ -22,8 +22,9 @@ import (
 
 // IptablesManagerOptions config
 type IptablesManagerOptions struct {
-	KubeConfig  string
-	ForwardPort int
+	KubeConfig     string
+	ForwardPort    int
+	StateNamespace string
 }
 
 // NewIptablesManagerOptions returns options object
@@ -38,6 +39,7 @@ func NewIptablesManagerOptions() *IptablesManagerOptions {
 func (o *IptablesManagerOptions) Flags() (fss cliflag.NamedFlagSets) {
 	fs := fss.FlagSet("IptablesManager")
 	fs.StringVar(&o.KubeConfig, "kubeconfig", o.KubeConfig, "The KubeConfig path. Flags override values in this file.")
+	fs.StringVar(&o.StateNamespace, "state-namespace", o.StateNamespace, "CloudHub state namespace for tunnelport records. Defaults to kubeedge.")
 	fs.IntVar(&o.ForwardPort, "forwardport", o.ForwardPort, "The forward port, default is the stream port, 10003.")
 	return
 }
