@@ -263,7 +263,7 @@ func (ns *NodeSession) sendUntracked(copyMsg, msg *beehivemodel.Message, key, re
 }
 
 func (ns *NodeSession) deferCheckpointDelete(p *onDemandAck, reason string, err error) {
-	if ns.checkpointStore.DeferAcknowledgedDelete(p.key, p.record) {
+	if ns.checkpointStore.DeferAcknowledgedDelete(p.key, p.record, p.version) {
 		monitor.ObjectSyncDeliveryEvents.WithLabelValues(reason).Inc()
 		return
 	}

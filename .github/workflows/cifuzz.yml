@@ -1,5 +1,5 @@
 name: CIFuzz
-on:
+on: 
   push:
     branches:
       - master

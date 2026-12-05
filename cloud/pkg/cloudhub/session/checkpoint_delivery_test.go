@@ -224,14 +224,32 @@ func TestTrackedDeleteDefersYoungDeleteWhenCleanupQueueIsFull(t *testing.T) {
 func TestTrackedDeleteWithFullCleanupQueueSendsOnceBudgetExpires(t *testing.T) {
 	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
 	cleanup := make(chan struct{}, 1)
+	gets := 0
+	d.PrependReactor("get", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets == 1 {
+			return false, nil, nil
+		}
+		record := trackedDeleteRecord()
+		record.SetResourceVersion("2")
+		if err := unstructured.SetNestedField(record.Object, "2", "status", "objectResourceVersion"); err != nil {
+			return true, nil, err
+		}
+		return true, record, nil
+	})
+	deletes := 0
 	d.PrependReactor("delete", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		deletes++
+		if deletes == 1 {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "objectsyncs"}, trackedDeleteRecord().GetName(), context.Canceled)
+		}
 		cleanup <- struct{}{}
 		return true, nil, nil
 	})
 	for i := 0; i < checkpointDeleteCapacity; i++ {
 		ns.checkpointDeletes <- onDemandAck{}
 	}
-	msg := onDemandMessage(beehivemodel.DeleteOperation, "", checkpointPod())
+	msg := onDemandMessage(beehivemodel.DeleteOperation, "3", checkpointPod())
 	msg.Header.Timestamp = time.Now().Add(-checkpointDeleteWait - time.Second).UnixMilli()
 	enqueueAckMessage(ns.nodeMessagePool, msg)
 	expectEdgeAck(t, ns, c, msg)
@@ -251,8 +269,9 @@ func TestTrackedDeleteWithFullCleanupQueueSendsOnceBudgetExpires(t *testing.T) {
 		t.Fatal("replica did not attempt deferred checkpoint cleanup")
 	}
 	actions := d.Actions()
-	if len(actions) != 2 || actions[0].GetVerb() != "get" || actions[1].GetVerb() != "delete" {
-		t.Fatalf("expected one prepare lookup and one deferred delete, got %v", actions)
+	if len(actions) != 4 || actions[0].GetVerb() != "get" || actions[1].GetVerb() != "delete" ||
+		actions[2].GetVerb() != "get" || actions[3].GetVerb() != "delete" {
+		t.Fatalf("expected prepare lookup and one conflict retry on the deferred delete, got %v", actions)
 	}
 }
 

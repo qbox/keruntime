@@ -387,20 +387,26 @@ then goes to the edge even if no cleanup slot is free. If the queue is still
 full at wire ACK, or if the session worker exhausts the delete retry budget,
 the replica attempts to queue a deferred point delete. The replica queue
 holds up to 256 waiting deletes plus one active delete, with up to two
-attempts per entry within one minute of enqueue. It uses at most five
-attempts per second within the same replica API budget. Deferred cleanup
-only uses the original checkpoint UID and resourceVersion from before the
-wire send. A conflict stops it without touching a changed checkpoint.
-Permanent errors, saturation, or expired work can still leave a checkpoint.
+DELETE attempts and one point GET per entry within two minutes of enqueue.
+GET and DELETE share a five-requests-per-second cap within the overall
+checkpoint API budget. Deferred cleanup starts with the checkpoint UID and
+resourceVersion observed before the wire send. On a conflict it can refresh
+the resourceVersion once, only if the UID is unchanged and the checkpoint
+does not confirm a source version after the delete. If the delete has no
+numeric source version, the confirmed version must be unchanged. Otherwise
+it preserves the checkpoint. A conflict, permanent error, saturation, or
+expired work can still leave a checkpoint.
 The session worker makes at most three attempts within ten seconds after
 dequeuing an ACK. A missed update ACK does not prove the source was deleted
 and never triggers cleanup. Its checkpoint may remain behind and cause a
-later replay. Already acknowledged messages are not resent by these workers. Preparation has an independent error budget,
+later replay. These workers do not resend already acknowledged messages.
+Preparation has an independent error budget,
 a jittered 24–36 second retry window and jitter between retries. Local
 admission pressure defers a message without consuming its HTTP error budget.
 Missing metadata or permanent or exhausted preparation may still allow wire
-delivery and ACK without a checkpoint. A delete without a source UID is rejected. Orphan Pod deletes generated from edge status carry the reported old
-Pod UID, not the UID of a same-named replacement.
+delivery and ACK without a checkpoint. A delete without a source UID is
+rejected. Orphan Pod deletes generated from edge status carry the reported
+old Pod UID, not the UID of a same-named replacement.
 
 Watch these CloudHub metrics for the canary:
 
@@ -419,10 +425,14 @@ Watch these CloudHub metrics for the canary:
   sends, rejected UID-less deletes and abandoned ACK persistence. Watch
   `delete_persist_backpressure` for saturation and
   `delete_persist_backpressure_expired` for acknowledged deletions that
-  exceeded the session queue's wait. Check `deferred_delete_queue_full`,
-  `deferred_delete_deadline`, `deferred_delete_failed` and
-  `deferred_delete_conflict` for unresolved cleanup. Use the checkpoint key
-  and UID in the warning to investigate.
+  exceeded the session queue's wait. `deferred_delete_queued` counts
+  successful handoff to the fallback queue, not another failure, so do not
+  add it to the session counters. Check `deferred_delete_queue_full`,
+  `deferred_delete_deadline`, `deferred_delete_failed`,
+  `deferred_delete_conflict` and `deferred_delete_dropped` for unresolved
+  cleanup. `deferred_delete_dropped` counts queued or interrupted work
+  discarded on shutdown. Use the checkpoint key and UID in warnings to
+  investigate individual records.
 - `KeRuntime_CloudHub_objectsync_deferred_delete_backlog` counts waiting and
   active deferred cleanup on the replica, not orphan records stored in etcd.
 
