@@ -129,13 +129,14 @@ type lookup struct {
 
 // Store is shared by all sessions on one replica. It needs no List or Watch.
 type Store struct {
-	root      context.Context
-	client    dynamic.Interface
-	gate      chan struct{}
-	limit     *rate.Limiter
-	admission time.Duration
-	request   time.Duration
-	namespace string
+	root            context.Context
+	client          dynamic.Interface
+	gate            chan struct{}
+	limit           *rate.Limiter
+	admission       time.Duration
+	request         time.Duration
+	namespace       string
+	deferredDeletes deferredDeleteQueue
 
 	mu            sync.Mutex
 	lookups       map[Key]*lookup
@@ -153,8 +154,9 @@ func New(ctx context.Context, client dynamic.Interface, namespaces ...string) *S
 		namespace = namespaces[0]
 	}
 	return &Store{
-		namespace: namespace,
-		root:      ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
+		namespace:       namespace,
+		deferredDeletes: deferredDeleteQueue{jobs: make(chan deferredDelete, deferredDeleteCapacity)},
+		root:            ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
 		admission: admissionTimeout, request: requestTimeout,
 		order: list.New(), entries: make(map[Key]*list.Element), lookups: make(map[Key]*lookup),
 		ttl: positiveTTL, missingTTL: negativeTTL, capacity: cacheCapacity,
@@ -507,10 +509,7 @@ func (s *Store) Remove(ctx context.Context, k Key, v Record) error {
 		return nil
 	}
 	for i := 0; i < maxConflicts; i++ {
-		err := s.api(ctx, "delete", func(c context.Context) error {
-			return s.resource(k).Delete(c, k.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &v.UID, ResourceVersion: &v.ResourceVersion}})
-		})
-		s.invalidate(k)
+		err := s.deleteCheckpoint(ctx, k, v.UID, v.ResourceVersion)
 		if missingCheckpoint(err, k) {
 			return nil
 		}
@@ -536,4 +535,13 @@ func (s *Store) Remove(ctx context.Context, k Key, v Record) error {
 		v = current
 	}
 	return fmt.Errorf("checkpoint delete conflicted")
+}
+
+// deleteCheckpoint performs one UID- and resourceVersion-fenced point delete.
+func (s *Store) deleteCheckpoint(ctx context.Context, k Key, uid types.UID, rv string) error {
+	err := s.api(ctx, "delete", func(c context.Context) error {
+		return s.resource(k).Delete(c, k.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+	})
+	s.invalidate(k)
+	return err
 }

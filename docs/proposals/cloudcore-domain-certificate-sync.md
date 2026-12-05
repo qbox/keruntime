@@ -351,8 +351,9 @@ modules:
 
 On-demand mode skips both checkpoint informer caches and rejects collection
 requests for ObjectSync and ClusterObjectSync across the CloudCore process.
-CloudHub must be enabled. Leave `objectSyncOnDemand` unset to retain the
-existing behavior.
+CloudHub must be enabled. Leaving `objectSyncOnDemand` unset keeps the
+legacy checkpoint and SyncController behavior. The connection-owned message
+pools described above apply in both modes.
 
 The owning session performs lookups off the shared dispatcher. Each replica
 shares a 50 operations/s budget, a burst of 10, at most eight concurrent API
@@ -383,11 +384,18 @@ delete cleanup. When the delete queue is full, tracked deletes are deferred
 with jitter without delaying other wire sends. Cleanup backpressure stops
 delaying a delete after the message is 30 seconds old. The UID-fenced delete
 then goes to the edge even if no cleanup slot is free. If the queue is still
-full at wire ACK, CloudHub logs the abandoned cleanup and the checkpoint
-may remain. The worker makes at most three attempts within ten seconds
-after dequeuing an ACK. Queue saturation, permanent failures and exhausted
-attempts are counted. ACKs that are abandoned are also logged, but the
-messages are not resent. Preparation has an independent error budget,
+full at wire ACK, or if the session worker exhausts the delete retry budget,
+the replica attempts to queue a deferred point delete. The replica queue
+holds up to 256 waiting deletes plus one active delete, with up to two
+attempts per entry within one minute of enqueue. It uses at most five
+attempts per second within the same replica API budget. Deferred cleanup
+only uses the original checkpoint UID and resourceVersion from before the
+wire send. A conflict stops it without touching a changed checkpoint.
+Permanent errors, saturation, or expired work can still leave a checkpoint.
+The session worker makes at most three attempts within ten seconds after
+dequeuing an ACK. A missed update ACK does not prove the source was deleted
+and never triggers cleanup. Its checkpoint may remain behind and cause a
+later replay. Already acknowledged messages are not resent by these workers. Preparation has an independent error budget,
 a jittered 24–36 second retry window and jitter between retries. Local
 admission pressure defers a message without consuming its HTTP error budget.
 Missing metadata or permanent or exhausted preparation may still allow wire
@@ -410,26 +418,39 @@ Watch these CloudHub metrics for the canary:
 - `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
   sends, rejected UID-less deletes and abandoned ACK persistence. Watch
   `delete_persist_backpressure` for saturation and
-  `delete_persist_backpressure_expired` for acknowledged deletions whose
-  cleanup could not be queued. These are degraded or failed operations, not
-  evidence of reconciliation.
+  `delete_persist_backpressure_expired` for acknowledged deletions that
+  exceeded the session queue's wait. Check `deferred_delete_queue_full`,
+  `deferred_delete_deadline`, `deferred_delete_failed` and
+  `deferred_delete_conflict` for unresolved cleanup. Use the checkpoint key
+  and UID in the warning to investigate.
+- `KeRuntime_CloudHub_objectsync_deferred_delete_backlog` counts waiting and
+  active deferred cleanup on the replica, not orphan records stored in etcd.
 
-On-demand mode has **no offline reconciliation**. Session replacement can
-lose pending ACKs. Neither waiting nor restarting in this mode recovers
-abandoned ACKs or guarantees delivery of an offline Pod deletion.
-Do not expand production traffic before testing offline deletion,
-cross-replica recovery and concurrent reconnect load.
+On-demand mode has **no durable replay or offline reconciliation**. The
+replacement session starts with an empty pool. Reliable messages still
+waiting for a wire ACK on the old connection are not transferred, and
+messages dispatched while no local session owns the node are dropped.
+The connect-triggered ConfigMap and Secret snapshots may refresh current
+objects but do not replay all missed changes or deletions. This mode does
+not guarantee delivery of an offline Pod delete or persistence of every
+wire ACK across disconnects. Deferred cleanup can survive replacement of
+the originating session once it has been accepted by the replica queue, but
+it cannot survive a CloudCore restart. Do not expand production traffic
+before testing offline deletion, cross-replica recovery and concurrent
+reconnect with representative workload churn.
 
 To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
 together and restart CloudCore. Keep `objectSyncNamespace` only if returning
 to the single-namespace informer mode. The informer and SyncController
 resume collection reads and the associated cold-start cost. Check for
 missed deletes using the legacy inventory and actual edge state. Legacy
-reconciliation does not use the on-demand hashed checkpoints. After all on-demand replicas are
-stopped, inventory the canary's `od-` records from a legacy or administrative
-client. Check their identity and the corresponding edge state before deleting
-only confirmed stale records, and use UID/version preconditions. Do not drop
-all hashed checkpoints during a partial rollback.
+reconciliation does not clean up hashed checkpoints. There is no periodic
+`od-` sweep in either mode. Use the warning's checkpoint key to investigate
+individual failed deletes. If an inventory is needed, stop all on-demand
+replicas first and use a legacy or administrative client. Verify source
+identity and edge state before deleting only confirmed stale records with
+UID/version preconditions. Never use checkpoint age as proof that the source
+was deleted, and do not bulk-remove `od-` records during a partial rollback.
 
 ## CI gates
 

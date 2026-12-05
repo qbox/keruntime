@@ -220,7 +220,7 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 			select {
 			case ns.checkpointDeletes <- ack:
 			default:
-				ns.reportCheckpointFailure(&ack, "delete_persist_backpressure_expired", context.DeadlineExceeded)
+				ns.deferCheckpointDelete(&ack, "delete_persist_backpressure_expired", errors.New("delete persistence queue full"))
 			}
 			return nil
 		}
@@ -260,6 +260,14 @@ func (ns *NodeSession) sendUntracked(copyMsg, msg *beehivemodel.Message, key, re
 	monitor.ObjectSyncDeliveryEvents.WithLabelValues(reason).Inc()
 	klog.Warningf("sending reliable message %s to node %s without checkpoint (%s): %v", msg.GetID(), ns.nodeID, reason, err)
 	return ns.writeWithAck(copyMsg, nil, 5)
+}
+
+func (ns *NodeSession) deferCheckpointDelete(p *onDemandAck, reason string, err error) {
+	if ns.checkpointStore.DeferAcknowledgedDelete(p.key, p.record) {
+		monitor.ObjectSyncDeliveryEvents.WithLabelValues(reason).Inc()
+		return
+	}
+	ns.reportCheckpointFailure(p, reason, err)
 }
 
 func (ns *NodeSession) reportCheckpointFailure(p *onDemandAck, reason string, err error) {
@@ -311,6 +319,10 @@ func (ns *NodeSession) persistCheckpoint(p onDemandAck) {
 		timer.Stop()
 	}
 	if ns.ctx.Err() == nil {
-		ns.reportCheckpointFailure(&p, "ack_persist_exhausted", err)
+		if p.deleted {
+			ns.deferCheckpointDelete(&p, "ack_persist_exhausted", err)
+		} else {
+			ns.reportCheckpointFailure(&p, "ack_persist_exhausted", err)
+		}
 	}
 }

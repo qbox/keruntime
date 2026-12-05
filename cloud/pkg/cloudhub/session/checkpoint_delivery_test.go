@@ -29,7 +29,9 @@ func newCheckpointSession(t *testing.T, objects ...runtime.Object) (*NodeSession
 	c := mockconn.NewMockConnection(gomock.NewController(t))
 	ns := NewNodeSession("edge-1", "project", "cloud", c, time.Minute, common.InitNodeMessagePool("edge-1"), nil)
 	d := fake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
-	ns.WithCheckpointStore(checkpoint.New(context.Background(), d))
+	root, cancel := context.WithCancel(context.Background())
+	ns.WithCheckpointStore(checkpoint.New(root, d))
+	t.Cleanup(cancel)
 	t.Cleanup(ns.cancelFunc)
 	t.Cleanup(ns.nodeMessagePool.ShutDown)
 	return ns, c, d
@@ -189,7 +191,7 @@ func trackedDeleteRecord() *unstructured.Unstructured {
 	}}
 }
 
-func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
+func TestTrackedDeleteDefersYoungDeleteWhenCleanupQueueIsFull(t *testing.T) {
 	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
 	for i := 0; i < checkpointDeleteCapacity; i++ {
 		ns.checkpointDeletes <- onDemandAck{}
@@ -221,6 +223,11 @@ func TestTrackedDeleteReservesPersistenceCapacityBeforeWireSend(t *testing.T) {
 
 func TestTrackedDeleteWithFullCleanupQueueSendsOnceBudgetExpires(t *testing.T) {
 	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
+	cleanup := make(chan struct{}, 1)
+	d.PrependReactor("delete", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		cleanup <- struct{}{}
+		return true, nil, nil
+	})
 	for i := 0; i < checkpointDeleteCapacity; i++ {
 		ns.checkpointDeletes <- onDemandAck{}
 	}
@@ -237,9 +244,40 @@ func TestTrackedDeleteWithFullCleanupQueueSendsOnceBudgetExpires(t *testing.T) {
 	if len(ns.checkpointDeletes) != checkpointDeleteCapacity {
 		t.Fatal("saturated cleanup queue unexpectedly changed")
 	}
+	ns.cancelFunc()
+	select {
+	case <-cleanup:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replica did not attempt deferred checkpoint cleanup")
+	}
 	actions := d.Actions()
-	if len(actions) != 1 || actions[0].GetVerb() != "get" {
-		t.Fatalf("expected only the initial checkpoint lookup, got %v", actions)
+	if len(actions) != 2 || actions[0].GetVerb() != "get" || actions[1].GetVerb() != "delete" {
+		t.Fatalf("expected one prepare lookup and one deferred delete, got %v", actions)
+	}
+}
+
+func TestExhaustedDeletePersistenceFallsBackToReplica(t *testing.T) {
+	ns, c, d := newCheckpointSession(t, trackedDeleteRecord())
+	msg := onDemandMessage(beehivemodel.DeleteOperation, "", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, c, msg)
+	consumeOne(t, ns)
+
+	recovered := make(chan struct{}, 1)
+	attempts := 0
+	d.PrependReactor("delete", "objectsyncs", func(kt.Action) (bool, runtime.Object, error) {
+		attempts++
+		if attempts <= checkpointACKAttempts {
+			return true, nil, apierrors.NewTooManyRequests("retry", 0)
+		}
+		recovered <- struct{}{}
+		return true, nil, nil
+	})
+	ns.persistCheckpoint(<-ns.checkpointDeletes)
+	select {
+	case <-recovered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delete cleanup did not recover after the session's retry budget")
 	}
 }
 

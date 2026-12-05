@@ -51,8 +51,12 @@ var (
 	}, []string{"operation", "result"})
 	ObjectSyncDeliveryEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_delivery_events_total",
-		Help: "On-demand reliable messages sent without checkpoint, rejected without source identity, or ACK persistence abandoned.",
+		Help: "On-demand delivery, checkpoint persistence and deferred delete cleanup outcomes.",
 	}, []string{"result"})
+	ObjectSyncDeferredDeleteBacklog = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_deferred_delete_backlog",
+		Help: "Acknowledged checkpoint deletions queued or running in the replica-local deferred cleanup worker.",
+	})
 	ObjectSyncAPIPermissionDegraded = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_api_permission_degraded",
 		Help: "1 when the latest explicit permission result for the on-demand checkpoint operation was unauthorized or forbidden, 0 after a successful call.",
@@ -90,7 +94,7 @@ func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
 			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
-			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncOnDemand, ObjectSyncAPIPermissionDegraded,
+			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncDeferredDeleteBacklog, ObjectSyncOnDemand, ObjectSyncAPIPermissionDegraded,
 		)
 	})
 }
@@ -117,6 +121,7 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(ObjectSyncCollectionBlocked).
 			Collector(ObjectSyncPointRequests).
 			Collector(ObjectSyncDeliveryEvents).
+			Collector(ObjectSyncDeferredDeleteBacklog).
 			Collector(ObjectSyncOnDemand).
 			Collector(ObjectSyncAPIPermissionDegraded).
 			Grouping("instance", mikunode.GetNodeId()).

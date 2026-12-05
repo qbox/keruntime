@@ -1,4 +1,7 @@
 {{- $hub := .Values.cloudCore.modules.cloudHub }}
+{{- if $hub.objectSyncOnDemand }}
+{{- fail "this chart does not support objectSyncOnDemand; use a dedicated CloudCore YAML with objectSyncOnDemand: true, objectSyncNamespace set, and syncController.enable and dynamicController.enable both false" }}
+{{- end }}
 {{- range $field := list "objectSyncNamespace" "stateNamespace" }}
 {{- $ns := index $hub $field }}
 {{- if and $ns (or (not (kindIs "string" $ns)) (gt (len (toString $ns)) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" (toString $ns)))) }}
@@ -6,7 +9,7 @@
 {{- end }}
 {{- end }}
 {{- if and $hub.objectSyncNamespace .Values.cloudCore.modules.dynamicController.enable }}
-{{- fail "dynamicController.enable must be false when objectSyncNamespace is set" }}
+{{- fail "dynamicController.enable must be false when objectSyncNamespace is set; this value only scopes ObjectSync and does not enable on-demand mode" }}
 {{- end }}
 {{- $stateNamespace := default "kubeedge" $hub.stateNamespace }}
 {{- if and (not $hub.domainCertificateSyncNamespace) (or $hub.domainCertificateSyncSourceNamespaces $hub.domainCertificateSyncNodeKeyPins) }}
