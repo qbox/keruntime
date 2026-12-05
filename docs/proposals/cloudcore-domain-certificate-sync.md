@@ -426,8 +426,11 @@ Watch these CloudHub metrics for the canary:
   on 401/403 and clears after that operation succeeds. Check RBAC including
   the checkpoint `status` subresource when it remains set.
 - `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
-  sends, rejected UID-less deletes and abandoned ACK persistence. Watch
-  `delete_persist_backpressure` for saturation and
+  sends, rejected UID-less deletes and abandoned ACK persistence. Correlate
+  admission timeouts with the terminal delivery labels
+  `untracked_prepare_expired`, `untracked_prepare_exhausted` and
+  `untracked_prepare_queue_full`. Watch `delete_persist_backpressure`
+  for saturation and
   `delete_persist_backpressure_expired` for acknowledged deletions that
   exceeded the session queue's wait. `deferred_delete_queued` counts
   successful handoff to the fallback queue, not another failure, so do not
@@ -464,13 +467,22 @@ are connection counts, not counts of workload-Ready Kubernetes nodes.
 
 After reconnect, all 25 and 49 probe Pods at those tiers respectively
 confirmed create and update ACKs, and all their checkpoints were removed
-after deletion. At the 500-session tier there were 924 local GET admission
-timeouts. The sampled deferred-delete backlog and collection blocks
-remained at zero, with no deferred-delete events observed. These tests
-cover reconnect and a limited online workload batch. Saturation and
-conflict handling in the fallback queue are covered by injected-failure
-regressions, not by the lab run. Do not read this single-host result as
-evidence of offline, cross-replica, or production rollout readiness.
+after deletion. The probes ran on two sessions per tier, only one with a
+workload runtime. At the 500-session tier, the replica recorded 1,575 GET
+attempts after restart: 602 successful, 49 NotFound, and 924 local admission
+timeouts (58.7%). The denominator includes attempts stopped before HTTP
+and retries, not distinct objects or messages. The delivery counter emitted
+no `untracked_*` events in that interval, including no
+`untracked_prepare_expired`, `untracked_prepare_exhausted` or
+`untracked_prepare_queue_full`. The sampled deferred-delete backlog and
+collection blocks remained at zero, with no deferred-delete events observed.
+
+This verifies reconnect and a limited online workload batch, not the
+representative workload-churn condition above. The live run did not
+exercise deferred cleanup. Saturation and conflict handling in that queue
+are covered by injected-failure regressions only and are not validated for
+production rollout. These results do not establish offline or cross-replica
+recovery, safe fleet-wide workload density, or production rollout readiness.
 
 To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
 together and restart CloudCore. Keep `objectSyncNamespace` only if returning
