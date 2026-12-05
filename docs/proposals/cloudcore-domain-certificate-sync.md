@@ -419,8 +419,9 @@ Watch these CloudHub metrics for the canary:
 - `KeRuntime_CloudHub_objectsync_point_requests_total` separates local
   `queue_timeout` (local concurrency or token budget) and `lookup_capacity`
   (1,024 reads already outstanding) from request `timeout`, server
-  throttling and other outcomes. Check saturation and workload latency before changing rates
-  or cache size; the current limits have not been validated under mass reconnect.
+  throttling and other outcomes. Check saturation and workload latency before
+  changing rates or cache size. The reconnect canary below reached 500
+  sessions but still saw local admission timeouts.
 - `KeRuntime_CloudHub_objectsync_api_permission_degraded` is set per operation
   on 401/403 and clears after that operation succeeds. Check RBAC including
   the checkpoint `status` subresource when it remains set.
@@ -451,6 +452,25 @@ the originating session once it has been accepted by the replica queue, but
 it cannot survive a CloudCore restart. Do not expand production traffic
 before testing offline deletion, cross-replica recovery and concurrent
 reconnect with representative workload churn.
+
+#### Isolated reconnect validation
+
+The isolated run on `c0509f626` kept 3,000,000 historical ObjectSync records
+in place. At the two test tiers, all 201 and all 500 CloudHub sessions
+reconnected after cold restart in 15.26 and 15.47 seconds respectively.
+At each tier, one EdgeCore ran the workload runtime. The other 200 or 499
+processes ran EdgeHub and MetaManager on the same generator host. These
+are connection counts, not counts of workload-Ready Kubernetes nodes.
+
+After reconnect, all 25 and 49 probe Pods at those tiers respectively
+confirmed create and update ACKs, and all their checkpoints were removed
+after deletion. At the 500-session tier there were 924 local GET admission
+timeouts. The sampled deferred-delete backlog and collection blocks
+remained at zero, with no deferred-delete events observed. These tests
+cover reconnect and a limited online workload batch. Saturation and
+conflict handling in the fallback queue are covered by injected-failure
+regressions, not by the lab run. Do not read this single-host result as
+evidence of offline, cross-replica, or production rollout readiness.
 
 To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
 together and restart CloudCore. Keep `objectSyncNamespace` only if returning
