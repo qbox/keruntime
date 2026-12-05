@@ -33,10 +33,15 @@ fi
 scoped="$(render --set "$hub.objectSyncNamespace=canary" --set "$hub.stateNamespace=canary-state")"
 grep -Fq 'objectSyncNamespace: "canary"' <<<"$scoped"
 grep -Fq 'stateNamespace: "canary-state"' <<<"$scoped"
+if grep -Fq 'objectSyncOnDemand:' <<<"$scoped"; then
+  echo "namespace scoping must not enable experimental on-demand mode" >&2
+  exit 1
+fi
+expect_failure 'does not support objectSyncOnDemand' --set "$hub.objectSyncNamespace=canary" --set "$hub.objectSyncOnDemand=true"
 expect_failure 'stateNamespace must be separate' "${catalog[@]}" "${sources[@]}" --set "$hub.stateNamespace=cert-catalog"
 expect_failure 'stateNamespace must be separate' "${catalog[@]}" "${sources[@]}" --set "$hub.stateNamespace=app-certs"
 expect_failure 'requires cloudCore.modules.cloudHub.websocket' "${catalog[@]}" "${sources[@]}" --set "$hub.quic.enable=true"
-expect_failure 'dynamicController.enable must be false' --set "$hub.objectSyncNamespace=canary" --set cloudCore.modules.dynamicController.enable=true
+expect_failure 'does not enable on-demand mode' --set "$hub.objectSyncNamespace=canary" --set cloudCore.modules.dynamicController.enable=true
 for quota in 0 32; do
   render "${catalog[@]}" "${sources[@]}" --set "$hub.domainCertificateSyncMaxRoutes=$quota" >/dev/null
 done

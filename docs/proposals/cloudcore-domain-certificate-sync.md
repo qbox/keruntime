@@ -312,10 +312,10 @@ not a tenant isolation boundary or a general fix for a namespace containing
 both the large legacy inventory and the canary workloads. Leave the option
 unset to preserve the default cluster-wide behavior.
 
-Keep SyncController enabled when evaluating ordinary workload delivery. A
-canary may keep serving certificates and media with it off while missing a Pod
-deletion that occurred during a disconnect. Verify that deletion explicitly
-on reconnection before declaring the workload path healthy.
+Keep SyncController enabled when evaluating ordinary workload delivery with
+the **single-namespace informer canary**. This does not apply to the on-demand
+canary below, which is incompatible with SyncController. Serving certificates
+and media with SyncController off does not verify offline Pod deletion.
 
 For a separate CloudCore group in a shared test API server, optionally set
 `modules.cloudHub.stateNamespace` to isolate its CloudHub credential Secrets
@@ -329,6 +329,173 @@ catalog namespace. Use `keadm gettoken --namespace <state-namespace>` with
 this version of keadm. Older versions and commands without this flag only
 read from `kubeedge`. When running the external iptables manager, pass the
 same namespace with `--state-namespace`.
+
+### Experimental on-demand checkpoint canary
+
+Set the following fields in a dedicated CloudCore config file. The explicit
+`modules.cloudHub.objectSyncNamespace` confines namespaced reliable delivery
+and checkpoint point requests. The bundled Helm chart does not expose
+on-demand mode or the SyncController switch as chart values. Use a dedicated
+CloudCore YAML for this manual canary.
+
+```yaml
+modules:
+  cloudHub:
+    objectSyncOnDemand: true
+    objectSyncNamespace: canary-workloads
+  syncController:
+    enable: false
+  dynamicController:
+    enable: false
+```
+
+On-demand mode skips both checkpoint informer caches and rejects collection
+requests for ObjectSync and ClusterObjectSync across the CloudCore process.
+CloudHub must be enabled. Leaving `objectSyncOnDemand` unset keeps the
+legacy checkpoint and SyncController behavior. The connection-owned message
+pools described above apply in both modes.
+
+The owning session performs lookups off the shared dispatcher. Each replica
+shares a 50 operations/s budget, a burst of 10, at most eight concurrent API
+calls, at most 1,024 active lookup entries and a 4,096-entry short-lived
+cache. The point lookup and preparation run **before** the wire send, so
+checkpoint API latency is part of delivery latency. The local admission timeout
+and HTTP timeout are independent (two seconds each), subject to the enclosing
+operation deadline. Cache entries and in-flight reads of unrelated keys are
+not invalidated by another key's writes. A new checkpoint requires a definite
+object-level NotFound. In the normal first-send path it takes a GET, CREATE and
+UpdateStatus to prepare. The initial status uses the create response's UID
+and metadata version. An ACK can advance only the prepared UID, using a
+prepared metadata version for optimistic concurrency. On conflict it reads
+the current record and checks UID and confirmed version before retrying.
+Deletes initially use the UID and version observed before delivery. On
+conflict, a fresh GET can retry with new preconditions only if the
+checkpoint UID still matches. A missing or replaced checkpoint ends cleanup
+without deleting a replacement.
+
+On-demand checkpoints use an `od-` key with an unambiguous hash of the node
+name and source UID. They do not reuse older experimental or legacy
+checkpoints. Plan for one replay of live resources on migration. Do not
+bulk-delete either set of records as part of enabling this mode.
+
+Each session has a separate persistence worker with bounded 32-entry queues
+for update ACKs and tracked delete ACKs. A full update queue cannot discard
+delete cleanup. When the delete queue is full, tracked deletes are deferred
+with jitter without delaying other wire sends. Cleanup backpressure stops
+delaying a delete after the message is 30 seconds old. The UID-fenced delete
+then goes to the edge even if no cleanup slot is free. If the queue is still
+full at wire ACK, or if the session worker exhausts the delete retry budget,
+the replica attempts to queue a deferred point delete. The replica queue
+holds up to 128 waiting deletes plus one active delete, with up to two
+DELETE attempts and one point GET per entry within four minutes of enqueue.
+GET and DELETE share a five-requests-per-second cap within the overall
+checkpoint API budget. Charging all three operations for every entry in a
+full queue takes about 78 seconds at that rate, leaving headroom for API
+latency and shared-budget contention. A sustained outage can still cause
+work to expire. Deferred cleanup starts with the checkpoint UID and
+resourceVersion observed before the wire send. On a conflict it can refresh
+the resourceVersion once, only if the UID is unchanged and the checkpoint
+does not confirm a source version after the delete. If the delete has no
+numeric source version, the confirmed version must be unchanged. Otherwise
+it preserves the checkpoint. A conflict, permanent error, saturation, or
+expired work can still leave a checkpoint.
+The session worker makes at most three attempts within ten seconds after
+dequeuing an ACK. A missed update ACK does not prove the source was deleted
+and never triggers cleanup. Its checkpoint may remain behind and cause a
+later replay. These workers do not resend already acknowledged messages.
+Preparation has an independent error budget,
+a jittered 24–36 second retry window and jitter between retries. Local
+admission pressure defers a message without consuming its HTTP error budget.
+Missing metadata or permanent or exhausted preparation may still allow wire
+delivery and ACK without a checkpoint. A delete without a source UID is
+rejected. Orphan Pod deletes generated from edge status carry the reported
+old Pod UID, not the UID of a same-named replacement.
+
+Watch these CloudHub metrics for the canary:
+
+- `KeRuntime_CloudHub_objectsync_on_demand` is `1` when enabled.
+- `KeRuntime_CloudHub_objectsync_collection_blocked_total` counts rejected
+  collection requests. Investigate any increase from startup.
+- `KeRuntime_CloudHub_objectsync_point_requests_total` separates local
+  `queue_timeout` (local concurrency or token budget) and `lookup_capacity`
+  (1,024 reads already outstanding) from request `timeout`, server
+  throttling and other outcomes. Check saturation and workload latency before
+  changing rates or cache size. The reconnect canary below reached 500
+  sessions but still saw local admission timeouts.
+- `KeRuntime_CloudHub_objectsync_api_permission_degraded` is set per operation
+  on 401/403 and clears after that operation succeeds. Check RBAC including
+  the checkpoint `status` subresource when it remains set.
+- `KeRuntime_CloudHub_objectsync_delivery_events_total` counts untracked
+  sends, rejected UID-less deletes and abandoned ACK persistence. Correlate
+  admission timeouts with the terminal delivery labels
+  `untracked_prepare_expired`, `untracked_prepare_exhausted` and
+  `untracked_prepare_queue_full`. Watch `delete_persist_backpressure`
+  for saturation and
+  `delete_persist_backpressure_expired` for acknowledged deletions that
+  exceeded the session queue's wait. `deferred_delete_queued` counts
+  successful handoff to the fallback queue, not another failure, so do not
+  add it to the session counters. Check `deferred_delete_queue_full`,
+  `deferred_delete_deadline`, `deferred_delete_failed`,
+  `deferred_delete_conflict` and `deferred_delete_dropped` for unresolved
+  cleanup. `deferred_delete_dropped` counts queued or interrupted work
+  discarded on shutdown. Use the checkpoint key and UID in warnings to
+  investigate individual records.
+- `KeRuntime_CloudHub_objectsync_deferred_delete_backlog` counts waiting and
+  active deferred cleanup on the replica, not orphan records stored in etcd.
+
+On-demand mode has **no durable replay or offline reconciliation**. The
+replacement session starts with an empty pool. Reliable messages still
+waiting for a wire ACK on the old connection are not transferred, and
+messages dispatched while no local session owns the node are dropped.
+The connect-triggered ConfigMap and Secret snapshots may refresh current
+objects but do not replay all missed changes or deletions. This mode does
+not guarantee delivery of an offline Pod delete or persistence of every
+wire ACK across disconnects. Deferred cleanup can survive replacement of
+the originating session once it has been accepted by the replica queue, but
+it cannot survive a CloudCore restart. Do not expand production traffic
+before testing offline deletion, cross-replica recovery and concurrent
+reconnect with representative workload churn.
+
+#### Isolated reconnect validation
+
+The isolated run on `c0509f626` kept 3,000,000 historical ObjectSync records
+in place. At the two test tiers, all 201 and all 500 CloudHub sessions
+reconnected after cold restart in 15.26 and 15.47 seconds respectively.
+At each tier, one EdgeCore ran the workload runtime. The other 200 or 499
+processes ran EdgeHub and MetaManager on the same generator host. These
+are connection counts, not counts of workload-Ready Kubernetes nodes.
+
+After reconnect, all 25 and 49 probe Pods at those tiers respectively
+confirmed create and update ACKs, and all their checkpoints were removed
+after deletion. The probes ran on two sessions per tier, only one with a
+workload runtime. At the 500-session tier, the replica recorded 1,575 GET
+attempts after restart: 602 successful, 49 NotFound, and 924 local admission
+timeouts (58.7%). The denominator includes attempts stopped before HTTP
+and retries, not distinct objects or messages. The delivery counter emitted
+no `untracked_*` events in that interval, including no
+`untracked_prepare_expired`, `untracked_prepare_exhausted` or
+`untracked_prepare_queue_full`. The sampled deferred-delete backlog and
+collection blocks remained at zero, with no deferred-delete events observed.
+
+This verifies reconnect and a limited online workload batch, not the
+representative workload-churn condition above. The live run did not
+exercise deferred cleanup. Saturation and conflict handling in that queue
+are covered by injected-failure regressions only and are not validated for
+production rollout. These results do not establish offline or cross-replica
+recovery, safe fleet-wide workload density, or production rollout readiness.
+
+To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
+together and restart CloudCore. Keep `objectSyncNamespace` only if returning
+to the single-namespace informer mode. The informer and SyncController
+resume collection reads and the associated cold-start cost. Check for
+missed deletes using the legacy inventory and actual edge state. Legacy
+reconciliation does not clean up hashed checkpoints. There is no periodic
+`od-` sweep in either mode. Use the warning's checkpoint key to investigate
+individual failed deletes. If an inventory is needed, stop all on-demand
+replicas first and use a legacy or administrative client. Verify source
+identity and edge state before deleting only confirmed stale records with
+UID/version preconditions. Never use checkpoint age as proof that the source
+was deleted, and do not bulk-remove `od-` records during a partial rollback.
 
 ## CI gates
 

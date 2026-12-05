@@ -39,6 +39,7 @@ import (
 	metaManagerConfig "github.com/kubeedge/kubeedge/edge/pkg/metamanager/config"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/edgecore/v1alpha2"
+	metaconfig "github.com/kubeedge/kubeedge/pkg/apis/componentconfig/meta/v1alpha1"
 )
 
 const (
@@ -59,8 +60,14 @@ const (
 var errFailedDBOperation = errors.New(FailedDBOperation)
 
 func init() {
-	cfg := v1alpha2.NewDefaultEdgeCoreConfig()
-	metaManagerConfig.InitConfigure(cfg.Modules.MetaManager)
+	// MetaManager tests do not need a host EdgeCore node identity.
+	metaManagerConfig.InitConfigure(&v1alpha2.MetaManager{
+		Enable:             true,
+		ContextSendGroup:   metaconfig.GroupNameHub,
+		ContextSendModule:  metaconfig.ModuleNameEdgeHub,
+		RemoteQueryTimeout: constants.DefaultRemoteQueryTimeout,
+		MetaServer:         &v1alpha2.MetaServer{},
+	})
 
 	beehiveContext.InitContext([]string{common.MsgCtxTypeChannel})
 	add := &common.ModuleInfo{

@@ -57,6 +57,7 @@ import (
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1/validation"
 	edgeinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions"
+	syncinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions/reliablesyncs/v1alpha1"
 	"github.com/kubeedge/kubeedge/pkg/features"
 	"github.com/kubeedge/kubeedge/pkg/util"
 	"github.com/kubeedge/kubeedge/pkg/util/flag"
@@ -98,7 +99,8 @@ kubernetes controller which manages devices so that the device metadata/status d
 
 			// To help debugging, immediately log version
 			klog.Infof("Version: %+v", version.Get())
-			client.InitKubeEdgeClient(config.KubeAPIConfig, config.Modules.CloudHub.ObjectSyncNamespace)
+			hub := config.Modules.CloudHub
+			client.InitKubeEdgeClientWithCheckpointPolicy(config.KubeAPIConfig, hub.ObjectSyncNamespace, hub.ObjectSyncOnDemand)
 
 			// Negotiate TunnelPort for multi cloudcore instances
 			waitTime := rand.Int31n(10)
@@ -118,7 +120,7 @@ kubernetes controller which manages devices so that the device metadata/status d
 
 			crdFactory := gis.GetKubeEdgeInformerFactory()
 			objectSyncFactory := crdFactory
-			if namespace := config.Modules.CloudHub.ObjectSyncNamespace; namespace != "" {
+			if namespace := config.Modules.CloudHub.ObjectSyncNamespace; namespace != "" && !config.Modules.CloudHub.ObjectSyncOnDemand {
 				objectSyncFactory = edgeinformers.NewSharedInformerFactoryWithOptions(client.GetCRDClient(), 0, edgeinformers.WithNamespace(namespace))
 			}
 			registerModules(config, objectSyncFactory)
@@ -169,12 +171,17 @@ func registerModules(c *v1alpha1.CloudCoreConfig, objectSyncFactory edgeinformer
 	if edge := c.Modules.EdgeController; edge.Enable {
 		nodeConnections = nodeconnection.NewQueue(int(edge.Buffer.ReportNode))
 	}
-	objectSyncInformer := objectSyncFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
+	var objectSyncInformer syncinformers.ObjectSyncInformer
+	if !c.Modules.CloudHub.ObjectSyncOnDemand {
+		objectSyncInformer = objectSyncFactory.Reliablesyncs().V1alpha1().ObjectSyncs()
+	}
 	cloudhub.Register(c.Modules, nodeConnections, objectSyncInformer)
 	edgecontroller.Register(c.Modules.EdgeController, nodeConnections)
 	devicecontroller.Register(c.Modules.DeviceController)
 	nodeupgradejobcontroller.Register(c.Modules.NodeUpgradeJobController)
-	synccontroller.Register(c.Modules.SyncController, objectSyncInformer)
+	if !c.Modules.CloudHub.ObjectSyncOnDemand {
+		synccontroller.Register(c.Modules.SyncController, objectSyncInformer)
+	}
 	cloudstream.Register(c.Modules.CloudStream, c.CommonConfig)
 	router.Register(c.Modules.Router)
 	dynamiccontroller.Register(c.Modules.DynamicController)

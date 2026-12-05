@@ -42,7 +42,9 @@ cloudCore:
       dnsNames:
         - ""
       nodeLimit: "1000"
-      # Empty keeps cluster-wide ObjectSync. Does not affect ClusterObjectSync.
+      # Scope the legacy ObjectSync informer. Empty keeps it cluster-wide.
+      # Does not affect ClusterObjectSync or enable on-demand mode.
+      # Use dedicated CloudCore YAML for the experimental on-demand canary.
       objectSyncNamespace: ""
       # Existing CloudCore-exclusive namespace for startup state and credentials, including CA keys.
       # Empty uses kubeedge.
