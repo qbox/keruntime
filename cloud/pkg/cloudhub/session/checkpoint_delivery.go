@@ -272,6 +272,11 @@ func (ns *NodeSession) deferCheckpointDelete(p *onDemandAck, reason string, err 
 
 func (ns *NodeSession) reportCheckpointFailure(p *onDemandAck, reason string, err error) {
 	monitor.ObjectSyncDeliveryEvents.WithLabelValues(reason).Inc()
+	if p.attempts == 0 {
+		klog.Warningf("could not queue edge ACK persistence for node %s, checkpoint %s/%s (%s): %v",
+			ns.nodeID, p.key.Namespace, p.key.Name, reason, err)
+		return
+	}
 	klog.Warningf("could not persist edge ACK for node %s, checkpoint %s/%s after %d attempts (%s): %v",
 		ns.nodeID, p.key.Namespace, p.key.Name, p.attempts, reason, err)
 }

@@ -386,10 +386,13 @@ delaying a delete after the message is 30 seconds old. The UID-fenced delete
 then goes to the edge even if no cleanup slot is free. If the queue is still
 full at wire ACK, or if the session worker exhausts the delete retry budget,
 the replica attempts to queue a deferred point delete. The replica queue
-holds up to 256 waiting deletes plus one active delete, with up to two
-DELETE attempts and one point GET per entry within two minutes of enqueue.
+holds up to 128 waiting deletes plus one active delete, with up to two
+DELETE attempts and one point GET per entry within four minutes of enqueue.
 GET and DELETE share a five-requests-per-second cap within the overall
-checkpoint API budget. Deferred cleanup starts with the checkpoint UID and
+checkpoint API budget. Charging all three operations for every entry in a
+full queue takes about 78 seconds at that rate, leaving headroom for API
+latency and shared-budget contention. A sustained outage can still cause
+work to expire. Deferred cleanup starts with the checkpoint UID and
 resourceVersion observed before the wire send. On a conflict it can refresh
 the resourceVersion once, only if the UID is unchanged and the checkpoint
 does not confirm a source version after the delete. If the delete has no

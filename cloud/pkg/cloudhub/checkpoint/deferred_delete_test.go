@@ -154,3 +154,14 @@ func TestDeferredDeleteQueueIsBounded(t *testing.T) {
 		t.Fatal("full cleanup queue accepted more work")
 	}
 }
+
+func TestDeferredDeleteBurstHasAPILatencyHeadroom(t *testing.T) {
+	// Include the in-flight job and charge a point GET as well as both
+	// DELETEs for every job. Allow at least half the deadline for real API
+	// latency, shared-budget contention and scheduling.
+	requests := (deferredDeleteCapacity + 1) * (deferredDeleteAttempts + 1)
+	tokenTime := time.Duration(requests) * time.Second / deferredDeleteRate
+	if tokenTime > deferredDeleteMaxAge/2 {
+		t.Fatalf("full conflicted queue needs %s of tokens alone, deadline %s", tokenTime, deferredDeleteMaxAge)
+	}
+}

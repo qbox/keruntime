@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	deferredDeleteCapacity = 256
-	deferredDeleteMaxAge   = 2 * time.Minute
+	// At worst each job needs DELETE, GET, DELETE. Keep a full burst's
+	// nominal token wait well below its age limit to leave API headroom.
+	deferredDeleteCapacity = 128
+	deferredDeleteMaxAge   = 4 * time.Minute
 	deferredDeleteRate     = 5
 	deferredDeleteAttempts = 2
 )
