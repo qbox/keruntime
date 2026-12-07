@@ -338,6 +338,13 @@ and checkpoint point requests. The bundled Helm chart does not expose
 on-demand mode or the SyncController switch as chart values. Use a dedicated
 CloudCore YAML for this manual canary.
 
+Before enabling on-demand mode, upgrade or disable every SyncController
+that can see the same checkpoint resources. A binary without the hashed
+checkpoint guard parses the dot-free `od-` keys as legacy keys with an empty
+node name. It can delete those ObjectSync and ClusterObjectSync records
+during garbage collection. Namespacing ObjectSync alone does not isolate
+the cluster-scoped checkpoints.
+
 ```yaml
 modules:
   cloudHub:
@@ -484,18 +491,23 @@ are covered by injected-failure regressions only and are not validated for
 production rollout. These results do not establish offline or cross-replica
 recovery, safe fleet-wide workload density, or production rollout readiness.
 
-To roll back, set `objectSyncOnDemand: false` and `syncController.enable: true`
-together and restart CloudCore. Keep `objectSyncNamespace` only if returning
-to the single-namespace informer mode. The informer and SyncController
-resume collection reads and the associated cold-start cost. Check for
-missed deletes using the legacy inventory and actual edge state. Legacy
-reconciliation does not clean up hashed checkpoints. There is no periodic
-`od-` sweep in either mode. Use the warning's checkpoint key to investigate
-individual failed deletes. If an inventory is needed, stop all on-demand
-replicas first and use a legacy or administrative client. Verify source
-identity and edge state before deleting only confirmed stale records with
-UID/version preconditions. Never use checkpoint age as proof that the source
-was deleted, and do not bulk-remove `od-` records during a partial rollback.
+To roll back, keep a binary with the hashed checkpoint guard, set
+`objectSyncOnDemand: false` and `syncController.enable: true` together, and
+restart CloudCore. Do not start an older SyncController that lacks the guard
+against a cluster where it can see `od-` records. Keep `objectSyncNamespace`
+only if returning to the single-namespace informer mode. The informer and
+SyncController resume collection reads and the associated cold-start cost.
+Check for missed deletes using the legacy inventory and actual edge state.
+
+The guarded SyncController skips hashed checkpoints in both its periodic
+reconciliation and startup or node-deletion cleanup. Neither mode sweeps
+`od-` records. Use the warning's checkpoint key to investigate individual
+failed deletes. For inventory, use paginated, read-only requests from an
+administrative Kubernetes client. A read-only client does not start a
+SyncController or change checkpoints. Before deleting a record, verify source
+identity and edge state and use UID/version preconditions. Never use checkpoint
+age as proof that the source was deleted, and do not bulk-remove `od-`
+records during a partial rollback.
 
 ## CI gates
 
