@@ -42,3 +42,44 @@ func TestObjectSyncNamespaceTransport(t *testing.T) {
 		t.Fatalf("server received %d requests, want 5", seen)
 	}
 }
+
+func TestOnDemandTransportBlocksBothCheckpointCollections(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&n, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := srv.Client()
+	c.Transport = objectSyncPointTransport(c.Transport)
+	for _, tc := range []struct {
+		method string
+		path   string
+		ok     bool
+	}{
+		{"GET", "objectsyncs", false},
+		{"GET", "clusterobjectsyncs?watch=true", false},
+		{"GET", "namespaces/default/objectsyncs?watch=true", false},
+		{"DELETE", "namespaces/default/objectsyncs", false},
+		{"GET", "namespaces/default/objectsyncs/n.uid", true},
+		{"GET", "clusterobjectsyncs/n.uid", true},
+		{"POST", "namespaces/default/objectsyncs", true},
+		{"PUT", "namespaces/default/objectsyncs/n.uid/status", true},
+		{"DELETE", "clusterobjectsyncs/n.uid", true},
+	} {
+		req, err := http.NewRequest(tc.method, srv.URL+objectSyncAPIBase+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.Do(req)
+		if (err == nil) != tc.ok {
+			t.Fatalf("%s %s: got %v, want allowed=%v", tc.method, tc.path, err, tc.ok)
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}
+	if seen := atomic.LoadInt32(&n); seen != 5 {
+		t.Fatalf("server received %d requests, want 5", seen)
+	}
+}

@@ -547,10 +547,11 @@ func TestProcessDispatchesPatch(t *testing.T) {
 }
 
 func init() {
+	// MetaManager tests do not need a host EdgeCore node identity.
 	metaManagerConfig.InitConfigure(&v1alpha2.MetaManager{
 		Enable:             true,
-		ContextSendGroup:   metaconfig.GroupName(modules.HubGroup),
-		ContextSendModule:  metaconfig.ModuleName(modules.EdgeHubModuleName),
+		ContextSendGroup:   metaconfig.GroupNameHub,
+		ContextSendModule:  metaconfig.ModuleNameEdgeHub,
 		RemoteQueryTimeout: 1,
 		MetaServer:         &v1alpha2.MetaServer{},
 	})

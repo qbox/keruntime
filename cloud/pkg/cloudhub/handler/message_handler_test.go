@@ -325,6 +325,8 @@ func TestReplacementAtNodeLimitKeepsNewSession(t *testing.T) {
 			client, startNewReader, newReadDone := dialTestWS(t, mh, testNode)
 			expectEvent(t, events, model.OpConnect)
 			startNewReader()
+			// A new session must not inherit a queue the old transport can shut
+			// down. In on-demand mode this also means no replay of that pool.
 			current, exists := mh.SessionManager.GetSession(testNode)
 			if !exists || current == old || current.GetNodeMessagePool() == old.GetNodeMessagePool() {
 				t.Fatal("replacement did not register with an independent message pool")

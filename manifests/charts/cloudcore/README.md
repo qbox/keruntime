@@ -28,7 +28,7 @@ helm upgrade --install cloudcore ./cloudcore --namespace kubeedge --create-names
 - `cloudCore.affinity`, `cloudCore.nodeSelector`, `cloudCore.tolerations`, defines the node scheduling policies.
 - `cloudCore.resources`, defines the resources limits and requests.
 - `cloudCore.modules.cloudHub.nodeLimit`, defines the edge nodes limits.
-- `cloudCore.modules.cloudHub.objectSyncNamespace`, optionally restrict namespaced ObjectSync to one workload namespace. Requires DynamicController disabled.
+- `cloudCore.modules.cloudHub.objectSyncNamespace`, optionally restrict the legacy ObjectSync informer to one workload namespace. Requires DynamicController disabled and does not enable on-demand mode. The experimental canary requires [dedicated CloudCore YAML](../../../docs/proposals/cloudcore-domain-certificate-sync.md#experimental-on-demand-checkpoint-canary). The chart rejects `objectSyncOnDemand: true`.
 - `cloudCore.modules.cloudHub.stateNamespace`, the dedicated CloudHub state namespace (default `kubeedge`). Keep it separate from the certificate catalog and sources. For a custom namespace, use `keadm gettoken --namespace`.
 - `cloudCore.modules.cloudHub.domainCertificateSyncNamespace`, an existing catalog namespace. Leave empty (default) to disable native domain certificate sync.
 - `cloudCore.modules.cloudHub.domainCertificateSyncSourceNamespaces`, explicit allowlist of source Secret namespaces, required when enabled.

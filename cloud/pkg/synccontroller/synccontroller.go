@@ -16,6 +16,7 @@ import (
 
 	"github.com/kubeedge/beehive/pkg/core"
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	keclient "github.com/kubeedge/kubeedge/cloud/pkg/common/client"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/informers"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
@@ -131,6 +132,9 @@ func (sctl *SyncController) reconcileObjectSyncs() {
 	}
 
 	for _, sync := range allObjectSyncs {
+		if checkpoint.IsOnDemandName(sync.Name) {
+			continue
+		}
 		sctl.reconcileObjectSync(sync)
 	}
 }
@@ -145,6 +149,9 @@ func (sctl *SyncController) reconcileClusterObjectSyncs() {
 	}
 
 	for _, sync := range allClusterObjectSyncs {
+		if checkpoint.IsOnDemandName(sync.Name) {
+			continue
+		}
 		sctl.reconcileClusterObjectSync(sync)
 	}
 }
@@ -155,6 +162,9 @@ func (sctl *SyncController) deleteObjectSyncs() {
 		klog.Errorf("Failed to list all the ObjectSyncs: %v", err)
 	}
 	for _, sync := range syncs {
+		if checkpoint.IsOnDemandName(sync.Name) {
+			continue
+		}
 		nodeName := getNodeName(sync.Name)
 		isGarbage, err := sctl.checkObjectSync(sync)
 		if err != nil {
@@ -177,6 +187,9 @@ func (sctl *SyncController) deleteClusterObjectSyncs() {
 		klog.Errorf("Failed to list all the clusterObjectSync: %v", err)
 	}
 	for _, sync := range syncs {
+		if checkpoint.IsOnDemandName(sync.Name) {
+			continue
+		}
 		nodeName := getNodeName(sync.Name)
 		isGarbage, err := sctl.checkClusterObjectSync(sync)
 		if err != nil {

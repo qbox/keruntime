@@ -23,6 +23,7 @@ import (
 	"golang.org/x/time/rate"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
@@ -64,6 +65,7 @@ func NewMessageHandler(
 		certificateRevokeRate: certificateRevokeRate,
 		certificateAccess:     certificateAccess,
 		enqueueNodeConnection: enqueueNodeConnection,
+		pointLookup:           dispatcher.CheckpointStore(),
 	}
 
 	// init handler that process upstream message
@@ -83,6 +85,7 @@ type messageHandler struct {
 
 	// reliableClient
 	reliableClient                                                reliableclient.Interface
+	pointLookup                                                   *checkpoint.Store
 	certificateSync                                               *certsync.Controller
 	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
 	certificateAccess                                             func(conn.ConnectionState, string) session.CertificateAccess
@@ -172,6 +175,7 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	keepaliveInterval := time.Duration(mh.KeepaliveInterval) * time.Second
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
+	nodeSession.WithCheckpointStore(mh.pointLookup)
 	if mh.certificateSync != nil {
 		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate, mh.certificateRevokeRate)
 		nodeSession.SetCertificateAccess(access)

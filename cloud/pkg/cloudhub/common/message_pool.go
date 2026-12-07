@@ -18,6 +18,7 @@ package common
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"k8s.io/client-go/tools/cache"
@@ -31,7 +32,8 @@ import (
 // and one that does not. For each type of message, we use the `queue` to
 // mark the order of sending, and use the `store` to store specific messages
 type NodeMessagePool struct {
-	InitTime int64
+	InitTime      int64
+	ackMessagesMu sync.Mutex
 	// AckMessageStore store message that will send to edge node
 	// and require acknowledgement from edge node.
 	AckMessageStore cache.Store
@@ -54,6 +56,20 @@ func InitNodeMessagePool(nodeID string) *NodeMessagePool {
 		AckMessageQueue:   workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), nodeID),
 		NoAckMessageStore: cache.NewStore(NoAckMessageKeyFunc),
 		NoAckMessageQueue: workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), nodeID),
+	}
+}
+
+// LockAckMessages serializes store replacement with removal after a delete ACK.
+func (nsp *NodeMessagePool) LockAckMessages() func() {
+	nsp.ackMessagesMu.Lock()
+	return nsp.ackMessagesMu.Unlock
+}
+
+func (nsp *NodeMessagePool) DropAckMessageIfCurrent(key string, msg *beehivemodel.Message) {
+	unlock := nsp.LockAckMessages()
+	defer unlock()
+	if current, err := nsp.GetAckMessage(key); err == nil && current.GetID() == msg.GetID() {
+		_ = nsp.AckMessageStore.Delete(current)
 	}
 }
 
