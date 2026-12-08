@@ -18,6 +18,7 @@ package utils
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/onsi/gomega"
@@ -28,12 +29,39 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 
 	edgeclientset "github.com/kubeedge/kubeedge/pkg/client/clientset/versioned"
 )
+
+// WaitForReplacementPodRunning requires a new incarnation of a named Pod.
+func WaitForReplacementPodRunning(pods coreclient.PodInterface, previous *v1.Pod, interval, timeout time.Duration) (*v1.Pod, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var replacement *v1.Pod
+	err := wait.PollImmediateUntilWithContext(ctx, interval, func(ctx context.Context) (bool, error) {
+		pod, err := pods.Get(ctx, previous.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			// The old Pod can disappear before the StatefulSet recreates it.
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if pod.UID == previous.UID || pod.DeletionTimestamp != nil || pod.Status.Phase != v1.PodRunning {
+			return false, nil
+		}
+		replacement = pod
+		return true, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("waiting for running replacement of pod %s/%s (uid %s): %w", previous.Namespace, previous.Name, previous.UID, err)
+	}
+	return replacement, nil
+}
 
 func GetPods(c clientset.Interface, ns string, labelSelector labels.Selector, fieldSelector fields.Selector) (*v1.PodList, error) {
 	options := metav1.ListOptions{}

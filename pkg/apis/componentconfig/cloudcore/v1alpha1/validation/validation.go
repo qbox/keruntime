@@ -51,9 +51,19 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with domain certificate sync: its edge-facing Kubernetes API can bypass managed Secret delivery restrictions"))
 	}
-	if c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
+	if !c.Modules.CloudHub.ObjectSyncOnDemand && c.Modules.CloudHub.ObjectSyncNamespace != "" && c.Modules.DynamicController.Enable {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
 			"must be disabled with namespaced ObjectSync"))
+	}
+	if c.Modules.CloudHub.ObjectSyncOnDemand {
+		if c.Modules.SyncController.Enable {
+			allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "syncController", "enable"),
+				"must be disabled with on-demand ObjectSync; offline reconciliation is not available"))
+		}
+		if c.Modules.DynamicController.Enable {
+			allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "dynamicController", "enable"),
+				"must be disabled with on-demand ObjectSync"))
+		}
 	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
@@ -89,6 +99,7 @@ func validateHostPort(input string, fldPath *field.Path) field.ErrorList {
 func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	catalogPath := field.NewPath("modules", "cloudHub", "domainCertificateSyncNamespace")
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
+	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	allErrs := field.ErrorList{}
 	if c.DomainCertificateSyncNamespace == "" &&
 		(len(c.DomainCertificateSyncSourceNamespaces) != 0 || len(c.DomainCertificateSyncNodeKeyPins) != 0) {
@@ -101,7 +112,13 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 		if c.ObjectSyncNamespace != "" {
 			allErrs = append(allErrs, field.Forbidden(objectSyncPath, "requires CloudHub to be enabled"))
 		}
+		if c.ObjectSyncOnDemand {
+			allErrs = append(allErrs, field.Forbidden(onDemandPath, "requires CloudHub to be enabled"))
+		}
 		return allErrs
+	}
+	if c.ObjectSyncOnDemand && c.ObjectSyncNamespace == "" {
+		allErrs = append(allErrs, field.Required(objectSyncPath, "on-demand ObjectSync requires an explicit workload namespace"))
 	}
 	if namespace := c.ObjectSyncNamespace; namespace != "" {
 		for _, reason := range kubevalidation.IsDNS1123Label(namespace) {

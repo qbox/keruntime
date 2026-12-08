@@ -41,6 +41,30 @@ const (
 )
 
 var (
+	ObjectSyncCollectionBlocked = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_collection_blocked_total",
+		Help: "Rejected reliable checkpoint collection requests on an on-demand replica.",
+	})
+	ObjectSyncPointRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_point_requests_total",
+		Help: "Bounded on-demand checkpoint operations, including local queue budget expirations before an HTTP request.",
+	}, []string{"operation", "result"})
+	ObjectSyncDeliveryEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_delivery_events_total",
+		Help: "On-demand delivery, checkpoint persistence and deferred delete cleanup outcomes.",
+	}, []string{"result"})
+	ObjectSyncDeferredDeleteBacklog = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_deferred_delete_backlog",
+		Help: "Acknowledged checkpoint deletions queued or running in the replica-local deferred cleanup worker.",
+	})
+	ObjectSyncAPIPermissionDegraded = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_api_permission_degraded",
+		Help: "1 when the latest explicit permission result for the on-demand checkpoint operation was unauthorized or forbidden, 0 after a successful call.",
+	}, []string{"operation"})
+	ObjectSyncOnDemand = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "objectsync_on_demand",
+		Help: "1 when on-demand checkpoints are enabled; this mode has no offline reconciliation.",
+	})
 	DomainCertificateCatalogHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_catalog_healthy",
 		Help: "Domain certificate catalog health: -2 CloudHub disabled, -1 certificate sync disabled, 0 initializing/degraded, 1 reconciled without errors or quota rejects.",
@@ -70,6 +94,7 @@ func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
 			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
+			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncDeferredDeleteBacklog, ObjectSyncOnDemand, ObjectSyncAPIPermissionDegraded,
 		)
 	})
 }
@@ -93,6 +118,12 @@ func loopPrometheusPush(config config.MonitorServer) {
 			Collector(DomainCertificateCatalogHealthy).
 			Collector(DomainCertificateBlockedSessions).
 			Collector(DomainCertificateNodeBindingRejections).
+			Collector(ObjectSyncCollectionBlocked).
+			Collector(ObjectSyncPointRequests).
+			Collector(ObjectSyncDeliveryEvents).
+			Collector(ObjectSyncDeferredDeleteBacklog).
+			Collector(ObjectSyncOnDemand).
+			Collector(ObjectSyncAPIPermissionDegraded).
 			Grouping("instance", mikunode.GetNodeId()).
 			Add()
 		if err != nil {
