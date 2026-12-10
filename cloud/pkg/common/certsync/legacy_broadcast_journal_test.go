@@ -7,11 +7,22 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
+
+func TestLegacyJournalSharesManagedSecretIndex(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	secrets := informers.NewSharedInformerFactory(kube, 0).Core().V1().Secrets()
+	stream := New(testCatalogNamespace, kube, secrets, WithSourceNamespaces([]string{"stream-sources"}))
+	journal := NewLegacyBroadcastJournal("journal", "workload", kube, secrets, nil)
+	if !stream.indexed || !journal.controller.indexed {
+		t.Fatal("both controllers must use the shared managed Secret index")
+	}
+}
 
 func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	const node = "edge-a"
@@ -66,15 +77,31 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("got %d revocations: %v", n, err)
 	}
+	// Losing the cached Secret temporarily does not supersede its pending delete.
+	if err := informerStore.Delete(relabel); err != nil {
+		t.Fatal(err)
+	}
+	if got := oldPlan.Admission(node, old); got != LegacyBroadcastPending {
+		t.Fatalf("expected to retry while the informer lacks the source, got %v", got)
+	}
+	if err := informerStore.Add(relabel); err != nil {
+		t.Fatal(err)
+	}
+	if !oldPlan.StillRetired(node, old) {
+		t.Fatal("revocation did not resume at the same revision after informer recovery")
+	}
 	// Reusing a suffix must fence a deletion captured before the informer
 	// update was reconciled, including on another delivery worker.
 	reuse := a.DeepCopy()
 	reuse.ResourceVersion = "3"
 	revise(t, kube, informerStore, reuse)
-	if oldPlan.StillRetired(node, old) {
-		t.Fatal("pending revocation was not fenced by the live informer")
+	if got := oldPlan.Admission(node, old); got != LegacyBroadcastPending {
+		t.Fatalf("revocation with an unconfirmed informer change should wait, got %v", got)
 	}
 	refresh(t, c)
+	if got := oldPlan.Admission(node, old); got != LegacyBroadcastSuperseded {
+		t.Fatalf("expected the published route change to supersede the revocation, got %v", got)
+	}
 
 	if err := kube.CoreV1().Secrets(a.Namespace).Delete(ctx, a.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)

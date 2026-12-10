@@ -51,10 +51,12 @@ ConfigMap writes there to CloudCore and trusted operators. Treat catalog writes 
 rotations or revocations. A well-formed but incorrect history or binding can
 also affect revocation, especially after a restart when there is no trusted
 in-memory snapshot. The chart does not create the namespace or narrow the standard
-CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
-configured catalog namespace and only with both the reserved
-`kubeedge-certsync-routes-` prefix and a `certsync.kubeedge.io/catalog` label
-of `routes-v1` or `bindings-v1`. When the feature is disabled, those ConfigMaps follow ordinary rules.
+CloudCore role. Legacy watch, replay and query exclude internal ConfigMaps in
+either configured namespace (`domainCertificateSyncNamespace` or
+`legacyBroadcastCertificateJournalNamespace`). An internal ConfigMap has both
+the `kubeedge-certsync-routes-` name prefix and a `certsync.kubeedge.io/catalog`
+label of `routes-v1` or `bindings-v1`. The journal namespace exclusion applies
+even when the dedicated certificate stream is disabled.
 The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is

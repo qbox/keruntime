@@ -19,6 +19,16 @@ import (
 	edgeconst "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
+func legacyBroadcastSecret(name, uid string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default", UID: types.UID(uid), ResourceVersion: "1",
+			Labels: map[string]string{edgeconst.ConfigType: edgeconst.Native, edgeconst.AppName: "miku-agent", edgeconst.Domain: name + ".invalid"},
+		},
+		Data: map[string][]byte{"cert": []byte("synthetic-cert"), "key": []byte("synthetic-key")},
+	}
+}
+
 func TestLegacyBroadcastNewDomainsAndFirstJoinDoNotTouchObjectSync(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -27,16 +37,7 @@ func TestLegacyBroadcastNewDomainsAndFirstJoinDoNotTouchObjectSync(t *testing.T)
 	journal := certsync.NewLegacyBroadcastJournal("history", "default", kube, factory.Core().V1().Secrets(), nil)
 	factory.Start(ctx.Done())
 	go journal.Run(ctx)
-	secret := func(name, uid string) *corev1.Secret {
-		return &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name, Namespace: "default", UID: types.UID(uid), ResourceVersion: "1",
-				Labels: map[string]string{edgeconst.ConfigType: edgeconst.Native, edgeconst.AppName: "miku-agent", edgeconst.Domain: name + ".invalid"},
-			},
-			Data: map[string][]byte{"cert": []byte("synthetic-cert"), "key": []byte("synthetic-key")},
-		}
-	}
-	existing, newDomain := secret("existing", "source-1"), secret("fresh", "source-2")
+	existing, newDomain := legacyBroadcastSecret("existing", "source-1"), legacyBroadcastSecret("fresh", "source-2")
 	for i, obj := range []*corev1.Secret{existing, newDomain} {
 		_, err := kube.CoreV1().Secrets("default").Create(ctx, obj, metav1.CreateOptions{})
 		if err != nil {
@@ -179,5 +180,64 @@ func TestLegacyBroadcastRevocationCheckAndWireWriteAreOrdered(t *testing.T) {
 	}
 	if first, second := <-wireOrder, <-wireOrder; first != beehivemodel.DeleteOperation || second != beehivemodel.ResponseOperation {
 		t.Fatalf("expected delete then response, got %s then %s", first, second)
+	}
+}
+
+func TestLegacyBroadcastReplayContinuesPastSupersededRevocation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a, b := legacyBroadcastSecret("a", "uid-a"), legacyBroadcastSecret("b", "uid-b")
+	kube := fake.NewSimpleClientset(a, b)
+	factory := informers.NewSharedInformerFactory(kube, 0)
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", kube, factory.Core().V1().Secrets(), nil)
+	factory.Start(ctx.Done())
+	go journal.Run(ctx)
+	waitForAdmission := func(secret *corev1.Secret) {
+		t.Helper()
+		if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) {
+			return journal.Admit(secret), nil
+		}); err != nil {
+			t.Fatalf("waiting for %s at version %s: %v", secret.Name, secret.ResourceVersion, err)
+		}
+	}
+	rotate := func(secret *corev1.Secret, domain, version string) *corev1.Secret {
+		t.Helper()
+		next := secret.DeepCopy()
+		next.Labels[edgeconst.Domain], next.ResourceVersion = domain, version
+		if _, err := kube.CoreV1().Secrets(next.Namespace).Update(ctx, next, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	waitForAdmission(a)
+	waitForAdmission(b)
+	nextA, nextB := rotate(a, "new-a.invalid", "2"), rotate(b, "new-b.invalid", "2")
+	waitForAdmission(nextA)
+	waitForAdmission(nextB)
+	plan := journal.Revocations() // Both original routes are retired at this revision.
+	waitForAdmission(rotate(nextA, "a.invalid", "3"))
+
+	ns, conn, _ := newCheckpointSession(t)
+	eligible := false
+	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: journal, Eligible: func(string) bool { return eligible }})
+	var replay certificateReplay
+	run := func() error {
+		return replay.reconcile(ctx, ns.nodeID, plan, time.Now, true, func(id certsync.SourceID, _ bool) error {
+			return ns.revokeLegacyBroadcastRoutes(plan, id)
+		}, func() { t.Fatal("unexpected repair") })
+	}
+	if err := run(); err != errCertificateIneligible {
+		t.Fatalf("expected replay to pause while node is ineligible, got %v", err)
+	}
+	eligible = true
+	conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(msg *beehivemodel.Message) error {
+		if msg.GetResource() != "default/secret/b/miku-agent/b.invalid" || msg.GetOperation() != beehivemodel.DeleteOperation {
+			t.Fatalf("unexpected revocation %s %s", msg.GetOperation(), msg.GetResource())
+		}
+		ns.ReceiveMessageAck(msg.GetID())
+		return nil
+	})
+	if err := run(); err != nil || replay.scanned != plan.Revision() || len(replay.failed) != 0 {
+		t.Fatalf("expected both sources to finish in one pass, scanned=%d retries=%d err=%v", replay.scanned, len(replay.failed), err)
 	}
 }

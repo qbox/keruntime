@@ -78,6 +78,17 @@ func (ns *NodeSession) writeOrderedMessage(msg *beehivemodel.Message, atWrite fu
 	return nil
 }
 
+func legacyBroadcastAdmissionError(admission certsync.LegacyBroadcastAdmission) error {
+	switch admission {
+	case certsync.LegacyBroadcastAdmitted:
+		return nil
+	case certsync.LegacyBroadcastSuperseded:
+		return errCertificateSuperseded
+	default:
+		return errLegacyJournalPending
+	}
+}
+
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
 // selected legacy message. It does not create another live delivery path.
 func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference) (bool, error) {
@@ -109,14 +120,7 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 		if !ns.isCurrentMessage(key, original) {
 			return errCertificateSuperseded
 		}
-		switch cfg.Journal.Admission(secret) {
-		case certsync.LegacyBroadcastAdmitted:
-			return nil
-		case certsync.LegacyBroadcastSuperseded:
-			return errCertificateSuperseded
-		default:
-			return errLegacyJournalPending
-		}
+		return legacyBroadcastAdmissionError(cfg.Journal.Admission(secret))
 	}
 	err := ns.writeWithAckGuard(wire, nil, check, 5)
 	switch {
@@ -139,31 +143,7 @@ func (ns *NodeSession) syncLegacyBroadcastRevocations() {
 	for ns.ctx.Err() == nil {
 		if plan := cfg.Journal.Revocations(); plan != nil && cfg.Eligible(ns.nodeID) {
 			err := replay.reconcile(ns.ctx, ns.nodeID, plan, time.Now, true, func(id certsync.SourceID, repair bool) error {
-				return plan.Visit(ns.nodeID, id, func(r certsync.LegacyBroadcastRevocation) error {
-					return r.Message(ns.nodeID, func(msg *beehivemodel.Message) error {
-						common.TrimMessage(msg)
-						err := ns.writeWithAckGuard(msg, func(ctx context.Context) error {
-							if cfg.Revocations != nil {
-								return cfg.Revocations.Wait(ctx)
-							}
-							return nil
-						}, func() error {
-							if !cfg.Eligible(ns.nodeID) || !plan.StillRetired(ns.nodeID, r) {
-								return errCertificateIneligible
-							}
-							return nil
-						}, 1)
-						var writeErr transportWriteError
-						if errors.As(err, &writeErr) {
-							ns.SetTerminateErr(TransportErr)
-							ns.Terminating()
-						}
-						if err == nil {
-							monitor.ObjectSyncDeliveryEvents.WithLabelValues("legacy_certificate_revoked").Inc()
-						}
-						return err
-					})
-				})
+				return ns.revokeLegacyBroadcastRoutes(plan, id)
 			}, func() {
 				klog.Warningf("legacy certificate revocation repair scheduled for node %s", ns.nodeID)
 			})
@@ -180,4 +160,36 @@ func (ns *NodeSession) syncLegacyBroadcastRevocations() {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (ns *NodeSession) revokeLegacyBroadcastRoutes(plan *certsync.LegacyBroadcastRevocations, id certsync.SourceID) error {
+	cfg := ns.legacyBroadcast
+	return plan.Visit(ns.nodeID, id, func(r certsync.LegacyBroadcastRevocation) error {
+		return r.Message(ns.nodeID, func(msg *beehivemodel.Message) error {
+			common.TrimMessage(msg)
+			err := ns.writeWithAckGuard(msg, func(ctx context.Context) error {
+				if cfg.Revocations != nil {
+					return cfg.Revocations.Wait(ctx)
+				}
+				return nil
+			}, func() error {
+				if !cfg.Eligible(ns.nodeID) {
+					return errCertificateIneligible
+				}
+				return legacyBroadcastAdmissionError(plan.Admission(ns.nodeID, r))
+			}, 1)
+			if errors.Is(err, errCertificateSuperseded) {
+				return nil // The next revision will revisit this source.
+			}
+			var writeErr transportWriteError
+			if errors.As(err, &writeErr) {
+				ns.SetTerminateErr(TransportErr)
+				ns.Terminating()
+			}
+			if err == nil {
+				monitor.ObjectSyncDeliveryEvents.WithLabelValues("legacy_certificate_revoked").Inc()
+			}
+			return err
+		})
+	})
 }

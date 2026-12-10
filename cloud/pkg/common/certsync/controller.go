@@ -130,6 +130,10 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 		return []string{secret.Namespace, corev1.NamespaceAll}, nil
 	}}); err == nil {
 		c.indexed = true
+	} else if _, lookupErr := c.informer.GetIndexer().IndexKeys(managedSecretIndex, namespace); lookupErr == nil {
+		// The certificate stream and legacy journal share the Secret informer.
+		// Either controller can register their common index first.
+		c.indexed = true
 	} else {
 		klog.V(2).InfoS("Using filtered Secret lister for certificate sync", "reason", err)
 	}

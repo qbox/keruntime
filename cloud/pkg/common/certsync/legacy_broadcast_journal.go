@@ -49,8 +49,8 @@ func (j *LegacyBroadcastJournal) Covers(s *corev1.Secret) bool {
 	return !directed && s.Labels[constants.AppName] == legacyBroadcastApp
 }
 
-// LegacyBroadcastAdmission separates a pending journal reservation from an
-// obsolete message that can never be admitted.
+// LegacyBroadcastAdmission reports whether a journaled message can be sent,
+// needs another check, or has been superseded by a newer source plan or state.
 type LegacyBroadcastAdmission uint8
 
 const (
@@ -171,23 +171,34 @@ func (p *LegacyBroadcastRevocations) Visit(node string, id SourceID, visit func(
 	return nil
 }
 
-// StillRetired rechecks the authoritative plan and local source observation
-// immediately before a keyless delete is sent.
-func (p *LegacyBroadcastRevocations) StillRetired(node string, r LegacyBroadcastRevocation) bool {
+// Admission rechecks a planned deletion immediately before the wire write.
+// Only a published plan can supersede a revocation. The journal or informer
+// may recover without changing the source revision, so a pending delete must retry.
+func (p *LegacyBroadcastRevocations) Admission(node string, r LegacyBroadcastRevocation) LegacyBroadcastAdmission {
 	c := p.journal.controller
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	key := r.route.source()
-	if !c.allowLive || c.snapshot == nil || c.snapshot.SourceRevision(key.id()) > p.Revision() {
-		return false
+	if c.snapshot == nil {
+		return LegacyBroadcastPending
 	}
 	s := c.snapshot.bySource[key]
-	if !routeRetiredFor(s, r.route, node) {
-		return false
+	if s == nil || s.changed > p.Revision() || !routeRetiredFor(s, r.route, node) {
+		return LegacyBroadcastSuperseded
+	}
+	if !c.allowLive {
+		return LegacyBroadcastPending
 	}
 	cur, err := c.lister.Secrets(key.namespace).Get(key.name)
 	if apierrors.IsNotFound(err) {
-		return !s.state.exists
+		cur, err = nil, nil
 	}
-	return err == nil && stateOf(cur) == s.state
+	if err != nil || stateOf(cur) != s.state {
+		return LegacyBroadcastPending
+	}
+	return LegacyBroadcastAdmitted
+}
+
+func (p *LegacyBroadcastRevocations) StillRetired(node string, r LegacyBroadcastRevocation) bool {
+	return p.Admission(node, r) == LegacyBroadcastAdmitted
 }
