@@ -125,3 +125,60 @@ func TestLegacyJournalDoesNotCoverOrdinaryOrDirectedSecrets(t *testing.T) {
 		t.Fatal("broadcast test fixture not recognized")
 	}
 }
+
+func TestLegacyJournalIncompleteReplacementRevokesOnlyAnOldUID(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement string
+		want        int
+	}{
+		{"incomplete rotation keeps valid binding", "first-uid", 0},
+		{"incomplete replacement revokes former UID", "second-uid", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := certificate("cert", legacyBroadcastApp, "same.invalid", "first-uid", "1")
+			kube := fake.NewSimpleClientset(a)
+			options := []Option{func(c *Controller) { c.historyOnly = true }}
+			c, store := testControllerWithOptions(kube, options, a)
+			refresh(t, c)
+			replacement := certificate(a.Name, legacyBroadcastApp, "same.invalid", tc.replacement, "2")
+			replacement.Data = nil
+			revise(t, kube, store, replacement)
+			refresh(t, c)
+			restarted, _ := testControllerWithOptions(kube, options, replacement)
+			refresh(t, restarted)
+			for _, controller := range []*Controller{c, restarted} {
+				j := &LegacyBroadcastJournal{controller: controller, sourceNS: a.Namespace}
+				plan := j.Revocations()
+				got := 0
+				if err := plan.Visit("edge-a", SourceID{Namespace: a.Namespace, Name: a.Name}, func(r LegacyBroadcastRevocation) error {
+					got++
+					if !plan.StillRetired("edge-a", r) {
+						t.Fatal("replacement kept an obsolete route live")
+					}
+					return nil
+				}); err != nil || got != tc.want {
+					t.Fatalf("got %d revocations, want %d: %v", got, tc.want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyJournalDistinguishesInformerLagAndSupersededRouting(t *testing.T) {
+	a := certificate("cert", legacyBroadcastApp, "app.invalid", "uid", "8")
+	kube := fake.NewSimpleClientset(a)
+	c, store := testControllerWithOptions(kube, []Option{func(c *Controller) { c.historyOnly = true }}, a)
+	j := &LegacyBroadcastJournal{controller: c, sourceNS: a.Namespace}
+	future := a.DeepCopy()
+	future.ResourceVersion = "10"
+	if got := j.Admission(future); got != LegacyBroadcastPending {
+		t.Fatalf("watch lag was incorrectly treated as a superseded update: %v", got)
+	}
+	refresh(t, c)
+	directed := certificate(a.Name, legacyBroadcastApp, "app.invalid", "uid", "9", "edge-other")
+	revise(t, kube, store, directed)
+	if got := j.Admission(a); got != LegacyBroadcastSuperseded {
+		t.Fatalf("newer observed directed routing should supersede the old broadcast before another journal refresh: %v", got)
+	}
+}

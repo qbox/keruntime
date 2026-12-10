@@ -3,6 +3,9 @@ package session
 import (
 	"context"
 	"errors"
+	"hash/fnv"
+	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -27,8 +30,52 @@ type LegacyBroadcastConfig struct {
 	Eligible    func(node string) bool
 }
 
+type legacySecretWriteOrder [32]sync.Mutex
+
 func (ns *NodeSession) WithLegacyBroadcastJournal(cfg *LegacyBroadcastConfig) {
 	ns.legacyBroadcast = cfg
+	if cfg != nil {
+		ns.legacySecretOrder = &legacySecretWriteOrder{}
+	}
+}
+
+// legacySecretWriteLock uses namespace/name, not the UID or app/domain
+// suffix: both legacy queries and a same-name replacement can touch that
+// Secret's cached routes. The lock covers check + send, not the wire ACK.
+func (ns *NodeSession) legacySecretWriteLock(msg *beehivemodel.Message) *sync.Mutex {
+	if ns.legacySecretOrder == nil {
+		return nil
+	}
+	parts := strings.SplitN(msg.GetResource(), "/", 4)
+	if len(parts) < 3 || parts[0] == "" || parts[1] != beehivemodel.ResourceTypeSecret || parts[2] == "" {
+		return nil
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(parts[0] + "/" + parts[2]))
+	return &ns.legacySecretOrder[h.Sum32()%uint32(len(ns.legacySecretOrder))]
+}
+
+func (ns *NodeSession) writeOrderedMessage(msg *beehivemodel.Message, atWrite func() error) error {
+	lock := ns.legacySecretWriteLock(msg)
+	if lock != nil {
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	if err := ns.ctx.Err(); err != nil {
+		return err
+	}
+	if atWrite != nil {
+		if lock == nil {
+			return errors.New("guarded certificate write has no matching ordering scope")
+		}
+		if err := atWrite(); err != nil {
+			return err
+		}
+	}
+	if err := ns.connection.WriteMessageAsync(msg); err != nil {
+		return transportWriteError{err}
+	}
+	return nil
 }
 
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
@@ -58,22 +105,25 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 	if !ns.isCurrentMessage(key, original) {
 		return true, nil
 	}
-	if !cfg.Journal.Admit(secret) {
-		return requeue()
-	}
-	err := ns.writeWithAck(wire, func(context.Context) error {
+	check := func() error {
 		if !ns.isCurrentMessage(key, original) {
 			return errCertificateSuperseded
 		}
-		if !cfg.Journal.Admit(secret) {
+		switch cfg.Journal.Admission(secret) {
+		case certsync.LegacyBroadcastAdmitted:
+			return nil
+		case certsync.LegacyBroadcastSuperseded:
+			return errCertificateSuperseded
+		default:
 			return errLegacyJournalPending
 		}
-		return nil
-	}, 5)
+	}
+	err := ns.writeWithAckGuard(wire, nil, check, 5)
 	switch {
 	case errors.Is(err, errLegacyJournalPending):
 		return requeue()
 	case errors.Is(err, errCertificateSuperseded):
+		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
 		return true, nil
 	case err == nil:
 		monitor.ObjectSyncDeliveryEvents.WithLabelValues("legacy_certificate_ack_without_checkpoint").Inc()
@@ -92,12 +142,12 @@ func (ns *NodeSession) syncLegacyBroadcastRevocations() {
 				return plan.Visit(ns.nodeID, id, func(r certsync.LegacyBroadcastRevocation) error {
 					return r.Message(ns.nodeID, func(msg *beehivemodel.Message) error {
 						common.TrimMessage(msg)
-						err := ns.writeWithAck(msg, func(ctx context.Context) error {
+						err := ns.writeWithAckGuard(msg, func(ctx context.Context) error {
 							if cfg.Revocations != nil {
-								if err := cfg.Revocations.Wait(ctx); err != nil {
-									return err
-								}
+								return cfg.Revocations.Wait(ctx)
 							}
+							return nil
+						}, func() error {
 							if !cfg.Eligible(ns.nodeID) || !plan.StillRetired(ns.nodeID, r) {
 								return errCertificateIneligible
 							}

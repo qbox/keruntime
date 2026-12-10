@@ -2,6 +2,7 @@ package certsync
 
 import (
 	"context"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,25 +49,57 @@ func (j *LegacyBroadcastJournal) Covers(s *corev1.Secret) bool {
 	return !directed && s.Labels[constants.AppName] == legacyBroadcastApp
 }
 
-// Admit asks only whether a matching broadcast route and source UID have
-// been recorded durably. The caller still uses the original legacy message.
+// LegacyBroadcastAdmission separates a pending journal reservation from an
+// obsolete message that can never be admitted.
+type LegacyBroadcastAdmission uint8
+
+const (
+	LegacyBroadcastPending LegacyBroadcastAdmission = iota
+	LegacyBroadcastAdmitted
+	LegacyBroadcastSuperseded
+)
+
 func (j *LegacyBroadcastJournal) Admit(s *corev1.Secret) bool {
+	return j.Admission(s) == LegacyBroadcastAdmitted
+}
+
+// Admission observes whether the existing legacy message's scope and UID
+// are journaled. It returns no recipient or payload authority.
+func (j *LegacyBroadcastJournal) Admission(s *corev1.Secret) LegacyBroadcastAdmission {
 	if !j.Covers(s) {
-		return false
+		return LegacyBroadcastPending
 	}
 	c := j.controller
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	want := stateOf(s)
+	cur, err := c.lister.Secrets(s.Namespace).Get(s.Name)
+	if err != nil {
+		// An informer NotFound alone cannot distinguish a newer message
+		// ahead of its watch event from an already deleted Secret.
+		return LegacyBroadcastPending
+	}
+	current := stateOf(cur)
+	if current != want {
+		// Kubernetes etcd resourceVersions are numeric. Do not discard a
+		// message on a stale cache observation, or guess an opaque ordering.
+		enqueuedRV, enqueuedErr := strconv.ParseUint(want.version, 10, 64)
+		currentRV, currentErr := strconv.ParseUint(current.version, 10, 64)
+		if (want.version != "" && current.version == want.version) ||
+			(enqueuedErr == nil && currentErr == nil && currentRV > enqueuedRV) {
+			return LegacyBroadcastSuperseded
+		}
+		return LegacyBroadcastPending
+	}
 	if !c.allowLive || c.snapshot == nil {
-		return false
+		return LegacyBroadcastPending
 	}
 	p := c.snapshot.bySource[sourceKey{namespace: s.Namespace, name: s.Name}]
-	if p == nil || p.live == "" || p.state != stateOf(s) ||
+	if p == nil || p.live == "" || p.state != want ||
 		p.binding.UID != s.UID || p.binding.Route != p.state.route {
-		return false
+		return LegacyBroadcastPending
 	}
-	current, err := c.lister.Secrets(s.Namespace).Get(s.Name)
-	return err == nil && stateOf(current) == p.state
+	return LegacyBroadcastAdmitted
 }
 
 type LegacyBroadcastRevocations struct {
@@ -111,7 +144,7 @@ func routeRetiredFor(p *sourcePlan, r route, node string) bool {
 	}
 	// Never clear a route still used by the same node, including a directed
 	// replacement or an incomplete rotation that preserves the previous key.
-	if p.state.exists && p.state.route.matches(node) && p.state.route.sameSuffix(r) {
+	if p.state.deliverable && p.state.route.matches(node) && p.state.route.sameSuffix(r) {
 		return false
 	}
 	if p.preserved.AppName != "" && p.preserved.matches(node) && p.preserved.sameSuffix(r) {
