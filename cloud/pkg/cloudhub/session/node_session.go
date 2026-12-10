@@ -98,6 +98,7 @@ type NodeSession struct {
 
 	// certificateSync is set before this session starts, when explicitly enabled.
 	certificateSync *certificateStream
+	legacyBroadcast *LegacyBroadcastConfig
 
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
@@ -173,6 +174,10 @@ func (ns *NodeSession) Start() {
 	go ns.SendNoAckMessage()
 	if ns.certificateSync != nil {
 		go ns.syncCertificates()
+	}
+
+	if ns.legacyBroadcast != nil {
+		go ns.syncLegacyBroadcastRevocations()
 	}
 
 	<-ns.ctx.Done()

@@ -19,11 +19,12 @@ import (
 // local to the Controller; progress from a previous connection or process
 // must not be used with a new session.
 type Snapshot struct {
-	revision  uint64
-	plans     []*sourcePlan
-	bySource  map[sourceKey]*sourcePlan
-	broadcast sourceIndex
-	directed  map[string]sourceIndex
+	historyOnly bool
+	revision    uint64
+	plans       []*sourcePlan
+	bySource    map[sourceKey]*sourcePlan
+	broadcast   sourceIndex
+	directed    map[string]sourceIndex
 }
 
 type sourcePlan struct {
@@ -102,6 +103,9 @@ var ErrDirectedUpdateWithheld = errors.New("directed certificate update requires
 // session transport. Directed updates require a verified node identity.
 // Tombstones carry no certificate data and retain their usual routing.
 func (s *Snapshot) DeliverNodeSource(node string, id SourceID, nodeBound bool, send func(*beehivemodel.Message) error) error {
+	if s.historyOnly {
+		return errors.New("history-only certificate snapshot cannot deliver Secrets")
+	}
 	p := s.bySource[sourceKey{namespace: id.Namespace, name: id.Name}]
 	if node == "" || p == nil {
 		return nil

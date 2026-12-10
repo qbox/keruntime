@@ -65,6 +65,10 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 				"must be disabled with on-demand ObjectSync"))
 		}
 	}
+	if c.Modules.CloudHub.LegacyBroadcastCertificateJournalNamespace != "" && !c.Modules.EdgeController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalNamespace"),
+			"requires the existing EdgeController delivery path"))
+	}
 	allErrs = append(allErrs, ValidateModuleCloudStream(*c.Modules.CloudStream)...)
 	return allErrs
 }
@@ -101,6 +105,24 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	allErrs := field.ErrorList{}
+	if ns := c.LegacyBroadcastCertificateJournalNamespace; ns != "" {
+		path := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalNamespace")
+		if !c.Enable || !c.ObjectSyncOnDemand || c.ObjectSyncNamespace == "" {
+			allErrs = append(allErrs, field.Forbidden(path, "requires CloudHub and namespaced on-demand ObjectSync"))
+		}
+		for _, reason := range kubevalidation.IsDNS1123Label(ns) {
+			allErrs = append(allErrs, field.Invalid(path, ns, reason))
+		}
+		if ns == c.ResolvedStateNamespace() || ns == c.ObjectSyncNamespace || ns == c.DomainCertificateSyncNamespace {
+			allErrs = append(allErrs, field.Forbidden(path, "must be distinct from state, workload, and certificate catalog namespaces"))
+		}
+		for _, source := range c.DomainCertificateSyncSourceNamespaces {
+			if ns == source || source == c.ObjectSyncNamespace {
+				allErrs = append(allErrs, field.Forbidden(path, "must not overlap the dedicated certificate stream"))
+				break
+			}
+		}
+	}
 	if c.DomainCertificateSyncNamespace == "" &&
 		(len(c.DomainCertificateSyncSourceNamespaces) != 0 || len(c.DomainCertificateSyncNodeKeyPins) != 0) {
 		allErrs = append(allErrs, field.Required(catalogPath, "required when certificate source namespaces or node key pins are configured"))

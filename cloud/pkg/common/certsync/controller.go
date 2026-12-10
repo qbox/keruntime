@@ -62,6 +62,7 @@ type Controller struct {
 	lister           corev1lister.SecretLister
 	indexed          bool
 	sourceNamespaces map[string]struct{}
+	historyOnly      bool
 	routeLimit       int
 	reportStatus     func(bool)
 	dirty            chan struct{}
@@ -359,14 +360,27 @@ type sourceInput struct {
 	confirmation // The current observation and, once confirmed, the desired state.
 }
 
-func (s *sourceInput) confirm(secret *corev1.Secret) error {
+func (s *sourceInput) confirm(secret *corev1.Secret, historyOnly bool) error {
 	s.state = stateOf(secret)
 	if !s.state.deliverable {
+		return nil
+	}
+	if historyOnly {
+		if !legacyBroadcastRoute(s.state.route) {
+			return nil
+		}
+		// The planner needs an admission marker, not a serialized Secret.
+		// History-only snapshots categorically cannot deliver live bodies.
+		s.live = "history-only"
 		return nil
 	}
 	var err error
 	s.live, err = encodeLiveSecret(secret)
 	return err
+}
+
+func (c *Controller) canAdmitRoute(s sourceState) bool {
+	return s.deliverable && (!c.historyOnly || legacyBroadcastRoute(s.route))
 }
 
 func (c *Controller) ownsNamespace(namespace string) bool {
@@ -488,7 +502,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			input.old = previous.bySource[key]
 		}
 		if old := input.old; old != nil && old.state == input.cached && old.binding == input.binding && equalRoutes(old.routes, input.routes) &&
-			(!old.state.deliverable || old.live != "") {
+			(!c.canAdmitRoute(old.state) || old.live != "") {
 			input.state, input.live = old.state, old.live
 		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && blocked.binding == input.binding && equalRoutes(blocked.routes, input.routes) &&
 			quota.blocks(blocked.state.route.bucket(), 0) {
@@ -539,7 +553,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 
 	var pending []route
 	for _, input := range inputs {
-		if input.state.deliverable {
+		if c.canAdmitRoute(input.state) {
 			if _, registered := catalog.routes[input.state.route]; !registered {
 				pending = append(pending, input.state.route)
 			}
@@ -555,7 +569,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next := &Snapshot{revision: 1, bySource: make(map[sourceKey]*sourcePlan, len(keys))}
+	next := &Snapshot{revision: 1, historyOnly: c.historyOnly, bySource: make(map[sourceKey]*sourcePlan, len(keys))}
 	if previous != nil {
 		next.revision = previous.revision + 1
 	}
@@ -567,7 +581,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		active := input.binding
 		var preserved route
 		var rejected bool
-		if input.state.deliverable {
+		if c.canAdmitRoute(input.state) {
 			r := input.state.route
 			if _, added := registered.added[r]; added {
 				routes = append(append([]route(nil), routes...), r)

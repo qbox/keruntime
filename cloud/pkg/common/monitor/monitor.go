@@ -77,6 +77,10 @@ var (
 		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "domain_certificate_node_binding_rejections_total",
 		Help: "Pinned-node connections and directed certificate updates rejected for lack of verified node identity.",
 	}, []string{"action"})
+	LegacyCertificateJournalHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: metricNamespace, Subsystem: CloudHubSubsystem, Name: "legacy_certificate_journal_healthy",
+		Help: "Legacy broadcast route journal status: -1 disabled, 0 degraded or initializing, 1 healthy.",
+	})
 	ConnectedNodes = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: metricNamespace,
@@ -93,7 +97,7 @@ var registerOnce sync.Once
 func registerMetrics() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(
-			ConnectedNodes, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
+			ConnectedNodes, LegacyCertificateJournalHealthy, DomainCertificateCatalogHealthy, DomainCertificateBlockedSessions, DomainCertificateNodeBindingRejections,
 			ObjectSyncCollectionBlocked, ObjectSyncPointRequests, ObjectSyncDeliveryEvents, ObjectSyncDeferredDeleteBacklog, ObjectSyncOnDemand, ObjectSyncAPIPermissionDegraded,
 		)
 	})
@@ -115,6 +119,7 @@ func loopPrometheusPush(config config.MonitorServer) {
 	for range time.Tick(time.Duration(conf.IntervalS) * time.Second) {
 		err := push.New(conf.Server, conf.Job).
 			Collector(ConnectedNodes).
+			Collector(LegacyCertificateJournalHealthy).
 			Collector(DomainCertificateCatalogHealthy).
 			Collector(DomainCertificateBlockedSessions).
 			Collector(DomainCertificateNodeBindingRejections).

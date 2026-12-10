@@ -14,14 +14,14 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
-func confirmSecret(ctx context.Context, client corev1client.SecretInterface, input *sourceInput) error {
+func (c *Controller) confirmSecret(ctx context.Context, client corev1client.SecretInterface, input *sourceInput) error {
 	secret, err := client.Get(ctx, input.key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		secret = nil
 	} else if err != nil {
 		return fmt.Errorf("confirm certificate source Secret %s/%s: %w", input.key.namespace, input.key.name, err)
 	}
-	return input.confirm(secret)
+	return input.confirm(secret, c.historyOnly)
 }
 
 func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inputs []*sourceInput, list bool) error {
@@ -29,7 +29,7 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 	client := core.Secrets(namespace)
 	if !list {
 		for _, input := range inputs {
-			if err := confirmSecret(ctx, client, input); err != nil {
+			if err := c.confirmSecret(ctx, client, input); err != nil {
 				return err
 			}
 		}
@@ -57,7 +57,7 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 			secret := &page.Items[i]
 			if input := wanted[secret.Name]; input != nil {
 				// confirm retains only encoded live data, not the List's backing array.
-				if err := input.confirm(secret); err != nil {
+				if err := input.confirm(secret, c.historyOnly); err != nil {
 					return err
 				}
 				delete(wanted, secret.Name)
@@ -71,7 +71,7 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 	if len(wanted) < bulkConfirmation {
 		// A few targeted reads are cheaper than listing unrelated metadata.
 		for _, input := range wanted {
-			if err := confirmSecret(ctx, client, input); err != nil {
+			if err := c.confirmSecret(ctx, client, input); err != nil {
 				return err
 			}
 		}

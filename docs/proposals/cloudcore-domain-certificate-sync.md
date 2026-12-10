@@ -516,3 +516,42 @@ and generated inputs with the same Go toolchain as the build. CloudCore
 verification separately runs build, tests and `go vet`. These checks do not
 run the previous whole-repository `golangci-lint` gate. The old lint target
 can still be run independently in an environment with its dependencies.
+
+### Legacy broadcast certificate journal with on-demand checkpoints
+
+`modules.cloudHub.legacyBroadcastCertificateJournalNamespace` is an opt-in
+alternative for the existing `miku-agent` AppSD broadcast delivery path.
+It requires an explicit on-demand workload namespace and an existing,
+dedicated ConfigMap journal namespace. It cannot cover a workload namespace
+that is also a source for the authenticated certificate stream.
+
+This mode leaves WebSocket admission and the EdgeController's existing
+recipient selection, wire payload and ACK unchanged. It does not enable
+the authenticated certificate stream or change that stream's authorization.
+After the route and source UID are admitted to the journal, the original
+legacy broadcast upsert is sent and acknowledged without a per-node
+ObjectSync lookup, create or status update. A covered update waits if its
+current route is not durable. It cannot fall back to creating an ObjectSync.
+The existing deletion path still cleans up any previously tracked records.
+
+The journal stores route metadata, not keys or per-node delivery state.
+For registered Ready edge Nodes it also supplies ACKed, **keyless** exact
+AppSD cache-key removals, including on reconnection. This does not provide
+offline reconciliation for Pod-mounted Secrets or the namespace/name-wide
+MetaServer row. Use only for dedicated AppSD broadcast certificates with no
+`nodeName` label. Ordinary and directed Secret deliveries stay unchanged.
+
+Use one journal namespace for the participating replicas, distinct from
+CloudHub state, workload, and authenticated certificate namespaces. Restrict
+writes to trusted CloudCore operators. Keep history even during a rollback
+while offline edges may still hold older routes. Verify the journal is healthy,
+that real AppSD queries see new and rotated certificates, and that revoked
+exact keys disappear after reconnect. In the same test, check that a new
+domain and the first connection of a new Node create zero certificate
+ObjectSync records. Cleanup of existing records remains a separate action.
+
+Monitor `KeRuntime_CloudHub_legacy_certificate_journal_healthy` and the
+`legacy_certificate_journal_wait`, `legacy_certificate_ack_without_checkpoint`
+and `legacy_certificate_revoked` results in
+`KeRuntime_CloudHub_objectsync_delivery_events_total`. All participating
+CloudCores must use consistent configuration before scaling the rollout.

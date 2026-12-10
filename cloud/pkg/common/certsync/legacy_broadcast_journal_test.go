@@ -1,0 +1,127 @@
+package certsync
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
+	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
+)
+
+func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
+	const node = "edge-a"
+	ctx := context.Background()
+	a := certificate("cert", "miku-agent", "old.example", "first-uid", "1")
+	kube := fake.NewSimpleClientset(a)
+	options := []Option{func(c *Controller) { c.historyOnly = true }}
+	c, informerStore := testControllerWithOptions(kube, options, a)
+	j := &LegacyBroadcastJournal{controller: c, sourceNS: a.Namespace}
+	if j.Admit(a) {
+		t.Fatal("admitted before durable publication")
+	}
+	first := refresh(t, c)
+	if !j.Admit(a) {
+		t.Fatal("first broadcast not admitted")
+	}
+	id := SourceID{Namespace: a.Namespace, Name: a.Name}
+	if err := first.DeliverNodeSource(node, id, true, func(*beehivemodel.Message) error {
+		t.Fatal("a history-only snapshot cannot deliver a Secret")
+		return nil
+	}); err == nil {
+		t.Fatal("history-only plan did not reject payload delivery")
+	}
+
+	relabel := a.DeepCopy()
+	relabel.Labels[constants.Domain] = "new.example"
+	relabel.ResourceVersion = "2"
+	revise(t, kube, informerStore, relabel)
+	refresh(t, c)
+	if j.Admit(a) || !j.Admit(relabel) {
+		t.Fatal("admitted the wrong route revision")
+	}
+	oldPlan := j.Revocations()
+	var old LegacyBroadcastRevocation
+	n := 0
+	err := oldPlan.Visit(node, id, func(item LegacyBroadcastRevocation) error {
+		old = item
+		n++
+		if !oldPlan.StillRetired(node, item) {
+			t.Fatal("old suffix not eligible for deletion")
+		}
+		return item.Message(node, func(msg *beehivemodel.Message) error {
+			secret := msg.GetContent().(*corev1.Secret)
+			if msg.GetOperation() != beehivemodel.DeleteOperation ||
+				!strings.HasSuffix(msg.GetResource(), "/miku-agent/old.example") ||
+				secret.Kind != "" || len(secret.Data) != 0 || len(secret.StringData) != 0 {
+				t.Fatal("revocation could change unrelated metadata or disclose keys")
+			}
+			return nil
+		})
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("got %d revocations: %v", n, err)
+	}
+	// Reusing a suffix must fence a deletion captured before the informer
+	// update was reconciled, including on another delivery worker.
+	reuse := a.DeepCopy()
+	reuse.ResourceVersion = "3"
+	revise(t, kube, informerStore, reuse)
+	if oldPlan.StillRetired(node, old) {
+		t.Fatal("pending revocation was not fenced by the live informer")
+	}
+	refresh(t, c)
+
+	if err := kube.CoreV1().Secrets(a.Namespace).Delete(ctx, a.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// No old in-memory state or ACKs survive. The new CloudCore knows both
+	// retired suffixes by reading the same durable catalog.
+	restarted, _ := testControllerWithOptions(kube, options)
+	journal := &LegacyBroadcastJournal{controller: restarted, sourceNS: a.Namespace}
+	refresh(t, restarted)
+	post := journal.Revocations()
+	seen := 0
+	if err := post.Visit("edge-first-join", id, func(r LegacyBroadcastRevocation) error {
+		if !post.StillRetired("edge-first-join", r) {
+			t.Fatal("lost offline revocation after CloudCore restart")
+		}
+		seen++
+		return nil
+	}); err != nil || seen != 2 {
+		t.Fatalf("restart emitted %d retired suffixes: %v", seen, err)
+	}
+	maps, err := kube.CoreV1().ConfigMaps(testCatalogNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil || len(maps.Items) > 3 {
+		t.Fatalf("journal should be route-sized: %v", err)
+	}
+	for _, item := range maps.Items {
+		for _, data := range item.Data {
+			if strings.Contains(data, "test-private-key") {
+				t.Fatal("key material was persisted to the history")
+			}
+		}
+	}
+}
+
+func TestLegacyJournalDoesNotCoverOrdinaryOrDirectedSecrets(t *testing.T) {
+	j := &LegacyBroadcastJournal{sourceNS: "certificates"}
+	a := certificate("a", legacyBroadcastApp, "domain", "uid", "1")
+	for _, candidate := range []*corev1.Secret{
+		certificate("a", legacyBroadcastApp, "domain", "uid", "1", ""),
+		certificate("a", legacyBroadcastApp, "domain", "uid", "1", "edge-a"),
+		certificate("a", "other-app", "domain", "uid", "1"),
+		certificate("a", legacyBroadcastApp, "", "uid", "1"),
+	} {
+		if j.Covers(candidate) {
+			t.Fatal("journal incorrectly covered an ordinary or directed Secret")
+		}
+	}
+	if !j.Covers(a) {
+		t.Fatal("broadcast test fixture not recognized")
+	}
+}
