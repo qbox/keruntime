@@ -4,6 +4,7 @@ import (
 	"os"
 
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
+	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/cloudcore/v1alpha1"
 	syncinformers "github.com/kubeedge/kubeedge/pkg/client/informers/externalversions/reliablesyncs/v1alpha1"
@@ -38,9 +40,17 @@ type cloudHub struct {
 	messageHandler  handler.Handler
 	dispatcher      dispatcher.MessageDispatcher
 	certificateSync *certsync.Controller
+	legacyJournal   *certsync.LegacyBroadcastJournal
 }
 
 var _ core.Module = (*cloudHub)(nil)
+
+func boolGauge(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
+}
 
 func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) *cloudHub {
 	sessionManager := sessionmanager.NewSessionManager(modules)
@@ -113,13 +123,48 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		// Background repair uses at most 5% of the steady-state replica budget.
 		certificateRepairRate = rate.NewLimiter(rate.Limit(perSecond)/20, 1)
 	}
+	var legacy *session.LegacyBroadcastConfig
+	monitor.LegacyCertificateJournalHealthy.Set(-1)
+	monitor.LegacyCertificateJournalQuotaBlocked.Set(0)
+	monitor.LegacyCertificateJournalRoutes.Set(0)
+	if jns := modules.CloudHub.LegacyBroadcastCertificateJournalNamespace; jns != "" && modules.CloudHub.Enable {
+		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
+		nodes := core.Nodes()
+		lister, synced := nodes.Lister(), nodes.Informer().HasSynced
+		legacy = &session.LegacyBroadcastConfig{
+			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(status certsync.LegacyBroadcastJournalStatus) {
+				monitor.LegacyCertificateJournalHealthy.Set(boolGauge(status.Healthy))
+				monitor.LegacyCertificateJournalQuotaBlocked.Set(boolGauge(status.QuotaBlocked))
+				monitor.LegacyCertificateJournalRoutes.Set(float64(status.Routes))
+			}),
+			Revocations: rate.NewLimiter(100, 20),
+			Eligible: func(node string) bool {
+				if !synced() {
+					return false
+				}
+				n, err := lister.Get(node)
+				if err != nil || n.DeletionTimestamp != nil {
+					return false
+				}
+				if _, edge := n.Labels[constants.EdgeNodeLabel]; !edge {
+					return false
+				}
+				for _, condition := range n.Status.Conditions {
+					if condition.Type == corev1.NodeReady {
+						return condition.Status == corev1.ConditionTrue
+					}
+				}
+				return false
+			},
+		}
+	}
 	var enqueueNodeConnection func(nodeconnection.Event)
 	if nodeConnections != nil {
 		enqueueNodeConnection = nodeConnections.Add
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection, legacy)
 
 	ch := &cloudHub{
 		enable:               modules.CloudHub.Enable,
@@ -127,6 +172,10 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		messageHandler:       messageHandler,
 		certificateSync:      certificateSync,
 		informersSyncedFuncs: checkpointSynced,
+	}
+
+	if legacy != nil {
+		ch.legacyJournal = legacy.Journal
 	}
 
 	// The certificate stream stays idle until its own first valid plan. Catalog
@@ -153,6 +202,9 @@ func (ch *cloudHub) Enable() bool {
 }
 
 func (ch *cloudHub) Start() {
+	if ch.legacyJournal != nil {
+		go ch.legacyJournal.Run(beehiveContext.GetContext())
+	}
 	if ch.certificateSync != nil {
 		go ch.certificateSync.Run(beehiveContext.GetContext())
 	}

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/kubernetes/scheme"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -14,14 +16,38 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
-func confirmSecret(ctx context.Context, client corev1client.SecretInterface, input *sourceInput) error {
+func numericResourceVersion(version string) uint64 {
+	rv, err := strconv.ParseUint(version, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return rv
+}
+
+func (c *Controller) confirmSecret(ctx context.Context, client corev1client.SecretInterface, input *sourceInput) error {
+	if c.historyOnly && !input.cached.exists {
+		// A point List returns the resource version of a confirmed absence,
+		// unlike a GET that returns NotFound. The selector limits it to
+		// this historical source even if it has been recreated.
+		list, err := client.List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", input.key.name).String()})
+		if err != nil {
+			return fmt.Errorf("confirm journal source Secret %s/%s: %w", input.key.namespace, input.key.name, err)
+		}
+		for i := range list.Items {
+			if secret := &list.Items[i]; secret.Name == input.key.name {
+				return input.confirm(secret, true)
+			}
+		}
+		input.absentThrough = numericResourceVersion(list.ResourceVersion)
+		return nil
+	}
 	secret, err := client.Get(ctx, input.key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		secret = nil
 	} else if err != nil {
 		return fmt.Errorf("confirm certificate source Secret %s/%s: %w", input.key.namespace, input.key.name, err)
 	}
-	return input.confirm(secret)
+	return input.confirm(secret, c.historyOnly)
 }
 
 func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inputs []*sourceInput, list bool) error {
@@ -29,7 +55,7 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 	client := core.Secrets(namespace)
 	if !list {
 		for _, input := range inputs {
-			if err := confirmSecret(ctx, client, input); err != nil {
+			if err := c.confirmSecret(ctx, client, input); err != nil {
 				return err
 			}
 		}
@@ -57,7 +83,7 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 			secret := &page.Items[i]
 			if input := wanted[secret.Name]; input != nil {
 				// confirm retains only encoded live data, not the List's backing array.
-				if err := input.confirm(secret); err != nil {
+				if err := input.confirm(secret, c.historyOnly); err != nil {
 					return err
 				}
 				delete(wanted, secret.Name)
@@ -71,13 +97,23 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 	if len(wanted) < bulkConfirmation {
 		// A few targeted reads are cheaper than listing unrelated metadata.
 		for _, input := range wanted {
-			if err := confirmSecret(ctx, client, input); err != nil {
+			if err := c.confirmSecret(ctx, client, input); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return confirmNonNativeMetadata(ctx, core.RESTClient(), namespace, version, wanted)
+	if err := confirmNonNativeMetadata(ctx, core.RESTClient(), namespace, version, wanted); err != nil {
+		return err
+	}
+	if c.historyOnly {
+		// Both paginated lists used the same revision. Only names absent
+		// from both lists remain in wanted.
+		for _, input := range wanted {
+			input.absentThrough = numericResourceVersion(version)
+		}
+	}
+	return nil
 }
 
 func confirmNonNativeMetadata(ctx context.Context, client rest.Interface, namespace, version string, wanted map[string]*sourceInput) error {

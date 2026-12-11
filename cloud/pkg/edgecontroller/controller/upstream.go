@@ -312,12 +312,17 @@ func (uc *UpstreamController) reportNodeConnectionEvent(ctx context.Context, eve
 	resp.Body.Close()
 }
 
+func internalCertificateConfigMap(cm *v1.ConfigMap) bool {
+	return certsync.CatalogObjectInNamespace(cm, hubconfig.Config.DomainCertificateSyncNamespace) ||
+		certsync.CatalogObjectInNamespace(cm, hubconfig.Config.LegacyBroadcastCertificateJournalNamespace)
+}
+
 func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList []*v1.ConfigMap) {
 	if configMapList == nil || len(configMapList) == 0 {
 		return
 	}
 	for _, configMap := range configMapList {
-		if certsync.CatalogObjectInNamespace(configMap, hubconfig.Config.DomainCertificateSyncNamespace) {
+		if internalCertificateConfigMap(configMap) {
 			continue
 		}
 		appName, _ := parseNativeLabels(configMap.Labels)
@@ -764,7 +769,7 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	case model.ResourceTypeConfigmap:
 		var cm *v1.ConfigMap
 		cm, err = uc.configMapLister.ConfigMaps(namespace).Get(name)
-		if err == nil && certsync.CatalogObjectInNamespace(cm, hubconfig.Config.DomainCertificateSyncNamespace) {
+		if err == nil && internalCertificateConfigMap(cm) {
 			return nil, errors.NewNotFound(v1.Resource("configmaps"), name)
 		}
 		obj = cm

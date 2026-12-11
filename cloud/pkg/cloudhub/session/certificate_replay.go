@@ -121,8 +121,8 @@ func (s *certificateSweep) run(node string, plan certificateSourceScan, batch in
 }
 
 // certificateReplay preserves progress across transient authorization changes.
-// NotReady is not a failed write: old keys are still deleted, while withheld
-// upserts are revisited on readiness. ACK failures use a separate bounded retry
+// Readiness and journal confirmation are not failed writes: withheld work is
+// revisited in a bounded sweep. ACK failures use a separate bounded retry
 // set and a slower repair sweep once they overflow or exhaust their budget.
 type certificateReplay struct {
 	scanned, scanThrough uint64
@@ -147,8 +147,8 @@ func (r *certificateReplay) reconcile(ctx context.Context, node string, plan cer
 			delete(r.failed, id)
 		case errors.Is(err, errCertificateIneligible):
 			return err // Keep the cursor and retry after authorization returns.
-		case errors.Is(err, errCertificateNotReady):
-			delete(r.failed, id) // The required tombstones were acknowledged.
+		case errors.Is(err, errCertificateNotReady), errors.Is(err, errLegacyRevocationPending):
+			delete(r.failed, id)
 			r.held.pending.include(id, plan.SourceRevision(id))
 		default:
 			retry, exists := r.failed[id]

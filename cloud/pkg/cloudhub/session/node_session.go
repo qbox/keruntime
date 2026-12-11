@@ -97,7 +97,9 @@ type NodeSession struct {
 	cancelFunc context.CancelFunc
 
 	// certificateSync is set before this session starts, when explicitly enabled.
-	certificateSync *certificateStream
+	certificateSync   *certificateStream
+	legacyBroadcast   *LegacyBroadcastConfig
+	legacySecretOrder *legacySecretWriteOrder
 
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
@@ -173,6 +175,10 @@ func (ns *NodeSession) Start() {
 	go ns.SendNoAckMessage()
 	if ns.certificateSync != nil {
 		go ns.syncCertificates()
+	}
+
+	if ns.legacyBroadcast != nil {
+		go ns.syncLegacyBroadcastRevocations()
 	}
 
 	<-ns.ctx.Done()
@@ -328,9 +334,16 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 
 	klog.V(4).Infof("send message to node %s, %s, content %s", ns.nodeID, msg.String(), msg.Content)
 
-	common.TrimMessage(msg)
-
-	if err := ns.connection.WriteMessageAsync(msg); err != nil {
+	var errWrite error
+	if secret := ns.legacyCertificateQuerySecret(msg); secret != nil {
+		wire := common.DeepCopy(msg)
+		common.TrimMessage(wire)
+		errWrite = ns.sendLegacyCertificateQueryReply(wire, secret)
+	} else {
+		common.TrimMessage(msg)
+		errWrite = ns.writeOrderedMessage(msg, nil)
+	}
+	if err := errWrite; err != nil {
 		ns.SetTerminateErr(TransportErr)
 		return true, fmt.Errorf("send message to edge node %s err: %v", ns.nodeID, err)
 	}
@@ -403,6 +416,12 @@ func (e transportWriteError) Unwrap() error { return e.error }
 // writeWithAck implements the existing wire acknowledgement independently of
 // where (or whether) the caller persists a sync point.
 func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(context.Context) error, attempts int) error {
+	return ns.writeWithAckGuard(msg, beforeWrite, nil, attempts)
+}
+
+// writeWithAckGuard separates admission checks that must be ordered with
+// the actual transport write from preparation that may wait on rate tokens.
+func (ns *NodeSession) writeWithAckGuard(msg *beehivemodel.Message, beforeWrite func(context.Context) error, atWrite func() error, attempts int) error {
 	ackChan := make(chan struct{})
 	ns.ackMessageCache.Store(msg.GetID(), ackChan)
 	defer ns.ackMessageCache.Delete(msg.GetID())
@@ -427,8 +446,8 @@ func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(
 			return nil
 		default:
 		}
-		if err := ns.connection.WriteMessageAsync(msg); err != nil {
-			return transportWriteError{err}
+		if err := ns.writeOrderedMessage(msg, atWrite); err != nil {
+			return err
 		}
 		if timer == nil {
 			timer = time.NewTimer(sendRetryInterval)

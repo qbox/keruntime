@@ -44,17 +44,21 @@ when the latter defaults to `kubeedge`. `domainCertificateSyncMaxRoutes` must be
 cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
 and `get` on the allowlisted source Secrets. Do not restrict Secret
 `list/watch` to the allowlist or the shared informer and legacy Secret
-delivery will fail. It also needs `list/watch` on Nodes and
-`get/list/create/update` on ConfigMaps in the catalog namespace. The standard
-CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
-ConfigMap writes there to CloudCore and trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
+delivery will fail. CloudCore also needs `list/watch` on Nodes and
+`get/list/create/update` on ConfigMaps in each configured internal namespace
+(the certificate catalog and the legacy broadcast journal). The standard
+CloudCore role already includes these privileges. Use an existing dedicated
+namespace for each and restrict ConfigMap writes there to CloudCore and
+trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
 rotations or revocations. A well-formed but incorrect history or binding can
 also affect revocation, especially after a restart when there is no trusted
 in-memory snapshot. The chart does not create the namespace or narrow the standard
-CloudCore role. Legacy watch, replay and query exclude ConfigMaps only in the
-configured catalog namespace and only with both the reserved
-`kubeedge-certsync-routes-` prefix and a `certsync.kubeedge.io/catalog` label
-of `routes-v1` or `bindings-v1`. When the feature is disabled, those ConfigMaps follow ordinary rules.
+CloudCore role. Legacy watch, replay and query exclude internal ConfigMaps in
+either configured namespace (`domainCertificateSyncNamespace` or
+`legacyBroadcastCertificateJournalNamespace`). An internal ConfigMap has both
+the `kubeedge-certsync-routes-` name prefix and a `certsync.kubeedge.io/catalog`
+label of `routes-v1` or `bindings-v1`. The journal namespace exclusion applies
+even when the dedicated certificate stream is disabled.
 The catalog contains route metadata, not private keys.
 
 This mode is for **dedicated AppSD domain certificate Secrets**: `configType` is
@@ -516,3 +520,80 @@ and generated inputs with the same Go toolchain as the build. CloudCore
 verification separately runs build, tests and `go vet`. These checks do not
 run the previous whole-repository `golangci-lint` gate. The old lint target
 can still be run independently in an environment with its dependencies.
+
+### Legacy broadcast certificate journal with on-demand checkpoints
+
+`modules.cloudHub.legacyBroadcastCertificateJournalNamespace` is an opt-in
+alternative for the existing `miku-agent` AppSD broadcast delivery path.
+It requires an explicit on-demand workload namespace and an existing,
+dedicated ConfigMap journal namespace. Configure it in the dedicated CloudCore
+YAML used for on-demand mode. It cannot cover a workload namespace that is
+also a source for the authenticated certificate stream.
+
+This mode leaves WebSocket admission and the EdgeController's existing
+recipient selection and broadcast payload and ACK unchanged. It does not enable
+the authenticated certificate stream or change that stream's authorization.
+After the route and source UID are admitted to the journal, the original
+legacy broadcast upsert is sent and acknowledged without a per-node
+ObjectSync lookup, create or status update. A covered update waits if its
+current route is not durable. It cannot fall back to creating an ObjectSync.
+The existing deletion path still cleans up any previously tracked records.
+Replies to explicit Secret queries are kept separate from asynchronous
+broadcasts. A query receives its original correlated reply if still admitted,
+or a correlated, keyless retry error if the response has been superseded or
+the journal cannot admit it. Reissue the query to get the current version.
+Neither response writes a per-node ObjectSync.
+
+The journal stores route metadata, not keys or per-node delivery state.
+For registered Ready edge Nodes it also supplies ACKed, **keyless** exact
+AppSD cache-key removals, including on reconnection. This does not provide
+offline reconciliation for Pod-mounted Secrets or the namespace/name-wide
+MetaServer row. Use only for dedicated AppSD broadcast certificates with no
+`nodeName` label. Ordinary and directed Secret deliveries stay unchanged.
+
+The legacy journal does not impose a route quota by default. To explicitly
+enable one, set `modules.cloudHub.legacyBroadcastCertificateJournalMaxRoutes`
+to an integer of at least 32. Omit it or set it to 0 for no quota. An explicit
+quota counts distinct historical routes, not live Secrets, and is split across
+32 buckets. A bucket can fill before the total is reached. Deleting a Secret
+does not reclaim its slot, and a key rotation on an already registered route
+can still proceed. If existing history exceeds any bucket's configured share,
+new registrations pause across all buckets.
+
+To recover from a full bucket, raise or remove the explicit limit in the
+CloudCore YAML for all participating replicas and roll out the configuration
+with the same journal namespace and ConfigMaps. Do not delete shards to
+reclaim space.
+Once a replica has durably registered the route, queued upserts retry and can
+deliver, and reconnecting nodes receive the current route on normal replay.
+Verify that the blocked counter stops increasing and that pending routes are
+ACKed. Whether or not a quota is configured, the historical routes accumulate,
+so account for the resulting revocation replay when sizing reconnect batches.
+
+Use one journal namespace for the participating replicas, distinct from
+CloudHub state, workload, and authenticated certificate namespaces. Restrict
+writes to trusted CloudCore operators. Keep history even during a rollback
+while offline edges may still hold older routes. Verify the journal is healthy,
+that real AppSD queries see new and rotated certificates, and that revoked
+exact keys disappear after reconnect. In the same test, check that a new
+domain and the first connection of a new Node create zero certificate
+ObjectSync records. Cleanup of existing records remains a separate action.
+
+Monitor `KeRuntime_CloudHub_legacy_certificate_journal_routes` for growth of
+verified historical routes, including retired routes. The gauge is per
+replica, so do not sum replicas sharing the same journal. During a refresh
+failure it retains the last verified count. The
+`KeRuntime_CloudHub_legacy_certificate_journal_healthy` gauge remains 1 if a
+reconcile succeeds but blocks new routes on quota. In that case
+`KeRuntime_CloudHub_legacy_certificate_journal_quota_blocked` is 1. A genuine
+refresh failure reports health 0. Set a capacity alert suited to the expected
+history and reconnect batches, even when there is no enforced quota.
+
+The `legacy_certificate_journal_wait`, `legacy_certificate_journal_quota_blocked`,
+`legacy_certificate_query_retry`, `legacy_certificate_ack_without_checkpoint`
+and `legacy_certificate_revoked` results in
+`KeRuntime_CloudHub_objectsync_delivery_events_total` track delivery behavior.
+All participating CloudCores must use consistent configuration before scaling
+the rollout. The standard Helm chart does not enable this on-demand profile.
+Configure both the journal namespace and optional quota in its dedicated
+CloudCore YAML.

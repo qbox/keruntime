@@ -129,6 +129,13 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 		}
 	}
 
+	if !deleted {
+		if handled, err := ns.sendJournaledLegacyBroadcast(copyMsg, msg, key, ref); handled {
+			delete(ns.checkpointRetries, key)
+			return err
+		}
+	}
+
 	retry := ns.checkpointRetries[key]
 	if retry.id != msg.GetID() {
 		retry = preparationRetry{id: msg.GetID(), expires: time.Now().Add(nextCheckpointPrepareWindow())}

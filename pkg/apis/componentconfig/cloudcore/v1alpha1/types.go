@@ -181,6 +181,18 @@ type CloudHub struct {
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
 	// point requests instead. This canary mode has no offline reconciliation.
 	ObjectSyncOnDemand bool `json:"objectSyncOnDemand,omitempty"`
+	// LegacyBroadcastCertificateJournalNamespace opts in to durable route-level
+	// tracking for the existing miku-agent broadcast Secret path. It requires
+	// CloudHub and EdgeController to be enabled, ObjectSyncOnDemand to be true,
+	// and ObjectSyncNamespace to name the workload namespace. The journal must
+	// be a DNS-1123 label distinct from the state, workload, and certificate catalog
+	// namespaces. Both journal and workload must be outside the dedicated stream's
+	// source namespaces. The dedicated stream keeps its own authentication.
+	LegacyBroadcastCertificateJournalNamespace string `json:"legacyBroadcastCertificateJournalNamespace,omitempty"`
+	// LegacyBroadcastCertificateJournalMaxRoutes limits new historical routes across 32 hash buckets.
+	// Zero imposes no route quota. Nonzero values require the journal namespace
+	// and must be at least 32. Raise or remove a quota without changing that namespace.
+	LegacyBroadcastCertificateJournalMaxRoutes int `json:"legacyBroadcastCertificateJournalMaxRoutes,omitempty"`
 	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
 	// Use a CloudCore-exclusive namespace. Empty keeps the default kubeedge namespace.
 	StateNamespace string `json:"stateNamespace,omitempty"`

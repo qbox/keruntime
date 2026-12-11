@@ -55,26 +55,29 @@ func validCertificatePayload(secret *corev1.Secret) bool {
 // informer must cover the configured Secret namespaces and be started by the
 // caller. The durable catalog is stored only in its configured namespace.
 type Controller struct {
-	sourceGeneration uint64 // atomically incremented by informer events
-	namespace        string
-	client           kubernetes.Interface
-	informer         cache.SharedIndexInformer
-	lister           corev1lister.SecretLister
-	indexed          bool
-	sourceNamespaces map[string]struct{}
-	routeLimit       int
-	reportStatus     func(bool)
-	dirty            chan struct{}
+	sourceGeneration   uint64 // atomically incremented by informer events
+	namespace          string
+	client             kubernetes.Interface
+	informer           cache.SharedIndexInformer
+	lister             corev1lister.SecretLister
+	indexed            bool
+	sourceNamespaces   map[string]struct{}
+	historyOnly        bool
+	routeLimit         int
+	reportStatus       func(bool)
+	reportLegacyStatus func(LegacyBroadcastJournalStatus)
+	dirty              chan struct{}
 
-	// Only accessed by the reconciliation goroutine. Keep no Secret data for
-	// quota-blocked sources across refreshes.
+	// Only accessed by the reconciliation goroutine.
 	catalog           *catalog
+	legacyRouteCount  int
 	settledCatalog    *catalog
 	settledGeneration uint64
-	blocked           map[sourceKey]confirmation
 	mu                sync.RWMutex
-	snapshot          *Snapshot
-	allowLive         bool // False after a failed refresh that could not validate the catalog.
+	// Published with the snapshot for journal admission. Never contains Secret data.
+	blocked   map[sourceKey]confirmation
+	snapshot  *Snapshot
+	allowLive bool // False after a failed refresh that could not validate the catalog.
 }
 
 // Option configures a certificate sync controller before it starts.
@@ -129,11 +132,18 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 		return []string{secret.Namespace, corev1.NamespaceAll}, nil
 	}}); err == nil {
 		c.indexed = true
+	} else if _, lookupErr := c.informer.GetIndexer().IndexKeys(managedSecretIndex, namespace); lookupErr == nil {
+		// The certificate stream and legacy journal share the Secret informer.
+		// Either controller can register their common index first.
+		c.indexed = true
 	} else {
 		klog.V(2).InfoS("Using filtered Secret lister for certificate sync", "reason", err)
 	}
 	if c.reportStatus != nil {
 		c.reportStatus(false)
+	}
+	if c.reportLegacyStatus != nil {
+		c.reportLegacyStatus(LegacyBroadcastJournalStatus{})
 	}
 
 	signal := func() {
@@ -217,8 +227,19 @@ func (c *Controller) Run(ctx context.Context) {
 	if !cache.WaitForCacheSync(ctx.Done(), c.informer.HasSynced) {
 		return
 	}
+	var legacyQuotaBlocked bool
 	refresh := func() {
-		if err := c.refreshObserved(ctx, true); err != nil && ctx.Err() == nil {
+		err := c.refreshObserved(ctx, true)
+		_, quotaOnly := err.(catalogQuotaError)
+		if c.historyOnly && quotaOnly {
+			if !legacyQuotaBlocked {
+				klog.InfoS("Legacy certificate journal quota is blocking new routes", "reason", err.Error())
+			}
+			legacyQuotaBlocked = true
+			return
+		}
+		legacyQuotaBlocked = false
+		if err != nil && ctx.Err() == nil {
 			klog.ErrorS(err, "Certificate sync refresh is degraded")
 		}
 	}
@@ -282,6 +303,12 @@ func (c *Controller) refreshObserved(ctx context.Context, skipStable bool) error
 	if c.reportStatus != nil {
 		c.reportStatus(err == nil)
 	}
+	if c.reportLegacyStatus != nil {
+		_, quotaOnly := err.(catalogQuotaError)
+		c.reportLegacyStatus(LegacyBroadcastJournalStatus{
+			Healthy: err == nil || quotaOnly, QuotaBlocked: quotaOnly, Routes: c.legacyRouteCount,
+		})
+	}
 	return err
 }
 
@@ -325,11 +352,12 @@ type refreshAttempt struct {
 }
 
 type confirmation struct {
-	cached  sourceState
-	binding binding
-	routes  []route
-	state   sourceState
-	live    secretWireBody
+	cached        sourceState
+	binding       binding
+	routes        []route
+	state         sourceState
+	live          secretWireBody
+	absentThrough uint64
 }
 
 func (f confirmation) covers(cached sourceState, routes []route, active binding) bool {
@@ -359,14 +387,27 @@ type sourceInput struct {
 	confirmation // The current observation and, once confirmed, the desired state.
 }
 
-func (s *sourceInput) confirm(secret *corev1.Secret) error {
+func (s *sourceInput) confirm(secret *corev1.Secret, historyOnly bool) error {
 	s.state = stateOf(secret)
 	if !s.state.deliverable {
+		return nil
+	}
+	if historyOnly {
+		if !legacyBroadcastRoute(s.state.route) {
+			return nil
+		}
+		// The planner needs an admission marker, not a serialized Secret.
+		// History-only snapshots categorically cannot deliver live bodies.
+		s.live = "history-only"
 		return nil
 	}
 	var err error
 	s.live, err = encodeLiveSecret(secret)
 	return err
+}
+
+func (c *Controller) canAdmitRoute(s sourceState) bool {
+	return s.deliverable && (!c.historyOnly || legacyBroadcastRoute(s.route))
 }
 
 func (c *Controller) ownsNamespace(namespace string) bool {
@@ -488,8 +529,9 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			input.old = previous.bySource[key]
 		}
 		if old := input.old; old != nil && old.state == input.cached && old.binding == input.binding && equalRoutes(old.routes, input.routes) &&
-			(!old.state.deliverable || old.live != "") {
-			input.state, input.live = old.state, old.live
+			(!c.canAdmitRoute(old.state) || old.live != "") &&
+			(!c.historyOnly || old.state.exists || old.absentThrough != 0) {
+			input.state, input.live, input.absentThrough = old.state, old.live, old.absentThrough
 		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && blocked.binding == input.binding && equalRoutes(blocked.routes, input.routes) &&
 			quota.blocks(blocked.state.route.bucket(), 0) {
 			if _, admitted := catalog.routes[blocked.state.route]; !admitted {
@@ -500,7 +542,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			// a fresh confirmation to obtain its live body.
 			needed = append(needed, input)
 		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes, input.binding) {
-			input.state, input.live = verified.state, verified.live
+			input.state, input.live, input.absentThrough = verified.state, verified.live, verified.absentThrough
 		} else {
 			needed = append(needed, input)
 		}
@@ -539,7 +581,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 
 	var pending []route
 	for _, input := range inputs {
-		if input.state.deliverable {
+		if c.canAdmitRoute(input.state) {
 			if _, registered := catalog.routes[input.state.route]; !registered {
 				pending = append(pending, input.state.route)
 			}
@@ -555,7 +597,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next := &Snapshot{revision: 1, bySource: make(map[sourceKey]*sourcePlan, len(keys))}
+	next := &Snapshot{revision: 1, historyOnly: c.historyOnly, bySource: make(map[sourceKey]*sourcePlan, len(keys))}
 	if previous != nil {
 		next.revision = previous.revision + 1
 	}
@@ -567,7 +609,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 		active := input.binding
 		var preserved route
 		var rejected bool
-		if input.state.deliverable {
+		if c.canAdmitRoute(input.state) {
 			r := input.state.route
 			if _, added := registered.added[r]; added {
 				routes = append(append([]route(nil), routes...), r)
@@ -616,13 +658,14 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			continue
 		}
 		if old := input.old; old != nil && old.state == input.state && old.binding == active &&
-			old.preserved == preserved && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") {
+			old.preserved == preserved && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") &&
+			old.absentThrough == input.absentThrough {
 			next.add(old)
 			continue
 		}
 		changed = true
 		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision,
-			binding: active, preserved: preserved})
+			binding: active, preserved: preserved, absentThrough: input.absentThrough})
 	}
 	if err := catalog.bindings.update(ctx, configMaps, bindingUpdates); err != nil {
 		return err
@@ -630,16 +673,19 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.blocked = blocked
 	if changed {
 		next.indexRecipients()
 	}
 	c.mu.Lock()
+	c.blocked = blocked
 	if changed {
 		c.snapshot = next
 	}
 	c.allowLive = true
 	c.mu.Unlock()
+	if c.historyOnly {
+		c.legacyRouteCount = len(catalog.routes) + len(registered.added)
+	}
 	if registered.overfull || registered.blocked > 0 {
 		return catalogQuotaError{fmt.Errorf("certificate route catalog quota (limit %d): %d new routes blocked; existing history above a bucket's share: %t",
 			c.routeLimit, registered.blocked, registered.overfull)}

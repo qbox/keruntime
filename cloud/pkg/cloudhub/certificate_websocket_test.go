@@ -122,7 +122,7 @@ func TestCertificateDeliveryOverMutualTLSWebSocket(t *testing.T) {
 	h := handler.NewMessageHandler(60, manager, syncClient, messages, catalog, nil, nil, nil,
 		func(state conn.ConnectionState, id string) session.CertificateAccess {
 			return certificateAccess(nodes.Lister(), nodesSynced, ca.Raw, state, id, pins)
-		}, nil)
+		}, nil, nil)
 	ws := server.NewWSServer(server.Options{AutoRoute: true, ConnNotify: h.HandleConnection}, api.WSServerOption{Path: "/"})
 	listener := httptest.NewUnstartedServer(ws)
 	tlsConfig := hubconfig.Configure{CloudHub: *config.Modules.CloudHub, Ca: ca.Raw, Cert: serverCert.Raw, Key: serverKeyDER}

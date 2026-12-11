@@ -168,15 +168,23 @@ func (md *messageDispatcher) dispatchDownstreamMessage(msg *beehivemodel.Message
 	}
 
 	pool := nodeSession.GetNodeMessagePool()
+	md.enqueueDownstreamMessage(nodeID, pool, msg)
+}
+
+func (md *messageDispatcher) enqueueDownstreamMessage(nodeID string, pool *common.NodeMessagePool, msg *beehivemodel.Message) {
 	if noAckRequired(msg) {
 		md.enqueueNoAckMessage(pool, msg)
-	} else {
-		if !md.withinReliableScope(msg) {
-			klog.V(2).InfoS("Skipping reliable message outside ObjectSync scope", "node", nodeID, "resource", msg.GetResource(), "scope", md.objectSyncNamespace)
-			return
-		}
-		md.enqueueAckMessage(nodeID, pool, msg)
+		return
 	}
+	if !md.withinReliableScope(msg) {
+		klog.V(2).InfoS("Skipping reliable message outside ObjectSync scope", "node", nodeID, "resource", msg.GetResource(), "scope", md.objectSyncNamespace)
+		return
+	}
+	if pool.LegacyCertificateQueryReply != nil && pool.LegacyCertificateQueryReply(msg) {
+		md.enqueueNoAckMessage(pool, msg)
+		return
+	}
+	md.enqueueAckMessage(nodeID, pool, msg)
 }
 
 // Never route a reliable namespaced message against an informer that cannot

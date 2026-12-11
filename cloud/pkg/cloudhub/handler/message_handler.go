@@ -53,7 +53,8 @@ func NewMessageHandler(
 	certificateSync *certsync.Controller,
 	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter,
 	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
-	enqueueNodeConnection func(nodeconnection.Event)) Handler {
+	enqueueNodeConnection func(nodeconnection.Event),
+	legacyBroadcast *session.LegacyBroadcastConfig) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -66,6 +67,7 @@ func NewMessageHandler(
 		certificateAccess:     certificateAccess,
 		enqueueNodeConnection: enqueueNodeConnection,
 		pointLookup:           dispatcher.CheckpointStore(),
+		legacyBroadcast:       legacyBroadcast,
 	}
 
 	// init handler that process upstream message
@@ -87,6 +89,7 @@ type messageHandler struct {
 	reliableClient                                                reliableclient.Interface
 	pointLookup                                                   *checkpoint.Store
 	certificateSync                                               *certsync.Controller
+	legacyBroadcast                                               *session.LegacyBroadcastConfig
 	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter
 	certificateAccess                                             func(conn.ConnectionState, string) session.CertificateAccess
 
@@ -176,6 +179,7 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	nodeSession.WithCheckpointStore(mh.pointLookup)
+	nodeSession.WithLegacyBroadcastJournal(mh.legacyBroadcast)
 	if mh.certificateSync != nil {
 		nodeSession.WithCertificateSync(mh.certificateSync, mh.certificateRate, mh.certificateRepairRate, mh.certificateRevokeRate)
 		nodeSession.SetCertificateAccess(access)

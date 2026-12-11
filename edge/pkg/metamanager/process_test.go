@@ -1997,3 +1997,42 @@ func TestProcessQuery(t *testing.T) {
 		}
 	})
 }
+
+func TestProcessSecretQueryRetryReplyIsForwardedWithoutCacheWrite(t *testing.T) {
+	manager := newMetaManager(true)
+	for _, name := range []string{ModuleNameEdgeHub, ModuleNameEdged} {
+		name := name
+		beehiveContext.AddModule(&common.ModuleInfo{ModuleName: name, ModuleType: common.MsgCtxTypeChannel})
+		t.Cleanup(func() { beehiveContext.Cleanup(name) })
+	}
+	beehiveContext.AddModuleGroup(ModuleNameEdgeHub, modules.HubGroup)
+	previous := dbm.DBAccess
+	dbm.DBAccess = beego.NewMockOrmer(gomock.NewController(t)) // No writes expected for an error.
+	t.Cleanup(func() { dbm.DBAccess = previous })
+
+	const reason = "certificate Secret changed or its journal is not ready; retry the query"
+	request := model.NewMessage("").BuildRouter(modules.EdgedModuleName, modules.MetaGroup,
+		"default/secret/media", model.QueryOperation)
+	manager.syncTransport = func(_ string, cloudRequest model.Message, _ time.Duration) (model.Message, error) {
+		response := model.NewMessage(cloudRequest.GetID()).
+			BuildRouter(cloudmodules.EdgeControllerModuleName, GroupResource, request.GetResource(), model.ResponseErrorOperation).
+			FillBody(reason)
+		return *response, nil
+	}
+	done := manager.processRemote(*request)
+	result := make(chan model.Message, 1)
+	go func() {
+		if msg, err := beehiveContext.Receive(ModuleNameEdged); err == nil {
+			result <- msg
+		}
+	}()
+	select {
+	case msg := <-result:
+		if msg.GetParentID() != request.GetID() || msg.GetOperation() != model.ResponseErrorOperation || msg.GetContent() != reason {
+			t.Fatalf("retry error not preserved by MetaManager: %s", msg.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not receive the retry error")
+	}
+	<-done
+}
