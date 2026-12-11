@@ -55,20 +55,22 @@ func validCertificatePayload(secret *corev1.Secret) bool {
 // informer must cover the configured Secret namespaces and be started by the
 // caller. The durable catalog is stored only in its configured namespace.
 type Controller struct {
-	sourceGeneration uint64 // atomically incremented by informer events
-	namespace        string
-	client           kubernetes.Interface
-	informer         cache.SharedIndexInformer
-	lister           corev1lister.SecretLister
-	indexed          bool
-	sourceNamespaces map[string]struct{}
-	historyOnly      bool
-	routeLimit       int
-	reportStatus     func(bool)
-	dirty            chan struct{}
+	sourceGeneration   uint64 // atomically incremented by informer events
+	namespace          string
+	client             kubernetes.Interface
+	informer           cache.SharedIndexInformer
+	lister             corev1lister.SecretLister
+	indexed            bool
+	sourceNamespaces   map[string]struct{}
+	historyOnly        bool
+	routeLimit         int
+	reportStatus       func(bool)
+	reportLegacyStatus func(LegacyBroadcastJournalStatus)
+	dirty              chan struct{}
 
 	// Only accessed by the reconciliation goroutine.
 	catalog           *catalog
+	legacyRouteCount  int
 	settledCatalog    *catalog
 	settledGeneration uint64
 	mu                sync.RWMutex
@@ -139,6 +141,9 @@ func New(namespace string, client kubernetes.Interface, secretInformer corev1inf
 	}
 	if c.reportStatus != nil {
 		c.reportStatus(false)
+	}
+	if c.reportLegacyStatus != nil {
+		c.reportLegacyStatus(LegacyBroadcastJournalStatus{})
 	}
 
 	signal := func() {
@@ -222,8 +227,19 @@ func (c *Controller) Run(ctx context.Context) {
 	if !cache.WaitForCacheSync(ctx.Done(), c.informer.HasSynced) {
 		return
 	}
+	var legacyQuotaBlocked bool
 	refresh := func() {
-		if err := c.refreshObserved(ctx, true); err != nil && ctx.Err() == nil {
+		err := c.refreshObserved(ctx, true)
+		_, quotaOnly := err.(catalogQuotaError)
+		if c.historyOnly && quotaOnly {
+			if !legacyQuotaBlocked {
+				klog.InfoS("Legacy certificate journal quota is blocking new routes", "reason", err.Error())
+			}
+			legacyQuotaBlocked = true
+			return
+		}
+		legacyQuotaBlocked = false
+		if err != nil && ctx.Err() == nil {
 			klog.ErrorS(err, "Certificate sync refresh is degraded")
 		}
 	}
@@ -286,6 +302,12 @@ func (c *Controller) refreshObserved(ctx context.Context, skipStable bool) error
 	}
 	if c.reportStatus != nil {
 		c.reportStatus(err == nil)
+	}
+	if c.reportLegacyStatus != nil {
+		_, quotaOnly := err.(catalogQuotaError)
+		c.reportLegacyStatus(LegacyBroadcastJournalStatus{
+			Healthy: err == nil || quotaOnly, QuotaBlocked: quotaOnly, Routes: c.legacyRouteCount,
+		})
 	}
 	return err
 }
@@ -520,7 +542,7 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			// a fresh confirmation to obtain its live body.
 			needed = append(needed, input)
 		} else if verified, ok := attempt.confirmed[key]; ok && verified.covers(input.cached, input.routes, input.binding) {
-			input.state, input.live = verified.state, verified.live
+			input.state, input.live, input.absentThrough = verified.state, verified.live, verified.absentThrough
 		} else {
 			needed = append(needed, input)
 		}
@@ -661,6 +683,9 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	}
 	c.allowLive = true
 	c.mu.Unlock()
+	if c.historyOnly {
+		c.legacyRouteCount = len(catalog.routes) + len(registered.added)
+	}
 	if registered.overfull || registered.blocked > 0 {
 		return catalogQuotaError{fmt.Errorf("certificate route catalog quota (limit %d): %d new routes blocked; existing history above a bucket's share: %t",
 			c.routeLimit, registered.blocked, registered.overfull)}

@@ -34,6 +34,9 @@ import (
 type NodeMessagePool struct {
 	InitTime      int64
 	ackMessagesMu sync.Mutex
+	// Set before the owning session is published. Query replies are keyed by
+	// message ID rather than sharing the UID slot of asynchronous updates.
+	LegacyCertificateQueryReply func(*beehivemodel.Message) bool
 	// AckMessageStore store message that will send to edge node
 	// and require acknowledgement from edge node.
 	AckMessageStore cache.Store

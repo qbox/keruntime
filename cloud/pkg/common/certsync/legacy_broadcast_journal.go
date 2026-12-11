@@ -28,15 +28,25 @@ type LegacyBroadcastJournal struct {
 	sourceNS   string
 }
 
+// LegacyBroadcastJournalStatus distinguishes quota pressure from a failed
+// reconciliation. Routes is the last successfully verified durable count.
+type LegacyBroadcastJournalStatus struct {
+	Healthy      bool
+	QuotaBlocked bool
+	Routes       int
+}
+
 // NewLegacyBroadcastJournal must be given a catalog namespace independent
 // of the dedicated certificate stream. Only its workload namespace is observed.
 // A zero maxRoutes does not cap historical routes.
-func NewLegacyBroadcastJournal(catalogNS, sourceNS string, maxRoutes int, kube kubernetes.Interface, secrets corev1informer.SecretInformer, report func(bool)) *LegacyBroadcastJournal {
+func NewLegacyBroadcastJournal(catalogNS, sourceNS string, maxRoutes int, kube kubernetes.Interface, secrets corev1informer.SecretInformer, report func(LegacyBroadcastJournalStatus)) *LegacyBroadcastJournal {
 	return &LegacyBroadcastJournal{
 		sourceNS: sourceNS,
 		controller: New(catalogNS, kube, secrets, WithSourceNamespaces([]string{sourceNS}),
-			WithRouteLimit(maxRoutes), WithStatusReporter(report),
-			func(c *Controller) { c.historyOnly = true }),
+			WithRouteLimit(maxRoutes), func(c *Controller) {
+				c.historyOnly = true
+				c.reportLegacyStatus = report
+			}),
 	}
 }
 
@@ -103,7 +113,10 @@ func (j *LegacyBroadcastJournal) Admission(s *corev1.Secret) LegacyBroadcastAdmi
 	if !c.allowLive || c.snapshot == nil {
 		return LegacyBroadcastPending
 	}
-	if blocked, ok := c.blocked[key]; ok && blocked.state == want {
+	// Capacity is charged for an unregistered route, not for a Secret UID
+	// or revision. An RV-only update on the same route still needs the
+	// slow retry until a reconcile observes more capacity or an append.
+	if blocked, ok := c.blocked[key]; ok && want.deliverable && blocked.state.route == want.route {
 		return LegacyBroadcastQuotaBlocked
 	}
 	if p == nil || p.live == "" || p.state != want ||

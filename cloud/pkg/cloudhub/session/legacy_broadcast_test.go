@@ -390,3 +390,83 @@ func TestLegacyBroadcastPendingRevocationDoesNotSpendRetryBudget(t *testing.T) {
 	run()
 	run() // Acknowledged work must not be replayed again at the same revision.
 }
+
+func TestLegacyBroadcastQueryRepliesCompleteWithoutObjectSync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := legacyBroadcastSecret("media", "media-uid")
+	second := first.DeepCopy()
+	second.ResourceVersion = "2"
+	second.Data["cert"] = []byte("rotated synthetic certificate")
+	kube := fake.NewSimpleClientset(first)
+	factory := informers.NewSharedInformerFactory(kube, 0)
+	secrets := factory.Core().V1().Secrets()
+	ready := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, secrets, nil)
+	unready := certsync.NewLegacyBroadcastJournal("unready", "default", 0, kube, secrets, nil)
+	factory.Start(ctx.Done())
+	go ready.Run(ctx)
+	observe := func(s *corev1.Secret, want certsync.LegacyBroadcastAdmission) {
+		t.Helper()
+		if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) {
+			return ready.Admission(s) == want, nil
+		}); err != nil {
+			t.Fatalf("admission=%v want %v: %v", ready.Admission(s), want, err)
+		}
+	}
+	observe(first, certsync.LegacyBroadcastAdmitted)
+
+	response := func(parent string, s *corev1.Secret) *beehivemodel.Message {
+		return beehivemodel.NewMessage(parent).SetResourceVersion(s.ResourceVersion).
+			BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource,
+				"node/edge-1/default/secret/media", beehivemodel.ResponseOperation).FillBody(s)
+	}
+	oldReply := response("query-before-rotation", first)
+	if _, err := kube.CoreV1().Secrets(first.Namespace).Update(ctx, second, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	observe(second, certsync.LegacyBroadcastAdmitted)
+
+	for _, tc := range []struct {
+		name      string
+		journal   *certsync.LegacyBroadcastJournal
+		reply     *beehivemodel.Message
+		wantError bool
+	}{
+		{"old response after rotation", ready, oldReply, true},
+		{"journal not ready", unready, response("query-during-outage", second), true},
+		{"retry after recovery", ready, response("query-after-retry", second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, conn, checkpoints := newCheckpointSession(t)
+			ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: tc.journal})
+			if !ns.nodeMessagePool.LegacyCertificateQueryReply(tc.reply) {
+				t.Fatal("response was not identified as an active certificate query")
+			}
+			enqueueNoAckMessage(ns.nodeMessagePool, tc.reply)
+			conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(wire *beehivemodel.Message) error {
+				if wire.GetParentID() != tc.reply.GetParentID() || wire.GetResource() != "default/secret/media" ||
+					wire.GetGroup() != edgeconst.GroupResource || wire.GetSource() != modules.EdgeControllerModuleName {
+					t.Fatalf("query response lost wire correlation: %s", wire.String())
+				}
+				if tc.wantError {
+					body, ok := wire.GetContent().(string)
+					if wire.GetOperation() != beehivemodel.ResponseErrorOperation || !ok ||
+						body != "certificate Secret changed or its journal is not ready; retry the query" || wire.GetResourceVersion() != "" {
+						t.Fatal("unavailable response did not return a keyless retry error")
+					}
+				} else if wire.GetOperation() != beehivemodel.ResponseOperation || wire.GetContent() != second {
+					t.Fatal("admitted query did not preserve the latest authorized response")
+				}
+				return nil // Query replies must not block waiting for a wire ACK.
+			}).Times(1)
+			if stop, err := ns.syncNoAckMessage(); stop || err != nil {
+				t.Fatalf("response stopped=%t err=%v", stop, err)
+			}
+			pool := ns.nodeMessagePool
+			if pool.NoAckMessageQueue.Len() != 0 || len(pool.NoAckMessageStore.List()) != 0 ||
+				pool.AckMessageQueue.Len() != 0 || len(checkpoints.Actions()) != 0 || len(ns.checkpointACKs) != 0 {
+				t.Fatal("completed query was retained, requeued, or touched ObjectSync")
+			}
+		})
+	}
+}

@@ -6,10 +6,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
+	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
 )
@@ -74,4 +78,39 @@ func TestOnDemandDispatcherScopeAndCoalescing(t *testing.T) {
 	d.enqueueAckMessage("edge", pool, del)
 	d.enqueueAckMessage("edge", pool, message("canary", "21", beehivemodel.UpdateOperation))
 	check(del)
+}
+
+func TestLegacyCertificateQueriesDoNotCoalesceWithBroadcasts(t *testing.T) {
+	d := NewOnDemandMessageDispatcher(nil, checkpoint.New(context.Background(), nil, "canary"), "canary").(*messageDispatcher)
+	pool := common.InitNodeMessagePool("edge")
+	defer pool.ShutDown()
+	node := session.NewNodeSession("edge", "project", "cloud", nil, 0, pool, nil)
+	kube := fake.NewSimpleClientset()
+	secrets := informers.NewSharedInformerFactory(kube, 0).Core().V1().Secrets()
+	node.WithLegacyBroadcastJournal(&session.LegacyBroadcastConfig{
+		Journal: certsync.NewLegacyBroadcastJournal("journal", "canary", 0, kube, secrets, nil),
+	})
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "canary", Name: "media", UID: "secret-uid",
+		Labels: map[string]string{"configType": "native", "appName": "miku-agent", "domain": "media.invalid"}}}
+	message := func(parent, version, operation string) *beehivemodel.Message {
+		return beehivemodel.NewMessage(parent).SetResourceVersion(version).
+			BuildRouter("edgecontroller", "resource", "node/edge/canary/secret/media", operation).FillBody(secret)
+	}
+	first := message("request-a", "1", beehivemodel.ResponseOperation)
+	second := message("request-b", "1", beehivemodel.ResponseOperation)
+	update := message("", "2", beehivemodel.UpdateOperation)
+	d.enqueueDownstreamMessage("edge", pool, first)
+	d.enqueueDownstreamMessage("edge", pool, update)
+	d.enqueueDownstreamMessage("edge", pool, second)
+	if pool.NoAckMessageQueue.Len() != 2 || pool.AckMessageQueue.Len() != 1 {
+		t.Fatal("the two query responses and the broadcast must remain independent")
+	}
+	for _, query := range []*beehivemodel.Message{first, second} {
+		if msg, err := pool.GetNoAckMessage(query.GetID()); err != nil || msg != query {
+			t.Fatalf("query %s was overwritten: %v", query.GetParentID(), err)
+		}
+	}
+	if msg, err := pool.GetAckMessage(string(secret.UID)); err != nil || msg != update {
+		t.Fatalf("broadcast was overwritten by a query: %v", err)
+	}
 }

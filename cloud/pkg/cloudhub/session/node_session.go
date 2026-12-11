@@ -334,9 +334,16 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 
 	klog.V(4).Infof("send message to node %s, %s, content %s", ns.nodeID, msg.String(), msg.Content)
 
-	common.TrimMessage(msg)
-
-	if err := ns.writeOrderedMessage(msg, nil); err != nil {
+	var errWrite error
+	if secret := ns.legacyCertificateQuerySecret(msg); secret != nil {
+		wire := common.DeepCopy(msg)
+		common.TrimMessage(wire)
+		errWrite = ns.sendLegacyCertificateQueryReply(wire, secret)
+	} else {
+		common.TrimMessage(msg)
+		errWrite = ns.writeOrderedMessage(msg, nil)
+	}
+	if err := errWrite; err != nil {
 		ns.SetTerminateErr(TransportErr)
 		return true, fmt.Errorf("send message to edge node %s err: %v", ns.nodeID, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
@@ -228,7 +229,9 @@ func TestLegacyJournalFullBucketIsNotOrdinaryPending(t *testing.T) {
 	}
 	kube := fake.NewSimpleClientset(first)
 	informer := informers.NewSharedInformerFactory(kube, 0).Core().V1().Secrets()
-	journal := NewLegacyBroadcastJournal(testCatalogNamespace, first.Namespace, catalogBuckets, kube, informer, nil) // One route per bucket.
+	var status LegacyBroadcastJournalStatus
+	journal := NewLegacyBroadcastJournal(testCatalogNamespace, first.Namespace, catalogBuckets, kube, informer,
+		func(s LegacyBroadcastJournalStatus) { status = s }) // One route per bucket.
 	if err := informer.Informer().GetStore().Add(first); err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +250,38 @@ func TestLegacyJournalFullBucketIsNotOrdinaryPending(t *testing.T) {
 	}
 	if got := journal.Admission(next); got != LegacyBroadcastQuotaBlocked {
 		t.Error("a full bucket was reported as ordinary pending")
+	}
+	if want := (LegacyBroadcastJournalStatus{Healthy: true, QuotaBlocked: true, Routes: 1}); status != want {
+		t.Fatalf("quota must be distinct from a refresh failure: got %+v want %+v", status, want)
+	}
+	newRV := next.DeepCopy()
+	newRV.ResourceVersion = "3"
+	revise(t, kube, informer.Informer().GetStore(), newRV)
+	if journal.Admission(newRV) != LegacyBroadcastQuotaBlocked {
+		t.Fatal("a new resourceVersion on the same full route fell back to fast pending")
+	}
+
+	// An explicitly unlimited journal still reports growth, even after the
+	// original route is retired and no longer refers to a live Secret.
+	journal.controller.routeLimit = 0
+	if err := kube.CoreV1().Secrets(first.Namespace).Delete(ctx, first.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := informer.Informer().GetStore().Delete(first); err != nil {
+		t.Fatal(err)
+	}
+	refresh(t, journal.controller)
+	if want := (LegacyBroadcastJournalStatus{Healthy: true, Routes: 2}); status != want {
+		t.Fatalf("unlimited journal should count durable history, not live Secrets: got %+v want %+v", status, want)
+	}
+	kube.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("catalog unavailable")
+	})
+	if err := journal.controller.refresh(ctx); err == nil {
+		t.Fatal("expected a real journal failure")
+	}
+	if want := (LegacyBroadcastJournalStatus{Routes: 2}); status != want {
+		t.Fatalf("real failure must disable health and keep the last verified count: got %+v want %+v", status, want)
 	}
 }
 
@@ -291,5 +326,57 @@ func TestLegacyJournalConfirmedDeletionDoesNotDiscardNewerUpsert(t *testing.T) {
 	refresh(t, c)
 	if j.Admission(newer) != LegacyBroadcastAdmitted {
 		t.Fatal("replacement did not resume delivery")
+	}
+}
+
+func TestLegacyJournalCASRetryPreservesAuthoritativeAbsence(t *testing.T) {
+	ctx := context.Background()
+	old := certificate("retired", legacyBroadcastApp, "old.invalid", "old-uid", "8")
+	kube := fake.NewSimpleClientset(old)
+	c, store := testControllerWithOptions(kube, []Option{func(c *Controller) { c.historyOnly = true }}, old)
+	journal := &LegacyBroadcastJournal{controller: c, sourceNS: old.Namespace}
+	refresh(t, c)
+	if err := store.Delete(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.CoreV1().Secrets(old.Namespace).Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	next := certificate("new", legacyBroadcastApp, "new.invalid", "new-uid", "10")
+	if err := store.Add(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kube.CoreV1().Secrets(next.Namespace).Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	confirmations := 0
+	kube.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListAction).GetListRestrictions().Fields.String() != "metadata.name=retired" {
+			return false, nil, nil
+		}
+		confirmations++
+		return true, &corev1.SecretList{ListMeta: metav1.ListMeta{ResourceVersion: "11"}}, nil
+	})
+	conflicts := 0
+	once := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicts != 0 {
+			return false, nil, nil
+		}
+		conflicts++
+		return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), "catalog shard", fmt.Errorf("retry"))
+	}
+	kube.PrependReactor("create", "configmaps", once)
+	kube.PrependReactor("update", "configmaps", once)
+	refresh(t, c)
+	if conflicts != 1 || confirmations != 1 {
+		t.Fatalf("retry did not exercise confirmation reuse: conflicts=%d, confirmations=%d", conflicts, confirmations)
+	}
+	if journal.Admission(old) != LegacyBroadcastSuperseded {
+		t.Fatal("CAS retry discarded the authoritative deletion bound")
+	}
+	refresh(t, c)
+	if confirmations != 1 {
+		t.Fatalf("settled deletion was re-read after CAS retry: %d", confirmations)
 	}
 }

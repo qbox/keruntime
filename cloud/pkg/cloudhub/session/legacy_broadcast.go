@@ -42,6 +42,9 @@ func (ns *NodeSession) WithLegacyBroadcastJournal(cfg *LegacyBroadcastConfig) {
 	ns.legacyBroadcast = cfg
 	if cfg != nil {
 		ns.legacySecretOrder = &legacySecretWriteOrder{}
+		ns.nodeMessagePool.LegacyCertificateQueryReply = ns.isLegacyCertificateQueryReply
+	} else {
+		ns.nodeMessagePool.LegacyCertificateQueryReply = nil
 	}
 }
 
@@ -97,6 +100,52 @@ func legacyBroadcastAdmissionError(admission certsync.LegacyBroadcastAdmission) 
 	}
 }
 
+// isLegacyCertificateQueryReply selects only a response the existing
+// EdgeController already authorized. It never obtains a different Secret or
+// changes the recipients. Validate the scope on the original node-prefixed path.
+func (ns *NodeSession) isLegacyCertificateQueryReply(msg *beehivemodel.Message) bool {
+	return ns.legacyCertificateQuerySecret(msg) != nil
+}
+
+func (ns *NodeSession) legacyCertificateQuerySecret(msg *beehivemodel.Message) *corev1.Secret {
+	cfg := ns.legacyBroadcast
+	if cfg == nil || cfg.Journal == nil || msg.GetOperation() != beehivemodel.ResponseOperation ||
+		msg.GetParentID() == "" || msg.GetSource() != modules.EdgeControllerModuleName || msg.GetGroup() != edgeconstants.GroupResource {
+		return nil
+	}
+	secret, ok := msg.GetContent().(*corev1.Secret)
+	if !ok || !cfg.Journal.Covers(secret) {
+		return nil
+	}
+	kind, kindErr := messagelayer.GetResourceType(*msg)
+	namespace, namespaceErr := messagelayer.GetNamespace(*msg)
+	name, nameErr := messagelayer.GetResourceName(*msg)
+	if kindErr != nil || namespaceErr != nil || nameErr != nil ||
+		kind != beehivemodel.ResourceTypeSecret || namespace != secret.Namespace || name != secret.Name {
+		return nil
+	}
+	return secret
+}
+
+// Queries complete exactly once on this session. Do not coalesce them with
+// broadcasts or wait indefinitely for admission. The error uses the original
+// query's parent ID and a keyless error operation so MetaManager won't cache it.
+func (ns *NodeSession) sendLegacyCertificateQueryReply(wire *beehivemodel.Message, secret *corev1.Secret) error {
+	err := ns.writeOrderedMessage(wire, func() error {
+		return legacyBroadcastAdmissionError(ns.legacyBroadcast.Journal.Admission(secret))
+	})
+	if !errors.Is(err, errCertificateSuperseded) && !errors.Is(err, errLegacyJournalQuota) && !errors.Is(err, errLegacyJournalPending) {
+		return err
+	}
+	reply := beehivemodel.NewErrorMessage(wire, "certificate Secret changed or its journal is not ready; retry the query").
+		SetRoute(wire.GetSource(), wire.GetGroup()).SetType(wire.GetType())
+	if err := ns.writeOrderedMessage(reply, nil); err != nil {
+		return err
+	}
+	monitor.ObjectSyncDeliveryEvents.WithLabelValues("legacy_certificate_query_retry").Inc()
+	return nil
+}
+
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
 // selected legacy message. It does not create another live delivery path.
 func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference) (bool, error) {
@@ -123,6 +172,12 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 	}
 	if !ns.isCurrentMessage(key, original) {
 		return true, nil
+	}
+	// Defensive handling if a query response was routed to the ACK queue.
+	if ns.isLegacyCertificateQueryReply(original) {
+		err := ns.sendLegacyCertificateQueryReply(wire, secret)
+		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
+		return true, err
 	}
 	check := func() error {
 		if !ns.isCurrentMessage(key, original) {

@@ -64,6 +64,9 @@ func (c *secrets) Get(name string) (*api.Secret, error) {
 		return nil, fmt.Errorf("parse message to secret failed, err: %v", err)
 	}
 
+	if msg.GetOperation() == model.ResponseErrorOperation {
+		return nil, fmt.Errorf("get secret from metaManager failed: %s", content)
+	}
 	if msg.GetOperation() == model.ResponseOperation && msg.GetSource() == modules.MetaManagerModuleName {
 		return handleSecretFromMetaDB(content)
 	}

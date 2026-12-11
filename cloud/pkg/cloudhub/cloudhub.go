@@ -45,6 +45,13 @@ type cloudHub struct {
 
 var _ core.Module = (*cloudHub)(nil)
 
+func boolGauge(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queue, objectSyncInformer syncinformers.ObjectSyncInformer) *cloudHub {
 	sessionManager := sessionmanager.NewSessionManager(modules)
 
@@ -118,17 +125,17 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	var legacy *session.LegacyBroadcastConfig
 	monitor.LegacyCertificateJournalHealthy.Set(-1)
+	monitor.LegacyCertificateJournalQuotaBlocked.Set(0)
+	monitor.LegacyCertificateJournalRoutes.Set(0)
 	if jns := modules.CloudHub.LegacyBroadcastCertificateJournalNamespace; jns != "" && modules.CloudHub.Enable {
 		core := informers.GetInformersManager().GetKubeInformerFactory().Core().V1()
 		nodes := core.Nodes()
 		lister, synced := nodes.Lister(), nodes.Informer().HasSynced
 		legacy = &session.LegacyBroadcastConfig{
-			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(healthy bool) {
-				if healthy {
-					monitor.LegacyCertificateJournalHealthy.Set(1)
-				} else {
-					monitor.LegacyCertificateJournalHealthy.Set(0)
-				}
+			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(status certsync.LegacyBroadcastJournalStatus) {
+				monitor.LegacyCertificateJournalHealthy.Set(boolGauge(status.Healthy))
+				monitor.LegacyCertificateJournalQuotaBlocked.Set(boolGauge(status.QuotaBlocked))
+				monitor.LegacyCertificateJournalRoutes.Set(float64(status.Routes))
 			}),
 			Revocations: rate.NewLimiter(100, 20),
 			Eligible: func(node string) bool {

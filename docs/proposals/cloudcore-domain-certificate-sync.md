@@ -531,13 +531,18 @@ YAML used for on-demand mode. It cannot cover a workload namespace that is
 also a source for the authenticated certificate stream.
 
 This mode leaves WebSocket admission and the EdgeController's existing
-recipient selection, wire payload and ACK unchanged. It does not enable
+recipient selection and broadcast payload and ACK unchanged. It does not enable
 the authenticated certificate stream or change that stream's authorization.
 After the route and source UID are admitted to the journal, the original
 legacy broadcast upsert is sent and acknowledged without a per-node
 ObjectSync lookup, create or status update. A covered update waits if its
 current route is not durable. It cannot fall back to creating an ObjectSync.
 The existing deletion path still cleans up any previously tracked records.
+Replies to explicit Secret queries are kept separate from asynchronous
+broadcasts. A query receives its original correlated reply if still admitted,
+or a correlated, keyless retry error if the response has been superseded or
+the journal cannot admit it. Reissue the query to get the current version.
+Neither response writes a per-node ObjectSync.
 
 The journal stores route metadata, not keys or per-node delivery state.
 For registered Ready edge Nodes it also supplies ACKed, **keyless** exact
@@ -574,8 +579,21 @@ exact keys disappear after reconnect. In the same test, check that a new
 domain and the first connection of a new Node create zero certificate
 ObjectSync records. Cleanup of existing records remains a separate action.
 
-Monitor `KeRuntime_CloudHub_legacy_certificate_journal_healthy` and the
-`legacy_certificate_journal_wait`, `legacy_certificate_journal_quota_blocked`,
-`legacy_certificate_ack_without_checkpoint` and `legacy_certificate_revoked`
-results in `KeRuntime_CloudHub_objectsync_delivery_events_total`. All participating
-CloudCores must use consistent configuration before scaling the rollout.
+Monitor `KeRuntime_CloudHub_legacy_certificate_journal_routes` for growth of
+verified historical routes, including retired routes. The gauge is per
+replica, so do not sum replicas sharing the same journal. During a refresh
+failure it retains the last verified count. The
+`KeRuntime_CloudHub_legacy_certificate_journal_healthy` gauge remains 1 if a
+reconcile succeeds but blocks new routes on quota. In that case
+`KeRuntime_CloudHub_legacy_certificate_journal_quota_blocked` is 1. A genuine
+refresh failure reports health 0. Set a capacity alert suited to the expected
+history and reconnect batches, even when there is no enforced quota.
+
+The `legacy_certificate_journal_wait`, `legacy_certificate_journal_quota_blocked`,
+`legacy_certificate_query_retry`, `legacy_certificate_ack_without_checkpoint`
+and `legacy_certificate_revoked` results in
+`KeRuntime_CloudHub_objectsync_delivery_events_total` track delivery behavior.
+All participating CloudCores must use consistent configuration before scaling
+the rollout. The standard Helm chart does not enable this on-demand profile.
+Configure both the journal namespace and optional quota in its dedicated
+CloudCore YAML.
