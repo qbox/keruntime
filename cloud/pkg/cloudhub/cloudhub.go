@@ -123,7 +123,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		nodes := core.Nodes()
 		lister, synced := nodes.Lister(), nodes.Informer().HasSynced
 		legacy = &session.LegacyBroadcastConfig{
-			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, client.GetKubeClient(), core.Secrets(), func(healthy bool) {
+			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(healthy bool) {
 				if healthy {
 					monitor.LegacyCertificateJournalHealthy.Set(1)
 				} else {

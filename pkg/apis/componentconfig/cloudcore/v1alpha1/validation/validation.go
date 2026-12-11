@@ -105,8 +105,18 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	allErrs := field.ErrorList{}
+	journalPath := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalNamespace")
+	if n := c.LegacyBroadcastCertificateJournalMaxRoutes; n != 0 {
+		limitPath := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalMaxRoutes")
+		if c.LegacyBroadcastCertificateJournalNamespace == "" {
+			allErrs = append(allErrs, field.Required(journalPath, "required when a journal route limit is configured"))
+		}
+		if n < 32 {
+			allErrs = append(allErrs, field.Invalid(limitPath, n, "must be at least 32 (one slot per hash bucket), or zero for no route quota"))
+		}
+	}
 	if ns := c.LegacyBroadcastCertificateJournalNamespace; ns != "" {
-		path := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalNamespace")
+		path := journalPath
 		if !c.Enable || !c.ObjectSyncOnDemand || c.ObjectSyncNamespace == "" {
 			allErrs = append(allErrs, field.Forbidden(path, "requires CloudHub and namespaced on-demand ObjectSync"))
 		}

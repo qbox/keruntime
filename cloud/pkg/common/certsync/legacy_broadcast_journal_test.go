@@ -2,13 +2,16 @@ package certsync
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
@@ -18,7 +21,10 @@ func TestLegacyJournalSharesManagedSecretIndex(t *testing.T) {
 	kube := fake.NewSimpleClientset()
 	secrets := informers.NewSharedInformerFactory(kube, 0).Core().V1().Secrets()
 	stream := New(testCatalogNamespace, kube, secrets, WithSourceNamespaces([]string{"stream-sources"}))
-	journal := NewLegacyBroadcastJournal("journal", "workload", kube, secrets, nil)
+	journal := NewLegacyBroadcastJournal("journal", "workload", 0, kube, secrets, nil)
+	if journal.controller.routeLimit != 0 {
+		t.Fatal("legacy delivery should not have an implicit route quota")
+	}
 	if !stream.indexed || !journal.controller.indexed {
 		t.Fatal("both controllers must use the shared managed Secret index")
 	}
@@ -32,11 +38,11 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	options := []Option{func(c *Controller) { c.historyOnly = true }}
 	c, informerStore := testControllerWithOptions(kube, options, a)
 	j := &LegacyBroadcastJournal{controller: c, sourceNS: a.Namespace}
-	if j.Admit(a) {
+	if j.Admission(a) == LegacyBroadcastAdmitted {
 		t.Fatal("admitted before durable publication")
 	}
 	first := refresh(t, c)
-	if !j.Admit(a) {
+	if j.Admission(a) != LegacyBroadcastAdmitted {
 		t.Fatal("first broadcast not admitted")
 	}
 	id := SourceID{Namespace: a.Namespace, Name: a.Name}
@@ -52,7 +58,7 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	relabel.ResourceVersion = "2"
 	revise(t, kube, informerStore, relabel)
 	refresh(t, c)
-	if j.Admit(a) || !j.Admit(relabel) {
+	if j.Admission(a) == LegacyBroadcastAdmitted || j.Admission(relabel) != LegacyBroadcastAdmitted {
 		t.Fatal("admitted the wrong route revision")
 	}
 	oldPlan := j.Revocations()
@@ -61,7 +67,7 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	err := oldPlan.Visit(node, id, func(item LegacyBroadcastRevocation) error {
 		old = item
 		n++
-		if !oldPlan.StillRetired(node, item) {
+		if oldPlan.Admission(node, item) != LegacyBroadcastAdmitted {
 			t.Fatal("old suffix not eligible for deletion")
 		}
 		return item.Message(node, func(msg *beehivemodel.Message) error {
@@ -87,7 +93,7 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	if err := informerStore.Add(relabel); err != nil {
 		t.Fatal(err)
 	}
-	if !oldPlan.StillRetired(node, old) {
+	if oldPlan.Admission(node, old) != LegacyBroadcastAdmitted {
 		t.Fatal("revocation did not resume at the same revision after informer recovery")
 	}
 	// Reusing a suffix must fence a deletion captured before the informer
@@ -114,7 +120,7 @@ func TestLegacyJournalOnlyReplaysExactKeylessRetirement(t *testing.T) {
 	post := journal.Revocations()
 	seen := 0
 	if err := post.Visit("edge-first-join", id, func(r LegacyBroadcastRevocation) error {
-		if !post.StillRetired("edge-first-join", r) {
+		if post.Admission("edge-first-join", r) != LegacyBroadcastAdmitted {
 			t.Fatal("lost offline revocation after CloudCore restart")
 		}
 		seen++
@@ -180,7 +186,7 @@ func TestLegacyJournalIncompleteReplacementRevokesOnlyAnOldUID(t *testing.T) {
 				got := 0
 				if err := plan.Visit("edge-a", SourceID{Namespace: a.Namespace, Name: a.Name}, func(r LegacyBroadcastRevocation) error {
 					got++
-					if !plan.StillRetired("edge-a", r) {
+					if plan.Admission("edge-a", r) != LegacyBroadcastAdmitted {
 						t.Fatal("replacement kept an obsolete route live")
 					}
 					return nil
@@ -207,5 +213,83 @@ func TestLegacyJournalDistinguishesInformerLagAndSupersededRouting(t *testing.T)
 	revise(t, kube, store, directed)
 	if got := j.Admission(a); got != LegacyBroadcastSuperseded {
 		t.Fatalf("newer observed directed routing should supersede the old broadcast before another journal refresh: %v", got)
+	}
+}
+
+func TestLegacyJournalFullBucketIsNotOrdinaryPending(t *testing.T) {
+	ctx := context.Background()
+	first := certificate("cert", legacyBroadcastApp, "old.invalid", "old-uid", "1")
+	var next *corev1.Secret
+	for i := 0; ; i++ {
+		next = certificate(fmt.Sprintf("next-%d", i), legacyBroadcastApp, "new.invalid", "new-uid", "2")
+		if stateOf(first).route.bucket() == stateOf(next).route.bucket() {
+			break
+		}
+	}
+	kube := fake.NewSimpleClientset(first)
+	informer := informers.NewSharedInformerFactory(kube, 0).Core().V1().Secrets()
+	journal := NewLegacyBroadcastJournal(testCatalogNamespace, first.Namespace, catalogBuckets, kube, informer, nil) // One route per bucket.
+	if err := informer.Informer().GetStore().Add(first); err != nil {
+		t.Fatal(err)
+	}
+	refresh(t, journal.controller)
+	if _, err := kube.CoreV1().Secrets(next.Namespace).Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := informer.Informer().GetStore().Add(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := journal.controller.refresh(ctx).(catalogQuotaError); !ok {
+		t.Fatal("a second route in the same bucket should hit quota")
+	}
+	if journal.Admission(first) != LegacyBroadcastAdmitted {
+		t.Fatal("reaching quota should not block an existing route")
+	}
+	if got := journal.Admission(next); got != LegacyBroadcastQuotaBlocked {
+		t.Error("a full bucket was reported as ordinary pending")
+	}
+}
+
+func TestLegacyJournalConfirmedDeletionDoesNotDiscardNewerUpsert(t *testing.T) {
+	ctx := context.Background()
+	first := certificate("cert", legacyBroadcastApp, "old.invalid", "old-uid", "8")
+	kube := fake.NewSimpleClientset(first)
+	c, store := testControllerWithOptions(kube, []Option{func(c *Controller) { c.historyOnly = true }}, first)
+	j := &LegacyBroadcastJournal{controller: c, sourceNS: first.Namespace}
+	refresh(t, c)
+	if err := store.Delete(first); err != nil {
+		t.Fatal(err)
+	}
+	if got := j.Admission(first); got != LegacyBroadcastPending {
+		t.Fatalf("informer NotFound alone is not proof of deletion: %v", got)
+	}
+	if err := kube.CoreV1().Secrets(first.Namespace).Delete(ctx, first.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	kube.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.ListAction).GetListRestrictions().Fields.String() != "metadata.name=cert" {
+			return false, nil, nil
+		}
+		return true, &corev1.SecretList{ListMeta: metav1.ListMeta{ResourceVersion: "10"}}, nil
+	})
+	refresh(t, c)
+	old := first.DeepCopy()
+	old.ResourceVersion = "9" // This upsert was not admitted before deletion.
+	if got := j.Admission(old); got != LegacyBroadcastSuperseded {
+		t.Errorf("confirmed deletion should retire the queued old version: %v", got)
+	}
+	newer := certificate(first.Name, legacyBroadcastApp, "new.invalid", "new-uid", "11")
+	if got := j.Admission(newer); got != LegacyBroadcastPending {
+		t.Fatalf("recreated Secret ahead of the informer was superseded: %v", got)
+	}
+	if _, err := kube.CoreV1().Secrets(newer.Namespace).Create(ctx, newer, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(newer); err != nil {
+		t.Fatal(err)
+	}
+	refresh(t, c)
+	if j.Admission(newer) != LegacyBroadcastAdmitted {
+		t.Fatal("replacement did not resume delivery")
 	}
 }

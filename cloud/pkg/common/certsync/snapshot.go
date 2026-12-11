@@ -28,13 +28,14 @@ type Snapshot struct {
 }
 
 type sourcePlan struct {
-	key       sourceKey
-	routes    []route
-	state     sourceState
-	live      secretWireBody
-	changed   uint64
-	binding   binding
-	preserved route // Current edge cache to leave untouched on rejected relabel; never replayed.
+	key           sourceKey
+	routes        []route
+	state         sourceState
+	live          secretWireBody
+	changed       uint64
+	binding       binding
+	preserved     route  // Current edge cache to leave untouched on rejected relabel; never replayed.
+	absentThrough uint64 // A journal source was absent in an authoritative list at this revision.
 }
 
 func (s *Snapshot) add(p *sourcePlan) {

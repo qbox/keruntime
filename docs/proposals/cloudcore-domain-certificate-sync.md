@@ -44,10 +44,12 @@ when the latter defaults to `kubeedge`. `domainCertificateSyncMaxRoutes` must be
 cluster-wide Secret informer, so it needs cluster-wide Secret `list/watch`
 and `get` on the allowlisted source Secrets. Do not restrict Secret
 `list/watch` to the allowlist or the shared informer and legacy Secret
-delivery will fail. It also needs `list/watch` on Nodes and
-`get/list/create/update` on ConfigMaps in the catalog namespace. The standard
-CloudCore role already includes these privileges. Use an existing dedicated namespace and restrict
-ConfigMap writes there to CloudCore and trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
+delivery will fail. CloudCore also needs `list/watch` on Nodes and
+`get/list/create/update` on ConfigMaps in each configured internal namespace
+(the certificate catalog and the legacy broadcast journal). The standard
+CloudCore role already includes these privileges. Use an existing dedicated
+namespace for each and restrict ConfigMap writes there to CloudCore and
+trusted operators. Treat catalog writes as control-plane access. An invalid shard can stop new
 rotations or revocations. A well-formed but incorrect history or binding can
 also affect revocation, especially after a restart when there is no trusted
 in-memory snapshot. The chart does not create the namespace or narrow the standard
@@ -524,8 +526,9 @@ can still be run independently in an environment with its dependencies.
 `modules.cloudHub.legacyBroadcastCertificateJournalNamespace` is an opt-in
 alternative for the existing `miku-agent` AppSD broadcast delivery path.
 It requires an explicit on-demand workload namespace and an existing,
-dedicated ConfigMap journal namespace. It cannot cover a workload namespace
-that is also a source for the authenticated certificate stream.
+dedicated ConfigMap journal namespace. Configure it in the dedicated CloudCore
+YAML used for on-demand mode. It cannot cover a workload namespace that is
+also a source for the authenticated certificate stream.
 
 This mode leaves WebSocket admission and the EdgeController's existing
 recipient selection, wire payload and ACK unchanged. It does not enable
@@ -543,6 +546,25 @@ offline reconciliation for Pod-mounted Secrets or the namespace/name-wide
 MetaServer row. Use only for dedicated AppSD broadcast certificates with no
 `nodeName` label. Ordinary and directed Secret deliveries stay unchanged.
 
+The legacy journal does not impose a route quota by default. To explicitly
+enable one, set `modules.cloudHub.legacyBroadcastCertificateJournalMaxRoutes`
+to an integer of at least 32. Omit it or set it to 0 for no quota. An explicit
+quota counts distinct historical routes, not live Secrets, and is split across
+32 buckets. A bucket can fill before the total is reached. Deleting a Secret
+does not reclaim its slot, and a key rotation on an already registered route
+can still proceed. If existing history exceeds any bucket's configured share,
+new registrations pause across all buckets.
+
+To recover from a full bucket, raise or remove the explicit limit in the
+CloudCore YAML for all participating replicas and roll out the configuration
+with the same journal namespace and ConfigMaps. Do not delete shards to
+reclaim space.
+Once a replica has durably registered the route, queued upserts retry and can
+deliver, and reconnecting nodes receive the current route on normal replay.
+Verify that the blocked counter stops increasing and that pending routes are
+ACKed. Whether or not a quota is configured, the historical routes accumulate,
+so account for the resulting revocation replay when sizing reconnect batches.
+
 Use one journal namespace for the participating replicas, distinct from
 CloudHub state, workload, and authenticated certificate namespaces. Restrict
 writes to trusted CloudCore operators. Keep history even during a rollback
@@ -553,7 +575,7 @@ domain and the first connection of a new Node create zero certificate
 ObjectSync records. Cleanup of existing records remains a separate action.
 
 Monitor `KeRuntime_CloudHub_legacy_certificate_journal_healthy` and the
-`legacy_certificate_journal_wait`, `legacy_certificate_ack_without_checkpoint`
-and `legacy_certificate_revoked` results in
-`KeRuntime_CloudHub_objectsync_delivery_events_total`. All participating
+`legacy_certificate_journal_wait`, `legacy_certificate_journal_quota_blocked`,
+`legacy_certificate_ack_without_checkpoint` and `legacy_certificate_revoked`
+results in `KeRuntime_CloudHub_objectsync_delivery_events_total`. All participating
 CloudCores must use consistent configuration before scaling the rollout.

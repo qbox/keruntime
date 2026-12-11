@@ -30,11 +30,12 @@ type LegacyBroadcastJournal struct {
 
 // NewLegacyBroadcastJournal must be given a catalog namespace independent
 // of the dedicated certificate stream. Only its workload namespace is observed.
-func NewLegacyBroadcastJournal(catalogNS, sourceNS string, kube kubernetes.Interface, secrets corev1informer.SecretInformer, report func(bool)) *LegacyBroadcastJournal {
+// A zero maxRoutes does not cap historical routes.
+func NewLegacyBroadcastJournal(catalogNS, sourceNS string, maxRoutes int, kube kubernetes.Interface, secrets corev1informer.SecretInformer, report func(bool)) *LegacyBroadcastJournal {
 	return &LegacyBroadcastJournal{
 		sourceNS: sourceNS,
 		controller: New(catalogNS, kube, secrets, WithSourceNamespaces([]string{sourceNS}),
-			WithRouteLimit(10000), WithStatusReporter(report),
+			WithRouteLimit(maxRoutes), WithStatusReporter(report),
 			func(c *Controller) { c.historyOnly = true }),
 	}
 }
@@ -50,18 +51,15 @@ func (j *LegacyBroadcastJournal) Covers(s *corev1.Secret) bool {
 }
 
 // LegacyBroadcastAdmission reports whether a journaled message can be sent,
-// needs another check, or has been superseded by a newer source plan or state.
+// needs another check, is obsolete, or is blocked by the route quota.
 type LegacyBroadcastAdmission uint8
 
 const (
 	LegacyBroadcastPending LegacyBroadcastAdmission = iota
 	LegacyBroadcastAdmitted
 	LegacyBroadcastSuperseded
+	LegacyBroadcastQuotaBlocked
 )
-
-func (j *LegacyBroadcastJournal) Admit(s *corev1.Secret) bool {
-	return j.Admission(s) == LegacyBroadcastAdmitted
-}
 
 // Admission observes whether the existing legacy message's scope and UID
 // are journaled. It returns no recipient or payload authority.
@@ -73,10 +71,21 @@ func (j *LegacyBroadcastJournal) Admission(s *corev1.Secret) LegacyBroadcastAdmi
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	want := stateOf(s)
+	key := sourceKey{namespace: s.Namespace, name: s.Name}
+	var p *sourcePlan
+	if c.snapshot != nil {
+		p = c.snapshot.bySource[key]
+	}
 	cur, err := c.lister.Secrets(s.Namespace).Get(s.Name)
 	if err != nil {
-		// An informer NotFound alone cannot distinguish a newer message
-		// ahead of its watch event from an already deleted Secret.
+		// NotFound alone can also mean that a new same-name Secret is
+		// ahead of the informer. Discard only versions covered by an
+		// authoritative observation of absence.
+		if apierrors.IsNotFound(err) && p != nil && !p.state.exists {
+			if rv := numericResourceVersion(want.version); rv != 0 && rv <= p.absentThrough {
+				return LegacyBroadcastSuperseded
+			}
+		}
 		return LegacyBroadcastPending
 	}
 	current := stateOf(cur)
@@ -94,7 +103,9 @@ func (j *LegacyBroadcastJournal) Admission(s *corev1.Secret) LegacyBroadcastAdmi
 	if !c.allowLive || c.snapshot == nil {
 		return LegacyBroadcastPending
 	}
-	p := c.snapshot.bySource[sourceKey{namespace: s.Namespace, name: s.Name}]
+	if blocked, ok := c.blocked[key]; ok && blocked.state == want {
+		return LegacyBroadcastQuotaBlocked
+	}
 	if p == nil || p.live == "" || p.state != want ||
 		p.binding.UID != s.UID || p.binding.Route != p.state.route {
 		return LegacyBroadcastPending
@@ -108,8 +119,11 @@ type LegacyBroadcastRevocations struct {
 }
 
 func (j *LegacyBroadcastJournal) Revocations() *LegacyBroadcastRevocations {
-	if s := j.controller.Snapshot(); s != nil {
-		return &LegacyBroadcastRevocations{plan: s, journal: j}
+	c := j.controller
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.allowLive && c.snapshot != nil {
+		return &LegacyBroadcastRevocations{plan: c.snapshot, journal: j}
 	}
 	return nil
 }
@@ -197,8 +211,4 @@ func (p *LegacyBroadcastRevocations) Admission(node string, r LegacyBroadcastRev
 		return LegacyBroadcastPending
 	}
 	return LegacyBroadcastAdmitted
-}
-
-func (p *LegacyBroadcastRevocations) StillRetired(node string, r LegacyBroadcastRevocation) bool {
-	return p.Admission(node, r) == LegacyBroadcastAdmitted
 }

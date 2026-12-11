@@ -67,15 +67,15 @@ type Controller struct {
 	reportStatus     func(bool)
 	dirty            chan struct{}
 
-	// Only accessed by the reconciliation goroutine. Keep no Secret data for
-	// quota-blocked sources across refreshes.
+	// Only accessed by the reconciliation goroutine.
 	catalog           *catalog
 	settledCatalog    *catalog
 	settledGeneration uint64
-	blocked           map[sourceKey]confirmation
 	mu                sync.RWMutex
-	snapshot          *Snapshot
-	allowLive         bool // False after a failed refresh that could not validate the catalog.
+	// Published with the snapshot for journal admission. Never contains Secret data.
+	blocked   map[sourceKey]confirmation
+	snapshot  *Snapshot
+	allowLive bool // False after a failed refresh that could not validate the catalog.
 }
 
 // Option configures a certificate sync controller before it starts.
@@ -330,11 +330,12 @@ type refreshAttempt struct {
 }
 
 type confirmation struct {
-	cached  sourceState
-	binding binding
-	routes  []route
-	state   sourceState
-	live    secretWireBody
+	cached        sourceState
+	binding       binding
+	routes        []route
+	state         sourceState
+	live          secretWireBody
+	absentThrough uint64
 }
 
 func (f confirmation) covers(cached sourceState, routes []route, active binding) bool {
@@ -506,8 +507,9 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			input.old = previous.bySource[key]
 		}
 		if old := input.old; old != nil && old.state == input.cached && old.binding == input.binding && equalRoutes(old.routes, input.routes) &&
-			(!c.canAdmitRoute(old.state) || old.live != "") {
-			input.state, input.live = old.state, old.live
+			(!c.canAdmitRoute(old.state) || old.live != "") &&
+			(!c.historyOnly || old.state.exists || old.absentThrough != 0) {
+			input.state, input.live, input.absentThrough = old.state, old.live, old.absentThrough
 		} else if blocked, ok := c.blocked[key]; ok && blocked.cached == input.cached && blocked.binding == input.binding && equalRoutes(blocked.routes, input.routes) &&
 			quota.blocks(blocked.state.route.bucket(), 0) {
 			if _, admitted := catalog.routes[blocked.state.route]; !admitted {
@@ -634,13 +636,14 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 			continue
 		}
 		if old := input.old; old != nil && old.state == input.state && old.binding == active &&
-			old.preserved == preserved && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") {
+			old.preserved == preserved && equalRoutes(old.routes, routes) && (old.live == "") == (live == "") &&
+			old.absentThrough == input.absentThrough {
 			next.add(old)
 			continue
 		}
 		changed = true
 		next.add(&sourcePlan{key: input.key, routes: routes, state: input.state, live: live, changed: next.revision,
-			binding: active, preserved: preserved})
+			binding: active, preserved: preserved, absentThrough: input.absentThrough})
 	}
 	if err := catalog.bindings.update(ctx, configMaps, bindingUpdates); err != nil {
 		return err
@@ -648,11 +651,11 @@ func (c *Controller) reconcile(ctx context.Context, attempt *refreshAttempt) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.blocked = blocked
 	if changed {
 		next.indexRecipients()
 	}
 	c.mu.Lock()
+	c.blocked = blocked
 	if changed {
 		c.snapshot = next
 	}

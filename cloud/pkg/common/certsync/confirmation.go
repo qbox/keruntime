@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/kubernetes/scheme"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -14,7 +16,31 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
+func numericResourceVersion(version string) uint64 {
+	rv, err := strconv.ParseUint(version, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return rv
+}
+
 func (c *Controller) confirmSecret(ctx context.Context, client corev1client.SecretInterface, input *sourceInput) error {
+	if c.historyOnly && !input.cached.exists {
+		// A point List returns the resource version of a confirmed absence,
+		// unlike a GET that returns NotFound. The selector limits it to
+		// this historical source even if it has been recreated.
+		list, err := client.List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", input.key.name).String()})
+		if err != nil {
+			return fmt.Errorf("confirm journal source Secret %s/%s: %w", input.key.namespace, input.key.name, err)
+		}
+		for i := range list.Items {
+			if secret := &list.Items[i]; secret.Name == input.key.name {
+				return input.confirm(secret, true)
+			}
+		}
+		input.absentThrough = numericResourceVersion(list.ResourceVersion)
+		return nil
+	}
 	secret, err := client.Get(ctx, input.key.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		secret = nil
@@ -77,7 +103,17 @@ func (c *Controller) confirmNamespace(ctx context.Context, namespace string, inp
 		}
 		return nil
 	}
-	return confirmNonNativeMetadata(ctx, core.RESTClient(), namespace, version, wanted)
+	if err := confirmNonNativeMetadata(ctx, core.RESTClient(), namespace, version, wanted); err != nil {
+		return err
+	}
+	if c.historyOnly {
+		// Both paginated lists used the same revision. Only names absent
+		// from both lists remain in wanted.
+		for _, input := range wanted {
+			input.absentThrough = numericResourceVersion(version)
+		}
+	}
+	return nil
 }
 
 func confirmNonNativeMetadata(ctx context.Context, client rest.Interface, namespace, version string, wanted map[string]*sourceInput) error {

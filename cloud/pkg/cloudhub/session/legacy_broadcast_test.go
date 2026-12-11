@@ -34,7 +34,7 @@ func TestLegacyBroadcastNewDomainsAndFirstJoinDoNotTouchObjectSync(t *testing.T)
 	defer cancel()
 	kube := fake.NewSimpleClientset()
 	factory := informers.NewSharedInformerFactory(kube, 0)
-	journal := certsync.NewLegacyBroadcastJournal("history", "default", kube, factory.Core().V1().Secrets(), nil)
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, factory.Core().V1().Secrets(), nil)
 	factory.Start(ctx.Done())
 	go journal.Run(ctx)
 	existing, newDomain := legacyBroadcastSecret("existing", "source-1"), legacyBroadcastSecret("fresh", "source-2")
@@ -44,7 +44,7 @@ func TestLegacyBroadcastNewDomainsAndFirstJoinDoNotTouchObjectSync(t *testing.T)
 			t.Fatal(err)
 		}
 		if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) {
-			return journal.Admit(obj), nil
+			return journal.Admission(obj) == certsync.LegacyBroadcastAdmitted, nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -88,10 +88,10 @@ func TestLegacyBroadcastSupersededQueueItemIsDropped(t *testing.T) {
 	}
 	kube := fake.NewSimpleClientset(secret)
 	factory := informers.NewSharedInformerFactory(kube, 0)
-	j := certsync.NewLegacyBroadcastJournal("history", "default", kube, factory.Core().V1().Secrets(), nil)
+	j := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, factory.Core().V1().Secrets(), nil)
 	factory.Start(ctx.Done())
 	go j.Run(ctx)
-	if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) { return j.Admit(secret), nil }); err != nil {
+	if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) { return j.Admission(secret) == certsync.LegacyBroadcastAdmitted, nil }); err != nil {
 		t.Fatal(err)
 	}
 	ns, _, checkpoints := newCheckpointSession(t)
@@ -189,13 +189,13 @@ func TestLegacyBroadcastReplayContinuesPastSupersededRevocation(t *testing.T) {
 	a, b := legacyBroadcastSecret("a", "uid-a"), legacyBroadcastSecret("b", "uid-b")
 	kube := fake.NewSimpleClientset(a, b)
 	factory := informers.NewSharedInformerFactory(kube, 0)
-	journal := certsync.NewLegacyBroadcastJournal("history", "default", kube, factory.Core().V1().Secrets(), nil)
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, factory.Core().V1().Secrets(), nil)
 	factory.Start(ctx.Done())
 	go journal.Run(ctx)
 	waitForAdmission := func(secret *corev1.Secret) {
 		t.Helper()
 		if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) {
-			return journal.Admit(secret), nil
+			return journal.Admission(secret) == certsync.LegacyBroadcastAdmitted, nil
 		}); err != nil {
 			t.Fatalf("waiting for %s at version %s: %v", secret.Name, secret.ResourceVersion, err)
 		}
@@ -240,4 +240,153 @@ func TestLegacyBroadcastReplayContinuesPastSupersededRevocation(t *testing.T) {
 	if err := run(); err != nil || replay.scanned != plan.Revision() || len(replay.failed) != 0 {
 		t.Fatalf("expected both sources to finish in one pass, scanned=%d retries=%d err=%v", replay.scanned, len(replay.failed), err)
 	}
+}
+
+func TestLegacyBroadcastQueuedUpsertDeliversAfterJournalExpansion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// These route names intentionally share bucket 0, which has one slot
+	// under a limit of 32. Let the retired route take that slot.
+	old := legacyBroadcastSecret("existing", "old-uid")
+	next := legacyBroadcastSecret("next-41", "new-uid")
+	kube := fake.NewSimpleClientset(old)
+	factory := informers.NewSharedInformerFactory(kube, 0)
+	secrets := factory.Core().V1().Secrets()
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", 32, kube, secrets, nil)
+	factory.Start(ctx.Done())
+	go journal.Run(ctx)
+	expectAdmission := func(j *certsync.LegacyBroadcastJournal, obj *corev1.Secret, want certsync.LegacyBroadcastAdmission, timeout time.Duration) {
+		t.Helper()
+		if err := wait.PollImmediate(15*time.Millisecond, timeout, func() (bool, error) {
+			return j.Admission(obj) == want, nil
+		}); err != nil {
+			t.Fatalf("expected %s to reach admission %v, got %v: %v", obj.Name, want, j.Admission(obj), err)
+		}
+	}
+	expectAdmission(journal, old, certsync.LegacyBroadcastAdmitted, 7*time.Second)
+	if err := kube.CoreV1().Secrets(old.Namespace).Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kube.CoreV1().Secrets(next.Namespace).Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	expectAdmission(journal, next, certsync.LegacyBroadcastQuotaBlocked, 7*time.Second)
+
+	ns, conn, checkpoints := newCheckpointSession(t)
+	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: journal})
+	resource := "default/secret/next-41/miku-agent/next-41.invalid"
+	queued := beehivemodel.NewMessage("").SetResourceVersion(next.ResourceVersion).
+		BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource, "node/edge-1/"+resource, beehivemodel.UpdateOperation).
+		FillBody(next)
+	enqueueAckMessage(ns.nodeMessagePool, queued)
+	consumeOne(t, ns) // No wire write is expected while the historical bucket is full.
+	if got, err := ns.nodeMessagePool.GetAckMessage(string(next.UID)); err != nil || got.GetID() != queued.GetID() {
+		t.Fatalf("the blocked upsert did not stay queued: %v", err)
+	}
+
+	// Roll out a replica with the larger limit against the same journal.
+	// The original session and its queue stay with the old replica.
+	expanded := certsync.NewLegacyBroadcastJournal("history", "default", 64, kube, secrets, nil)
+	go expanded.Run(ctx)
+	expectAdmission(expanded, next, certsync.LegacyBroadcastAdmitted, 7*time.Second)
+	plan := expanded.Revocations()
+	retired := 0
+	err := plan.Visit("edge-1", certsync.SourceID{Namespace: old.Namespace, Name: old.Name}, func(r certsync.LegacyBroadcastRevocation) error {
+		retired++
+		if plan.Admission("edge-1", r) != certsync.LegacyBroadcastAdmitted {
+			t.Fatal("the retired route was not eligible for deletion after expansion")
+		}
+		return nil
+	})
+	if err != nil || retired != 1 {
+		t.Fatalf("expansion did not retain the original revocation: count=%d err=%v", retired, err)
+	}
+
+	// The old replica sees the durable write on its periodic refresh. The
+	// original workqueue retry must send the original upsert, not an enqueue
+	// or a replay created by the expanded replica.
+	expectAdmission(journal, next, certsync.LegacyBroadcastAdmitted, 20*time.Second)
+	if err := wait.PollImmediate(15*time.Millisecond, legacyJournalQuotaRetry+time.Second, func() (bool, error) {
+		return ns.nodeMessagePool.AckMessageQueue.Len() != 0, nil
+	}); err != nil {
+		t.Fatalf("the delayed retry did not reach the queue: %v", err)
+	}
+	conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(wire *beehivemodel.Message) error {
+		if wire.GetID() != queued.GetID() || wire.GetResource() != resource || wire.GetOperation() != beehivemodel.UpdateOperation {
+			t.Fatal("journal expansion did not send the original queued message")
+		}
+		ns.ReceiveMessageAck(wire.GetID())
+		return nil
+	}).Times(1)
+	consumeOne(t, ns)
+	if len(checkpoints.Actions()) != 0 || len(ns.checkpointACKs) != 0 {
+		t.Fatal("the blocked or recovered upsert touched ObjectSync")
+	}
+}
+
+func TestLegacyBroadcastPendingRevocationDoesNotSpendRetryBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	old := legacyBroadcastSecret("cert", "uid")
+	kube := fake.NewSimpleClientset(old)
+	factory := informers.NewSharedInformerFactory(kube, 0)
+	secrets := factory.Core().V1().Secrets()
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, secrets, nil)
+	factory.Start(ctx.Done())
+	go journal.Run(ctx)
+	waitForAdmission := func(secret *corev1.Secret) {
+		t.Helper()
+		if err := wait.PollImmediate(15*time.Millisecond, 7*time.Second, func() (bool, error) {
+			return journal.Admission(secret) == certsync.LegacyBroadcastAdmitted, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForAdmission(old)
+	current := old.DeepCopy()
+	current.ResourceVersion = "2"
+	current.Labels[edgeconst.Domain] = "new.invalid"
+	if _, err := kube.CoreV1().Secrets(current.Namespace).Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitForAdmission(current)
+	plan := journal.Revocations()
+	// Simulate the cache/plan mismatch at the wire guard. Do not generate
+	// another reconciliation so recovery must retry at the same revision.
+	store := secrets.Informer().GetStore()
+	if err := store.Delete(current); err != nil {
+		t.Fatal(err)
+	}
+
+	ns, conn, _ := newCheckpointSession(t)
+	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: journal, Eligible: func(string) bool { return true }})
+	var replay certificateReplay
+	now := time.Now()
+	run := func() {
+		t.Helper()
+		if err := replay.reconcile(ctx, ns.nodeID, plan, func() time.Time { return now }, true, func(id certsync.SourceID, _ bool) error {
+			return ns.revokeLegacyBroadcastRoutes(plan, id)
+		}, func() { t.Error("a pending journal revocation scheduled repair") }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for attempt := 0; attempt <= maxCertificateAttemptsPerSource+1; attempt++ {
+		run()
+		if len(replay.failed) != 0 || !replay.repairAt.IsZero() {
+			t.Fatal("a pending journal revocation consumed the failed-write budget")
+		}
+		now = now.Add(certificateRetryMax)
+	}
+	if err := store.Add(current); err != nil {
+		t.Fatal(err)
+	}
+	conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(msg *beehivemodel.Message) error {
+		if msg.GetResource() != "default/secret/cert/miku-agent/cert.invalid" || msg.GetOperation() != beehivemodel.DeleteOperation {
+			t.Fatalf("unexpected revocation %s %s", msg.GetOperation(), msg.GetResource())
+		}
+		ns.ReceiveMessageAck(msg.GetID())
+		return nil
+	}).Times(1)
+	run()
+	run() // Acknowledged work must not be replayed again at the same revision.
 }

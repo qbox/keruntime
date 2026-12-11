@@ -189,6 +189,9 @@ type CloudHub struct {
 	// namespaces. Both journal and workload must be outside the dedicated stream's
 	// source namespaces. The dedicated stream keeps its own authentication.
 	LegacyBroadcastCertificateJournalNamespace string `json:"legacyBroadcastCertificateJournalNamespace,omitempty"`
+	// LegacyBroadcastCertificateJournalMaxRoutes limits new historical routes across 32 hash buckets.
+	// Zero imposes no route quota. Raise or remove an explicit quota without changing the journal namespace.
+	LegacyBroadcastCertificateJournalMaxRoutes int `json:"legacyBroadcastCertificateJournalMaxRoutes,omitempty"`
 	// StateNamespace stores this CloudCore group's credential Secrets and startup ConfigMaps.
 	// Use a CloudCore-exclusive namespace. Empty keeps the default kubeedge namespace.
 	StateNamespace string `json:"stateNamespace,omitempty"`

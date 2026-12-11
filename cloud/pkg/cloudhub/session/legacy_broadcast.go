@@ -22,7 +22,13 @@ import (
 	edgeconstants "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
-var errLegacyJournalPending = errors.New("legacy broadcast certificate route not durably admitted")
+const legacyJournalQuotaRetry = 15 * time.Second
+
+var (
+	errLegacyJournalPending    = errors.New("legacy broadcast certificate route not durably admitted")
+	errLegacyJournalQuota      = errors.New("legacy broadcast certificate route quota reached")
+	errLegacyRevocationPending = errors.New("legacy broadcast certificate revocation awaiting confirmation")
+)
 
 type LegacyBroadcastConfig struct {
 	Journal     *certsync.LegacyBroadcastJournal
@@ -84,6 +90,8 @@ func legacyBroadcastAdmissionError(admission certsync.LegacyBroadcastAdmission) 
 		return nil
 	case certsync.LegacyBroadcastSuperseded:
 		return errCertificateSuperseded
+	case certsync.LegacyBroadcastQuotaBlocked:
+		return errLegacyJournalQuota
 	default:
 		return errLegacyJournalPending
 	}
@@ -103,12 +111,12 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 	if !ok || !cfg.Journal.Covers(secret) || secret.Namespace != ref.Namespace || secret.Name != ref.ObjectName {
 		return false, nil
 	}
-	requeue := func() (bool, error) {
+	requeue := func(result string, delay time.Duration) (bool, error) {
 		if ns.isCurrentMessage(key, original) {
-			monitor.ObjectSyncDeliveryEvents.WithLabelValues("legacy_certificate_journal_wait").Inc()
+			monitor.ObjectSyncDeliveryEvents.WithLabelValues(result).Inc()
 			// Reconsider without using the normal checkpoint fallback. Creating
 			// a checkpoint when the journal is unavailable multiplies writes.
-			ns.nodeMessagePool.AckMessageQueue.AddAfter(key, nextCheckpointPrepareWindow()/30)
+			ns.nodeMessagePool.AckMessageQueue.AddAfter(key, delay)
 			return true, errCheckpointRequeued
 		}
 		return true, nil
@@ -125,7 +133,9 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 	err := ns.writeWithAckGuard(wire, nil, check, 5)
 	switch {
 	case errors.Is(err, errLegacyJournalPending):
-		return requeue()
+		return requeue("legacy_certificate_journal_wait", nextCheckpointPrepareWindow()/30)
+	case errors.Is(err, errLegacyJournalQuota):
+		return requeue("legacy_certificate_journal_quota_blocked", legacyJournalQuotaRetry)
 	case errors.Is(err, errCertificateSuperseded):
 		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
 		return true, nil
@@ -176,7 +186,14 @@ func (ns *NodeSession) revokeLegacyBroadcastRoutes(plan *certsync.LegacyBroadcas
 				if !cfg.Eligible(ns.nodeID) {
 					return errCertificateIneligible
 				}
-				return legacyBroadcastAdmissionError(plan.Admission(ns.nodeID, r))
+				switch plan.Admission(ns.nodeID, r) {
+				case certsync.LegacyBroadcastAdmitted:
+					return nil
+				case certsync.LegacyBroadcastSuperseded:
+					return errCertificateSuperseded
+				default:
+					return errLegacyRevocationPending
+				}
 			}, 1)
 			if errors.Is(err, errCertificateSuperseded) {
 				return nil // The next revision will revisit this source.

@@ -672,3 +672,34 @@ func TestValidateCommonConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLegacyBroadcastJournalMaxRoutes(t *testing.T) {
+	cfg := *v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	cfg.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	cfg.ObjectSyncOnDemand = true
+	cfg.ObjectSyncNamespace = "workload"
+	for _, tc := range []struct {
+		name, journal, field string
+		limit                int
+	}{
+		{"default", "journal", "", 0},
+		{"one slot per bucket", "journal", "", 32},
+		{"expanded", "journal", "", 20000},
+		{"negative", "journal", "legacyBroadcastCertificateJournalMaxRoutes", -1},
+		{"below one slot per bucket", "journal", "legacyBroadcastCertificateJournalMaxRoutes", 31},
+		{"requires journal", "", "legacyBroadcastCertificateJournalNamespace", 20000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg.LegacyBroadcastCertificateJournalNamespace = tc.journal
+			cfg.LegacyBroadcastCertificateJournalMaxRoutes = tc.limit
+			errs := ValidateModuleCloudHub(cfg)
+			if tc.field == "" {
+				if len(errs) != 0 {
+					t.Fatalf("valid configuration rejected: %v", errs)
+				}
+			} else if len(errs) != 1 || errs[0].Field != "modules.cloudHub."+tc.field {
+				t.Fatalf("expected an error for %s, got %v", tc.field, errs)
+			}
+		})
+	}
+}
