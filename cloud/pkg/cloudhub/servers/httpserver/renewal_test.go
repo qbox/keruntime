@@ -176,3 +176,61 @@ func TestEdgeCertificateRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestEdgeCertificateToleratesSlowEdgeClock(t *testing.T) {
+	previous := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = previous })
+	caKey, err := NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test issuer"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(30 * 24 * time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubconfig.Config.Ca = der
+	hubconfig.Config.CaKey, err = x509.MarshalECPrivateKey(caKey.(*ecdsa.PrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubconfig.Config.EdgeCertSigningDuration = 7
+	client, err := NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err = signCerts(pkix.Name{CommonName: "kubeedge.io", Organization: []string{"kubeEdge"}}, client.Public(), []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	opts := x509.VerifyOptions{Roots: roots, CurrentTime: now.Add(-30 * time.Second), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	if _, err := leaf.Verify(opts); err != nil {
+		t.Fatalf("client clock 30s behind issuer: %v", err)
+	}
+	if leaf.NotBefore.Before(now.Add(-2*time.Minute)) || leaf.NotAfter.Before(now.Add(7*24*time.Hour)) || leaf.NotAfter.After(time.Now().Add(7*24*time.Hour)) {
+		t.Fatalf("unexpected certificate validity %v through %v", leaf.NotBefore, leaf.NotAfter)
+	}
+	opts.CurrentTime = now.Add(-3 * time.Minute)
+	if _, err := leaf.Verify(opts); err == nil {
+		t.Fatal("accepted certificate before the allowed skew window")
+	}
+	opts.CurrentTime = leaf.NotAfter.Add(time.Second)
+	if _, err := leaf.Verify(opts); err == nil {
+		t.Fatal("accepted expired certificate")
+	}
+}

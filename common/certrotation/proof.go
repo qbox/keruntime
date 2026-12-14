@@ -20,7 +20,8 @@ import (
 const (
 	Header         = "X-KubeEdge-Renewal"
 	maxHeaderBytes = 8192
-	maxClockSkew   = 2 * time.Minute
+	// MaxClockSkew is shared by request freshness and client leaf issuance.
+	MaxClockSkew = 2 * time.Minute
 )
 
 type proof struct {
@@ -74,7 +75,7 @@ func Verify(encoded, node string, csr []byte, now time.Time) (*x509.Certificate,
 		return nil, err
 	}
 	ts := time.Unix(p.IssuedAt, 0)
-	if ts.Before(now.Add(-maxClockSkew)) || ts.After(now.Add(maxClockSkew)) {
+	if ts.Before(now.Add(-MaxClockSkew)) || ts.After(now.Add(MaxClockSkew)) {
 		return nil, errors.New("certificate renewal proof outside time window")
 	}
 	leaf, err := x509.ParseCertificate(p.Leaf)
