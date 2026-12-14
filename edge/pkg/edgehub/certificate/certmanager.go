@@ -2,6 +2,7 @@ package certificate
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	nethttp "net/http"
@@ -21,6 +23,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/kubeedge/common/certrotation"
@@ -161,7 +164,7 @@ func (cm *CertManager) applyCerts() error {
 	if err := certutil.WriteCert(cm.caFile, ca); err != nil {
 		return fmt.Errorf("save the CA certificate: %w", err)
 	}
-	if err = certutil.WriteKeyAndCert(cm.keyFile, cm.certFile, pk, crt); err != nil {
+	if err = cm.saveEdgeCertificate(pk, crt); err != nil {
 		return fmt.Errorf("failed to save the edge key and certificate to file: %s, error: %v", cm.certFile, err)
 	}
 
@@ -237,7 +240,7 @@ func (cm *CertManager) rotateCert() (bool, error) {
 		klog.Errorf("failed to parse edge certificate:%v", err)
 		return false, nil
 	}
-	if err = certutil.WriteKeyAndCert(cm.keyFile, cm.certFile, pk, cert); err != nil {
+	if err = cm.saveEdgeCertificate(pk, cert); err != nil {
 		klog.Errorf("failed to save edge key and certificate:%v", err)
 		return false, nil
 	}
@@ -274,79 +277,114 @@ func GetCACert(url string) ([]byte, error) {
 	return caCert, nil
 }
 
-// GetEdgeCert applies for the certificate from cloudcore
+var errPinnedKeyRequired = errors.New("cloudcore requires the provisioned node key")
+
+// GetEdgeCert normally generates a new ECDSA key. A nil key on success
+// means the issuer required the existing key, which must stay in place.
 func (cm *CertManager) GetEdgeCert(url string, capem []byte, cert tls.Certificate, token string) (*ecdsa.PrivateKey, []byte, error) {
-	pk, csr, err := cm.getCSR()
+	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create CSR: %v", err)
+		return nil, nil, err
+	}
+	der, err := cm.requestEdgeCert(url, capem, cert, token, pk)
+	if err == nil {
+		return pk, der, nil
+	}
+	if !errors.Is(err, errPinnedKeyRequired) {
+		return nil, nil, err
 	}
 
+	// Only retry once, with a freshly signed CSR for the pinned key.
+	// Token-based recovery can use a pre-provisioned key without sending
+	// an expired leaf as a TLS credential.
+	existing := cert.PrivateKey
+	if token != "" {
+		existing, err = keyutil.PrivateKeyFromFile(cm.keyFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load provisioned edge key: %w", err)
+		}
+	}
+	signer, ok := existing.(crypto.Signer)
+	if !ok {
+		return nil, nil, errPinnedKeyRequired
+	}
+	der, err = cm.requestEdgeCert(url, capem, cert, token, signer)
+	return nil, der, err
+}
+
+func (cm *CertManager) saveEdgeCertificate(key *ecdsa.PrivateKey, leaf *x509.Certificate) error {
+	if key != nil {
+		return certutil.WriteKeyAndCert(cm.keyFile, cm.certFile, key, leaf)
+	}
+	// Do not replace a provisioned key, even if it is mounted read-only.
+	return certutil.WriteCert(cm.certFile, leaf)
+}
+
+func (cm *CertManager) requestEdgeCert(url string, capem []byte, cert tls.Certificate, token string, key crypto.Signer) ([]byte, error) {
+	csr, err := x509.CreateCertificateRequest(rand.Reader, cm.CR, key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create CSR: %w", err)
+	}
 	client, err := http.NewHTTPClientWithCA(capem, cert)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create http client:%v", err)
+		return nil, fmt.Errorf("failed to create http client:%v", err)
 	}
 
 	req, err := http.BuildRequest(nethttp.MethodGet, url, bytes.NewReader(csr), token, cm.NodeName)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to generate http request:%v", err)
+		return nil, fmt.Errorf("failed to generate http request:%v", err)
 	}
 
 	defer client.CloseIdleConnections()
 	if req.URL.Scheme != "https" {
-		return nil, nil, fmt.Errorf("edge certificate requests require HTTPS")
+		return nil, fmt.Errorf("edge certificate requests require HTTPS")
 	}
 	if token == "" {
 		proof, err := certrotation.Sign(cert, cm.NodeName, csr, cm.now())
 		if err != nil {
-			return nil, nil, fmt.Errorf("sign certificate renewal: %w", err)
+			return nil, fmt.Errorf("sign certificate renewal: %w", err)
 		}
 		req.Header.Set(certrotation.Header, proof)
 	}
 	res, err := http.SendRequest(req, client)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer res.Body.Close()
 
 	content, err := io.ReadAll(io.LimitReader(res.Body, constants.MaxRespBodyLength))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if res.StatusCode == nethttp.StatusForbidden && res.Header.Get(certrotation.PinnedKeyHeader) == "true" {
+		return nil, errPinnedKeyRequired
 	}
 	if res.StatusCode != nethttp.StatusOK {
-		return nil, nil, fmt.Errorf("edge certificate request returned HTTP %d", res.StatusCode)
+		return nil, fmt.Errorf("edge certificate request returned HTTP %d", res.StatusCode)
 	}
 	// The TLS terminator is not the issuer. Accept only the requested
 	// client key and subject under the configured CloudCore CA.
 	leaf, err := x509.ParseCertificate(content)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(capem) {
-		return nil, nil, fmt.Errorf("invalid CloudCore CA")
+		return nil, fmt.Errorf("invalid CloudCore CA")
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-		return nil, nil, fmt.Errorf("verify issued edge certificate: %w", err)
+		return nil, fmt.Errorf("verify issued edge certificate: %w", err)
 	}
-	if leaf.IsCA || !pk.PublicKey.Equal(leaf.PublicKey) || leaf.Subject.CommonName != cm.CR.Subject.CommonName ||
+	spki, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return nil, err
+	}
+	if leaf.IsCA || !bytes.Equal(leaf.RawSubjectPublicKeyInfo, spki) || leaf.Subject.CommonName != cm.CR.Subject.CommonName ||
 		len(leaf.Subject.Organization) != 1 || len(cm.CR.Subject.Organization) != 1 || leaf.Subject.Organization[0] != cm.CR.Subject.Organization[0] ||
 		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
-		return nil, nil, fmt.Errorf("issued edge certificate does not match client CSR")
+		return nil, fmt.Errorf("issued edge certificate does not match client CSR")
 	}
-	return pk, content, nil
-}
-
-func (cm *CertManager) getCSR() (*ecdsa.PrivateKey, []byte, error) {
-	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, cm.CR, pk)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return pk, csr, nil
+	return content, nil
 }
 
 // ValidateCACerts validates the CA certificate by hash code

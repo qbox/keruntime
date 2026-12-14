@@ -5,14 +5,18 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -101,6 +105,53 @@ func TestEdgeCertificateRenewal(t *testing.T) {
 	if _, _, err = manager.GetEdgeCert(direct.URL+constants.DefaultCertURL, caPEM, tls.Certificate{}, token); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("pinned renewal and token enrollment", func(t *testing.T) {
+		pin := fmt.Sprintf("%x", sha256.Sum256(valid.Leaf.RawSubjectPublicKeyInfo))
+		previousPins := hubconfig.Config.DomainCertificateSyncNodeKeyPins
+		hubconfig.Config.DomainCertificateSyncNodeKeyPins = map[string][]string{manager.NodeName: {pin}}
+		t.Cleanup(func() { hubconfig.Config.DomainCertificateSyncNodeKeyPins = previousPins })
+		// CSR and new client leaf must both use the provisioned key.
+		for _, srv := range []*httptest.Server{direct, terminated} {
+			newKey, der, err := manager.GetEdgeCert(srv.URL+constants.DefaultCertURL, caPEM, valid, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, err := x509.ParseCertificate(der)
+			if err != nil || newKey != nil || !bytes.Equal(leaf.RawSubjectPublicKeyInfo, valid.Leaf.RawSubjectPublicKeyInfo) || leaf.Equal(valid.Leaf) {
+				t.Fatal("pinned renewal changed the key or failed to issue a new leaf")
+			}
+		}
+		other := makeLeaf(manager.CR.Subject, x509.ExtKeyUsageClientAuth, now.Add(time.Hour))
+		if _, _, err := manager.GetEdgeCert(terminated.URL+constants.DefaultCertURL, caPEM, other, ""); err == nil {
+			t.Fatal("non-pinned renewal credential accepted")
+		}
+		keyPath := filepath.Join(t.TempDir(), "node.key")
+		pinnedManager := certificate.NewCertManager(v1alpha2.EdgeHub{TLSPrivateKeyFile: keyPath}, manager.NodeName)
+		for _, pair := range []tls.Certificate{other, valid} {
+			keyDER, err := x509.MarshalECPrivateKey(pair.PrivateKey.(*ecdsa.PrivateKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			newKey, der, err := pinnedManager.GetEdgeCert(terminated.URL+constants.DefaultCertURL, caPEM, tls.Certificate{}, token)
+			if pair.Leaf == other.Leaf {
+				if err == nil {
+					t.Fatal("valid token issued a certificate for an unauthorized key")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, err := x509.ParseCertificate(der)
+			if err != nil || newKey != nil || !bytes.Equal(leaf.RawSubjectPublicKeyInfo, valid.Leaf.RawSubjectPublicKeyInfo) {
+				t.Fatal("authorized token recovery did not use the provisioned key")
+			}
+		}
+	})
 
 	makeCSR := func(sub pkix.Name) []byte {
 		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	Header         = "X-KubeEdge-Renewal"
-	maxHeaderBytes = 8192
+	Header = "X-KubeEdge-Renewal"
+	// PinnedKeyHeader asks an authenticated client to submit a new CSR
+	// signed with its provisioned key. CloudCore rechecks the pin on retry.
+	PinnedKeyHeader = "X-KubeEdge-Use-Pinned-Key"
+	maxHeaderBytes  = 8192
 	// MaxClockSkew is shared by request freshness and client leaf issuance.
 	MaxClockSkew = 2 * time.Minute
 )

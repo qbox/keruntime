@@ -219,18 +219,25 @@ func signEdgeCert(w http.ResponseWriter, r *http.Request, peer *x509.Certificate
 			return
 		}
 	}
-	if peer != nil {
-		node := r.Header.Get(constants.NodeName)
-		if node == "" || peer.IsCA || !edgeClientSubject(peer.Subject) || !edgeClientSubject(csr.Subject) ||
+	node := r.Header.Get(constants.NodeName)
+	pins := hubconfig.Config.DomainCertificateSyncNodeKeyPins[node]
+	if peer != nil || len(pins) > 0 {
+		if node == "" || (peer != nil && (peer.IsCA || !edgeClientSubject(peer.Subject))) || !edgeClientSubject(csr.Subject) ||
 			len(usages) != 1 || usages[0] != x509.ExtKeyUsageClientAuth {
 			http.Error(w, "renewal requires the existing edge client identity and usage", http.StatusForbidden)
 			return
 		}
-		if pins := hubconfig.Config.DomainCertificateSyncNodeKeyPins[node]; len(pins) > 0 &&
-			(!keyPinned(pins, peer.RawSubjectPublicKeyInfo) || !keyPinned(pins, csr.RawSubjectPublicKeyInfo)) {
-			http.Error(w, "renewal key is outside the configured node key pins", http.StatusForbidden)
+		if peer != nil && len(pins) > 0 && !keyPinned(pins, peer.RawSubjectPublicKeyInfo) {
+			http.Error(w, "existing key is outside the configured node key pins", http.StatusForbidden)
 			return
 		}
+	}
+	// The node name alone grants no access. Both token enrollment and
+	// rotation must prove possession of a configured key in the signed CSR.
+	if len(pins) > 0 && !keyPinned(pins, csr.RawSubjectPublicKeyInfo) {
+		w.Header().Set(certrotation.PinnedKeyHeader, "true")
+		http.Error(w, "a provisioned node key is required", http.StatusForbidden)
+		return
 	}
 	clientCertDER, err := signCerts(csr.Subject, csr.PublicKey, usages)
 	if err != nil {
