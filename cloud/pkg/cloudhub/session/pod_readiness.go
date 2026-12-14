@@ -58,7 +58,7 @@ func (ns *NodeSession) sendPodReadinessReplay(r PodReadinessReplay) (bool, error
 	}
 	version, err := checkpoint.ParseVersion(pod.ResourceVersion)
 	confirmed, parseErr := checkpoint.ParseVersion(rec.Confirmed)
-	if err != nil || version == 0 || (rec.Confirmed != "" && parseErr != nil) || version < confirmed {
+	if err != nil || version == 0 || (rec.Confirmed != "" && parseErr != nil) || version < confirmed || version < ns.podReplayFloor[string(r.UID)] {
 		q.Forget(r)
 		return false, nil
 	}
@@ -81,6 +81,14 @@ func (ns *NodeSession) sendPodReadinessReplay(r PodReadinessReplay) (bool, error
 	common.TrimMessage(msg)
 	// Requeue separately on timeout so normal workload messages can progress.
 	err = ns.writeWithAck(msg, nil, 1)
+	// A lost ACK can still mean the edge applied this full Pod. Fence both
+	// queued and late ordinary deliveries before the worker takes another key.
+	if err == nil || errors.Is(err, ErrWaitTimeout) {
+		if ns.podReplayFloor == nil {
+			ns.podReplayFloor = make(map[string]uint64)
+		}
+		ns.podReplayFloor[string(r.UID)] = version
+	}
 	if errors.Is(err, ErrWaitTimeout) {
 		return retry("pod_readiness_replay_ack_timeout")
 	}

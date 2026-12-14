@@ -107,6 +107,10 @@ type NodeSession struct {
 	checkpointACKs    chan onDemandAck
 	checkpointDeletes chan onDemandAck
 	checkpointRetries map[string]preparationRetry
+
+	// Only the session's single ACK worker accesses this map. Replays use
+	// a separate queue key and do not advance the durable checkpoint.
+	podReplayFloor map[string]uint64 // minimum allowed workload RV by Pod UID
 }
 
 func NewNodeSession(
@@ -378,6 +382,7 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 			return false, nil
 		}
 		if err == nil && msg.GetOperation() == beehivemodel.DeleteOperation {
+			delete(ns.podReplayFloor, key.(string))
 			ns.nodeMessagePool.DropAckMessageIfCurrent(key.(string), msg)
 		}
 	} else {

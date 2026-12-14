@@ -2,6 +2,7 @@ package session
 
 import (
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
@@ -80,5 +81,95 @@ func TestPodReadinessReplayUsesOnlyPointReadAndNormalUpdate(t *testing.T) {
 				t.Fatal("duplicate replay did not coalesce")
 			}
 		})
+	}
+}
+
+func TestPodReadinessReplayDoesNotRollBackWorkload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		late bool
+		op   string
+	}{
+		{"older update queued behind replay", false, model.UpdateOperation},
+		{"older update after replay ACK", true, model.UpdateOperation},
+		{"older insert after replay ACK", true, model.InsertOperation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, conn, _ := newCheckpointSession(t, trackedDeleteRecord()) // confirmed RV 1
+			pool := ns.nodeMessagePool
+			pod := checkpointPod()
+			pod.ResourceVersion = "3"
+			pod.Spec.Containers = []corev1.Container{{Name: "streamd", Image: "streamd:v3"}}
+			older := pod.DeepCopy()
+			older.ResourceVersion = "2"
+			older.Spec.Containers[0].Image = "streamd:v2"
+			replay := PodReadinessReplay{Source: &testReadinessSource{pod}, Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}
+			pool.AckMessageQueue.Add(replay)
+			enqueueOlder := func() {
+				enqueueAckMessage(pool, onDemandMessage(tc.op, older.ResourceVersion, older))
+			}
+			var images []string
+			conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(msg *model.Message) error {
+				if msg.GetOperation() != model.DeleteOperation {
+					images = append(images, msg.GetContent().(*corev1.Pod).Spec.Containers[0].Image)
+				}
+				ns.ReceiveMessageAck(msg.GetID())
+				return nil
+			}).AnyTimes()
+			if !tc.late {
+				enqueueOlder()
+			}
+			consumeOne(t, ns)
+			if tc.late {
+				enqueueOlder()
+			}
+			consumeOne(t, ns)
+			if len(images) != 1 || images[0] != "streamd:v3" {
+				t.Fatalf("expected only the latest replay, wire images: %v", images)
+			}
+			if len(ns.checkpointACKs) != 0 {
+				t.Fatal("an obsolete version was queued for persistence")
+			}
+			newer := pod.DeepCopy()
+			newer.ResourceVersion = "4"
+			newer.Spec.Containers[0].Image = "streamd:v4"
+			enqueueAckMessage(pool, onDemandMessage(model.UpdateOperation, "4", newer))
+			consumeOne(t, ns)
+			if len(images) != 2 || images[1] != "streamd:v4" || len(ns.checkpointACKs) != 1 {
+				t.Fatalf("newer workload did not progress: %v", images)
+			}
+			enqueueAckMessage(pool, onDemandMessage(model.DeleteOperation, "5", newer))
+			consumeOne(t, ns)
+			if len(ns.checkpointDeletes) != 1 || len(ns.podReplayFloor) != 0 {
+				t.Fatal("workload delete did not retire the replay guard")
+			}
+		})
+	}
+}
+
+func TestPodReadinessReplayTimeoutStillFencesOldUpdate(t *testing.T) {
+	previous := sendRetryInterval
+	sendRetryInterval = 5 * time.Millisecond
+	t.Cleanup(func() { sendRetryInterval = previous })
+	ns, conn, _ := newCheckpointSession(t, trackedDeleteRecord())
+	pod := checkpointPod()
+	pod.ResourceVersion = "3"
+	source := &testReadinessSource{pod}
+	pool := ns.nodeMessagePool
+	r := PodReadinessReplay{Source: source, Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}
+	pool.AckMessageQueue.Add(r)
+	older := pod.DeepCopy()
+	older.ResourceVersion = "2"
+	enqueueAckMessage(pool, onDemandMessage(model.UpdateOperation, "2", older))
+	conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(msg *model.Message) error {
+		if msg.GetResourceVersion() != "3" {
+			t.Fatalf("sent unexpected version %s", msg.GetResourceVersion())
+		}
+		return nil // Simulate a completed wire write with a lost ACK.
+	}).Times(1)
+	consumeOne(t, ns)
+	consumeOne(t, ns)
+	if len(ns.checkpointACKs) != 0 {
+		t.Fatal("unexpected ACK persisted after timeout")
 	}
 }
