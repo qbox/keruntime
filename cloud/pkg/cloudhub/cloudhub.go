@@ -180,6 +180,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		if err != nil {
 			klog.ErrorS(err, "Unable to initialize Pod readiness replay")
 		} else {
+			if raw := modules.CloudHub.TerminatingPodReplayNodeSelector; raw != "" {
+				podReadiness.termination, err = newPodTerminationResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
+				if err != nil {
+					klog.ErrorS(err, "Unable to initialize terminating Pod replay")
+				}
+			}
 			forward := enqueueNodeConnection
 			enqueueNodeConnection = func(event nodeconnection.Event) {
 				if forward != nil {

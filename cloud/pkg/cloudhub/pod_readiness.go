@@ -22,13 +22,14 @@ const readinessPodsByNode = "cloudhubReadinessPodsByNode"
 // podReadinessResync replays cloud snapshots after a connection or Ready
 // transition. EdgeCore remains the source of truth for workload readiness.
 type podReadinessResync struct {
-	pods      cache.SharedIndexInformer
-	nodes     corelisters.NodeLister
-	nodeSync  cache.InformerSynced
-	queue     workqueue.Interface
-	budget    *rate.Limiter
-	poolFor   func(string) *common.NodeMessagePool
-	namespace string
+	pods        cache.SharedIndexInformer
+	nodes       corelisters.NodeLister
+	nodeSync    cache.InformerSynced
+	queue       workqueue.Interface
+	budget      *rate.Limiter
+	poolFor     func(string) *common.NodeMessagePool
+	namespace   string
+	termination *podTerminationResync
 }
 
 func newPodReadinessResync(pods v1informers.PodInformer, nodes v1informers.NodeInformer, namespace string,
@@ -53,7 +54,7 @@ func newPodReadinessResync(pods v1informers.PodInformer, nodes v1informers.NodeI
 	podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{UpdateFunc: func(oldObj, newObj interface{}) {
 		old, pod := oldObj.(*corev1.Pod), newObj.(*corev1.Pod)
 		if c.needsResync(pod) && (old.UID != pod.UID || !c.needsResync(old)) {
-			c.enqueue(pod.Spec.NodeName)
+			c.enqueueReadiness(pod.Spec.NodeName)
 		}
 	}})
 	nodes.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -120,7 +121,16 @@ func (c *podReadinessResync) needsResync(pod *corev1.Pod) bool {
 	return true
 }
 
+// Only session and Node Ready events schedule termination replay. An
+// unrelated readiness change on a sibling Pod must not trigger termination.
 func (c *podReadinessResync) enqueue(node string) {
+	c.enqueueReadiness(node)
+	if c.termination != nil && c.poolFor(node) != nil {
+		c.queue.Add(terminationNode(node))
+	}
+}
+
+func (c *podReadinessResync) enqueueReadiness(node string) {
 	if c.poolFor(node) != nil {
 		c.queue.Add(node)
 	}
@@ -139,7 +149,12 @@ func (c *podReadinessResync) run(ctx context.Context) {
 		if quit {
 			return
 		}
-		c.replay(ctx, item.(string))
+		switch node := item.(type) {
+		case terminationNode:
+			c.termination.replay(ctx, string(node))
+		case string:
+			c.replay(ctx, node)
+		}
 		c.queue.Done(item)
 	}
 }
