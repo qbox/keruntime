@@ -358,6 +358,9 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 		return true, fmt.Errorf("AckMessageQueue for node %s has shutdown", ns.nodeID)
 	}
 	defer ns.nodeMessagePool.AckMessageQueue.Done(key)
+	if replay, ok := key.(PodReadinessReplay); ok {
+		return ns.sendPodReadinessReplay(replay)
+	}
 
 	msg, err := ns.nodeMessagePool.GetAckMessage(key.(string))
 	if err != nil {
