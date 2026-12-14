@@ -148,9 +148,6 @@ func TestPodReadinessReplayDoesNotRollBackWorkload(t *testing.T) {
 }
 
 func TestPodReadinessReplayTimeoutStillFencesOldUpdate(t *testing.T) {
-	previous := sendRetryInterval
-	sendRetryInterval = 5 * time.Millisecond
-	t.Cleanup(func() { sendRetryInterval = previous })
 	ns, conn, _ := newCheckpointSession(t, trackedDeleteRecord())
 	pod := checkpointPod()
 	pod.ResourceVersion = "3"
@@ -167,9 +164,27 @@ func TestPodReadinessReplayTimeoutStillFencesOldUpdate(t *testing.T) {
 		}
 		return nil // Simulate a completed wire write with a lost ACK.
 	}).Times(1)
+	start := time.Now()
 	consumeOne(t, ns)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("lost replay ACK blocked the sender for %v", elapsed)
+	}
 	consumeOne(t, ns)
 	if len(ns.checkpointACKs) != 0 {
 		t.Fatal("unexpected ACK persisted after timeout")
+	}
+}
+
+func TestPodReplayFloorPreservesOpaqueVersionFallback(t *testing.T) {
+	ns, conn, kube := newCheckpointSession(t)
+	pod := checkpointPod()
+	ns.podReplayFloor = map[string]uint64{string(pod.UID): 3}
+	pod.ResourceVersion = "opaque"
+	msg := onDemandMessage(model.UpdateOperation, pod.ResourceVersion, pod)
+	enqueueAckMessage(ns.nodeMessagePool, msg)
+	expectEdgeAck(t, ns, conn, msg)
+	consumeOne(t, ns)
+	if len(kube.Actions()) != 0 || len(ns.checkpointACKs) != 0 {
+		t.Fatal("opaque update should remain untracked")
 	}
 }

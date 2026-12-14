@@ -111,7 +111,11 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 		(msg.GetOperation() == beehivemodel.UpdateOperation || msg.GetOperation() == beehivemodel.InsertOperation) {
 		if kind, _ := messagelayer.GetResourceType(*msg); kind == beehivemodel.ResourceTypePod {
 			rv, err := checkpoint.ParseVersion(msg.GetResourceVersion())
-			if err != nil || rv < floor {
+			if err != nil {
+				// Opaque versions follow the existing untracked delivery path.
+				monitor.ObjectSyncDeliveryEvents.WithLabelValues("pod_replay_floor_uncomparable").Inc()
+			} else if rv < floor {
+				monitor.ObjectSyncDeliveryEvents.WithLabelValues("pod_replay_floor_dropped").Inc()
 				delete(ns.checkpointRetries, key)
 				ns.nodeMessagePool.DropAckMessageIfCurrent(key, msg)
 				return nil

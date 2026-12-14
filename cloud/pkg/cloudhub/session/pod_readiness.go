@@ -17,6 +17,13 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 )
 
+// Bound how long a repair can wait in front of ordinary workload events.
+// Each retry re-enters the tail of the same ordered queue.
+const (
+	podReplayLookupTimeout = 500 * time.Millisecond
+	podReplayACKTimeout    = 500 * time.Millisecond
+)
+
 // PodReadinessReplay is an in-process ACK queue key. Source is a pointer to
 // the owning controller. Work for one UID coalesces within this session.
 type PodReadinessReplay struct {
@@ -45,7 +52,7 @@ func (ns *NodeSession) sendPodReadinessReplay(r PodReadinessReplay) (bool, error
 	// A prior ACK for the same version is not evidence that the edge has
 	// reconciled its local status. A newer ACK, however, fences stale data.
 	key := checkpoint.Key{Namespace: r.Namespace, Name: checkpoint.Name(ns.nodeID, string(r.UID))}
-	ctx, cancel := context.WithTimeout(ns.ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ns.ctx, podReplayLookupTimeout)
 	rec, err := ns.checkpointStore.Lookup(ctx, key)
 	cancel()
 	if err != nil {
@@ -80,7 +87,7 @@ func (ns *NodeSession) sendPodReadinessReplay(r PodReadinessReplay) (bool, error
 		BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.UpdateOperation).FillBody(pod)
 	common.TrimMessage(msg)
 	// Requeue separately on timeout so normal workload messages can progress.
-	err = ns.writeWithAck(msg, nil, 1)
+	err = ns.writeWithAckTimeout(msg, nil, nil, 1, podReplayACKTimeout)
 	// A lost ACK can still mean the edge applied this full Pod. Fence both
 	// queued and late ordinary deliveries before the worker takes another key.
 	if err == nil || errors.Is(err, ErrWaitTimeout) {

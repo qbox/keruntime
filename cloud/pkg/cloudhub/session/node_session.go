@@ -430,6 +430,10 @@ func (ns *NodeSession) writeWithAck(msg *beehivemodel.Message, beforeWrite func(
 // writeWithAckGuard separates admission checks that must be ordered with
 // the actual transport write from preparation that may wait on rate tokens.
 func (ns *NodeSession) writeWithAckGuard(msg *beehivemodel.Message, beforeWrite func(context.Context) error, atWrite func() error, attempts int) error {
+	return ns.writeWithAckTimeout(msg, beforeWrite, atWrite, attempts, sendRetryInterval)
+}
+
+func (ns *NodeSession) writeWithAckTimeout(msg *beehivemodel.Message, beforeWrite func(context.Context) error, atWrite func() error, attempts int, timeout time.Duration) error {
 	ackChan := make(chan struct{})
 	ns.ackMessageCache.Store(msg.GetID(), ackChan)
 	defer ns.ackMessageCache.Delete(msg.GetID())
@@ -458,9 +462,9 @@ func (ns *NodeSession) writeWithAckGuard(msg *beehivemodel.Message, beforeWrite 
 			return err
 		}
 		if timer == nil {
-			timer = time.NewTimer(sendRetryInterval)
+			timer = time.NewTimer(timeout)
 		} else {
-			timer.Reset(sendRetryInterval)
+			timer.Reset(timeout)
 		}
 		select {
 		case <-ackChan:
