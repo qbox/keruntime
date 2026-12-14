@@ -46,6 +46,7 @@ func TestPodTerminationPreservesGraceAndFencesOldUpserts(t *testing.T) {
 	older.ResourceVersion = "4"
 	enqueueAckMessage(pool, onDemandMessage(model.UpdateOperation, "4", older))
 	conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(msg *model.Message) error {
+		assertReplayPodDecodes(t, msg, source.pod)
 		p := msg.GetContent().(*corev1.Pod)
 		if msg.GetOperation() != model.UpdateOperation || msg.GetResource() != "default/pod/media" ||
 			msg.GetResourceVersion() != "5" || p.UID != r.UID || !p.DeletionTimestamp.Equal(source.pod.DeletionTimestamp) ||

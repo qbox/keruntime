@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -61,7 +62,8 @@ func TestPodReadinessReplayUsesOnlyPointReadAndNormalUpdate(t *testing.T) {
 			}
 			if tc.wantWrite {
 				conn.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(wire *model.Message) error {
-					if wire.GetOperation() != model.UpdateOperation || wire.GetResourceVersion() != "2" || wire.GetResource() != "default/pod/media" || wire.GetContent() != pod {
+					assertReplayPodDecodes(t, wire, pod)
+					if wire.GetOperation() != model.UpdateOperation || wire.GetResourceVersion() != "2" || wire.GetResource() != "default/pod/media" {
 						t.Fatal("unexpected readiness snapshot")
 					}
 					ns.ReceiveMessageAck(wire.GetID())
@@ -186,5 +188,24 @@ func TestPodReplayFloorPreservesOpaqueVersionFallback(t *testing.T) {
 	consumeOne(t, ns)
 	if len(kube.Actions()) != 0 || len(ns.checkpointACKs) != 0 {
 		t.Fatal("opaque update should remain untracked")
+	}
+}
+
+// Mirror the unstructured decode used by the EdgeCore meta_v2 event path.
+func assertReplayPodDecodes(t *testing.T, wire *model.Message, original *corev1.Pod) {
+	t.Helper()
+	if original.Kind != "" || original.APIVersion != "" {
+		t.Fatal("replay modified the source Pod")
+	}
+	body, err := json.Marshal(wire.GetContent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj unstructured.Unstructured
+	if err := runtime.DecodeInto(unstructured.UnstructuredJSONScheme, body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj.GroupVersionKind() != corev1.SchemeGroupVersion.WithKind("Pod") || obj.GetUID() != original.UID || obj.GetResourceVersion() != original.ResourceVersion || obj.GetName() != original.Name || obj.GetNamespace() != original.Namespace {
+		t.Fatal("invalid Pod replay envelope")
 	}
 }

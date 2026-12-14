@@ -52,8 +52,13 @@ func (ns *NodeSession) sendPodSnapshot(r interface{}, pod *corev1.Pod, version u
 		q.Forget(r)
 		return false, err
 	}
+	// Typed GETs and informer objects can lack TypeMeta. EdgeCore's meta_v2
+	// decoder requires a GVK even when the ordinary Pod store accepts the body.
+	// Copy only the envelope so we never mutate a shared informer object.
+	wirePod := *pod
+	wirePod.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
 	msg := model.NewMessage("").SetResourceVersion(pod.ResourceVersion).
-		BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.UpdateOperation).FillBody(pod)
+		BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, model.UpdateOperation).FillBody(&wirePod)
 	common.TrimMessage(msg)
 	// Requeue separately on timeout so normal workload messages can progress.
 	err = ns.writeWithAckTimeout(msg, nil, nil, 1, podReplayACKTimeout)
