@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeedge/kubeedge/common/certrotation"
 	"github.com/kubeedge/kubeedge/common/constants"
 	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/common/certutil"
 	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/common/http"
@@ -89,14 +90,20 @@ func NewCertManager(edgehub v1alpha2.EdgeHub, nodename string) CertManager {
 
 // Start starts the CertManager
 func (cm *CertManager) Start() {
-	_, err := cm.getCurrent()
+	current, err := cm.getCurrent()
 	if err != nil {
-		err = cm.applyCerts()
-		if err != nil {
+		if err := cm.applyCerts(); err != nil {
 			klog.Exitf("Error: %v", err)
 		}
-		// inform to cleanup token in configuration edgecore.yaml
 		CleanupTokenChan <- struct{}{}
+	} else if !cm.now().Before(current.Leaf.NotAfter) && cm.token != "" {
+		// Only an explicitly supplied bootstrap credential can re-enroll an
+		// expired node. Keep the existing files if authorization fails.
+		if err := cm.applyCerts(); err != nil {
+			klog.ErrorS(err, "Re-enrollment of expired edge certificate failed")
+		} else {
+			CleanupTokenChan <- struct{}{}
+		}
 	}
 	if cm.RotateCertificates {
 		cm.rotate()
@@ -129,19 +136,14 @@ func (cm *CertManager) applyCerts() error {
 	if len(tokenParts) != 4 {
 		return fmt.Errorf("token credentials are in the wrong format")
 	}
-	ok, hash, newHash := ValidateCACerts(cacert, tokenParts[0])
+	ok, _, _ := ValidateCACerts(cacert, tokenParts[0])
 	if !ok {
-		return fmt.Errorf("failed to validate CA certificate. tokenCAhash: %s, CAhash: %s", hash, newHash)
+		return fmt.Errorf("bootstrap CA fingerprint mismatch")
 	}
 
-	// save the ca.crt to file
 	ca, err := x509.ParseCertificate(cacert)
 	if err != nil {
 		return fmt.Errorf("failed to parse the CA certificate, error: %v", err)
-	}
-
-	if err = certutil.WriteCert(cm.caFile, ca); err != nil {
-		return fmt.Errorf("failed to save the CA certificate to file: %s, error: %v", cm.caFile, err)
 	}
 
 	// get the edge.crt
@@ -152,7 +154,13 @@ func (cm *CertManager) applyCerts() error {
 	}
 
 	// save the edge.crt to the file
-	crt, _ := x509.ParseCertificate(edgeCert)
+	crt, err := x509.ParseCertificate(edgeCert)
+	if err != nil {
+		return err
+	}
+	if err := certutil.WriteCert(cm.caFile, ca); err != nil {
+		return fmt.Errorf("save the CA certificate: %w", err)
+	}
 	if err = certutil.WriteKeyAndCert(cm.keyFile, cm.certFile, pk, crt); err != nil {
 		return fmt.Errorf("failed to save the edge key and certificate to file: %s, error: %v", cm.certFile, err)
 	}
@@ -283,6 +291,17 @@ func (cm *CertManager) GetEdgeCert(url string, capem []byte, cert tls.Certificat
 		return nil, nil, fmt.Errorf("failed to generate http request:%v", err)
 	}
 
+	defer client.CloseIdleConnections()
+	if req.URL.Scheme != "https" {
+		return nil, nil, fmt.Errorf("edge certificate requests require HTTPS")
+	}
+	if token == "" {
+		proof, err := certrotation.Sign(cert, cm.NodeName, csr, cm.now())
+		if err != nil {
+			return nil, nil, fmt.Errorf("sign certificate renewal: %w", err)
+		}
+		req.Header.Set(certrotation.Header, proof)
+	}
 	res, err := http.SendRequest(req, client)
 	if err != nil {
 		return nil, nil, err
@@ -294,9 +313,26 @@ func (cm *CertManager) GetEdgeCert(url string, capem []byte, cert tls.Certificat
 		return nil, nil, err
 	}
 	if res.StatusCode != nethttp.StatusOK {
-		return nil, nil, fmt.Errorf(string(content))
+		return nil, nil, fmt.Errorf("edge certificate request returned HTTP %d", res.StatusCode)
 	}
-
+	// The TLS terminator is not the issuer. Accept only the requested
+	// client key and subject under the configured CloudCore CA.
+	leaf, err := x509.ParseCertificate(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(capem) {
+		return nil, nil, fmt.Errorf("invalid CloudCore CA")
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		return nil, nil, fmt.Errorf("verify issued edge certificate: %w", err)
+	}
+	if leaf.IsCA || !pk.PublicKey.Equal(leaf.PublicKey) || leaf.Subject.CommonName != cm.CR.Subject.CommonName ||
+		len(leaf.Subject.Organization) != 1 || len(cm.CR.Subject.Organization) != 1 || leaf.Subject.Organization[0] != cm.CR.Subject.Organization[0] ||
+		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+		return nil, nil, fmt.Errorf("issued edge certificate does not match client CSR")
+	}
 	return pk, content, nil
 }
 

@@ -1,0 +1,178 @@
+package httpserver
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/emicklei/go-restful"
+	"github.com/golang-jwt/jwt"
+
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
+	"github.com/kubeedge/kubeedge/common/certrotation"
+	"github.com/kubeedge/kubeedge/common/constants"
+	"github.com/kubeedge/kubeedge/edge/pkg/edgehub/certificate"
+	"github.com/kubeedge/kubeedge/pkg/apis/componentconfig/edgecore/v1alpha2"
+)
+
+func TestEdgeCertificateRenewal(t *testing.T) {
+	previous := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = previous })
+	caDER, key, err := NewCertificateAuthorityDer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKey, err := x509.MarshalECPrivateKey(key.(*ecdsa.PrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubconfig.Config.Ca, hubconfig.Config.CaKey = caDER, caKey
+	hubconfig.Config.EdgeCertSigningDuration = 7
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	now := time.Now()
+	manager := certificate.NewCertManager(v1alpha2.EdgeHub{}, "test-node")
+	makeLeaf := func(name pkix.Name, usage x509.ExtKeyUsage, until time.Time) tls.Certificate {
+		t.Helper()
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: name, NotBefore: now.Add(-time.Hour),
+			NotAfter: until, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, priv.Public(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}
+	}
+	valid := makeLeaf(manager.CR.Subject, x509.ExtKeyUsageClientAuth, now.Add(time.Hour))
+	expired := makeLeaf(manager.CR.Subject, x509.ExtKeyUsageClientAuth, now.Add(-time.Minute))
+	wrong := makeLeaf(pkix.Name{CommonName: "different"}, x509.ExtKeyUsageClientAuth, now.Add(time.Hour))
+	serverCert := makeLeaf(pkix.Name{CommonName: "test-server"}, x509.ExtKeyUsageServerAuth, now.Add(time.Hour))
+	createServer := func(clientAuth tls.ClientAuthType) *httptest.Server {
+		container := restful.NewContainer()
+		ws := new(restful.WebService)
+		ws.Path("/")
+		ws.Route(ws.GET(constants.DefaultCertURL).To(edgeCoreClientCert))
+		container.Add(ws)
+		s := httptest.NewUnstartedServer(container)
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: clientAuth}
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s
+	}
+	direct := createServer(tls.RequestClientCert)
+	terminated := createServer(tls.NoClientCert)
+	for _, srv := range []*httptest.Server{direct, terminated} {
+		pk, der, err := manager.GetEdgeCert(srv.URL+constants.DefaultCertURL, caPEM, valid, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil || !pk.PublicKey.Equal(cert.PublicKey) || pk.PublicKey.Equal(valid.Leaf.PublicKey) {
+			t.Fatal("rotation did not issue the requested new key")
+		}
+	}
+	bootstrap := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.StandardClaims{ExpiresAt: now.Add(time.Minute).Unix()})
+	token, err := bootstrap.SignedString(caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = manager.GetEdgeCert(direct.URL+constants.DefaultCertURL, caPEM, tls.Certificate{}, token); err != nil {
+		t.Fatal(err)
+	}
+
+	makeCSR := func(sub pkix.Name) []byte {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: sub}, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+	csr := makeCSR(manager.CR.Subject)
+	proof := func(cert tls.Certificate, data []byte, at time.Time) string {
+		v, err := certrotation.Sign(cert, manager.NodeName, data, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	signed := proof(valid, csr, now)
+	other := makeCSR(pkix.Name{CommonName: "different"})
+	for _, tc := range []struct {
+		name        string
+		peer        *tls.Certificate
+		proof       string
+		csr         []byte
+		node, usage string
+		want        int
+	}{
+		{"legacy TLS client", &valid, "", csr, manager.NodeName, "", 200},
+		{"unproven rotation", nil, "", csr, manager.NodeName, "", 401},
+		{"expired TLS certificate", &expired, "", csr, manager.NodeName, "", 401},
+		{"expired proof certificate", nil, proof(expired, csr, now), csr, manager.NodeName, "", 401},
+		{"mismatched TLS and proof", &wrong, signed, csr, manager.NodeName, "", 401},
+		{"substituted node name", nil, signed, csr, "different", "", 401},
+		{"substituted CSR", nil, signed, makeCSR(manager.CR.Subject), manager.NodeName, "", 401},
+		{"stale proof", nil, proof(valid, csr, now.Add(-10*time.Minute)), csr, manager.NodeName, "", 401},
+		{"different identity", nil, proof(valid, other, now), other, manager.NodeName, "", 403},
+		{"different usage", nil, signed, csr, manager.NodeName, "[1]", 403},
+		{"server certificate", nil, proof(serverCert, csr, now), csr, manager.NodeName, "", 401},
+		{"invalid proof", nil, "malformed", csr, manager.NodeName, "", 401},
+		{"malformed CSR", &valid, "", []byte("broken"), manager.NodeName, "", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, direct.URL+constants.DefaultCertURL, bytes.NewReader(tc.csr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(constants.NodeName, tc.node)
+			if tc.proof != "" {
+				req.Header.Set(certrotation.Header, tc.proof)
+			}
+			if tc.usage != "" {
+				req.Header.Set("ExtKeyUsages", tc.usage)
+			}
+			roots := x509.NewCertPool()
+			roots.AddCert(ca)
+			cfg := &tls.Config{RootCAs: roots}
+			if tc.peer != nil {
+				cfg.Certificates = []tls.Certificate{*tc.peer}
+			}
+			cl := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}, Timeout: 3 * time.Second}
+			defer cl.CloseIdleConnections()
+			res, err := cl.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != tc.want {
+				t.Fatalf("status %d, want %d", res.StatusCode, tc.want)
+			}
+		})
+	}
+}
