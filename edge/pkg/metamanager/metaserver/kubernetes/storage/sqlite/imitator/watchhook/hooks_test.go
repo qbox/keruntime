@@ -1,9 +1,12 @@
 package watchhook
 
 import (
+	"context"
+	"reflect"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/watch"
 )
@@ -14,13 +17,16 @@ func TestTriggerConcurrentWithHookLifecycle(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < iterations; i++ {
-			events := make(chan watch.Event, 4)
-			hook, err := NewWatchHook("/core/v1/pods/default/pod", 0, NewChanReceiver(events))
+			ctx, cancel := context.WithCancel(context.Background())
+			receiver, events := NewContextChanReceiver(ctx, "/core/v1/pods/default/pod", 4)
+			hook, err := NewWatchHook("/core/v1/pods/default/pod", 0, receiver)
 			if err != nil {
+				cancel()
 				t.Errorf("NewWatchHook: %v", err)
 				return
 			}
 			hook.Stop()
+			cancel()
 			close(events)
 		}
 	}()
@@ -33,6 +39,53 @@ func TestTriggerConcurrentWithHookLifecycle(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("hook lifecycle did not complete")
+	}
+}
+
+func TestSlowWatchExpiresWithoutBlockingOtherHooks(t *testing.T) {
+	const key = "/core/v1/pods/default/pod"
+	receiver, slowEvents := NewContextChanReceiver(context.Background(), key, 3)
+	slow, err := NewWatchHook(key, 0, receiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(slow.Stop)
+	healthyEvents := make(chan watch.Event, 16)
+	healthy, err := NewWatchHook(key, 0, NewChanReceiver(healthyEvents))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(healthy.Stop)
+	events := []watch.Event{
+		{Type: watch.Added, Object: podObject("uid", "300")},
+		{Type: watch.Modified, Object: podObject("uid", "301")},
+		{Type: watch.Modified, Object: podObject("uid", "302")},
+		{Type: watch.Modified, Object: podObject("uid", "303")},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, event := range events {
+			Trigger(event)
+		}
+		PreparePodWatchInvalidation(key)()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("slow watch blocked dispatch")
+	}
+	// Three live events plus one reserved slot for the terminal error.
+	if cap(slowEvents) != 4 || len(slowEvents) != 4 || len(healthyEvents) != 5 {
+		t.Fatalf("unexpected queues: slow len=%d cap=%d, healthy len=%d", len(slowEvents), cap(slowEvents), len(healthyEvents))
+	}
+	for i, want := range events {
+		if !reflect.DeepEqual(<-healthyEvents, want) || (i < 3 && !reflect.DeepEqual(<-slowEvents, want)) {
+			t.Fatalf("missing or out-of-order event %d", i)
+		}
+	}
+	if event := <-slowEvents; event.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(event.Object)) {
+		t.Fatalf("expected queue overflow to expire watch, got %#v", event)
 	}
 }
 
@@ -106,7 +159,7 @@ func TestTriggerPodDeletionHonorsResourceVersion(t *testing.T) {
 		t.Fatal("watcher did not observe the current Pod")
 	}
 
-	TriggerPodDeletion(watch.Event{Type: watch.Deleted, Object: podObject("old", "100")})
+	TriggerPodDeletion(watch.Event{Type: watch.Deleted, Object: podObject("new", "100")})
 	select {
 	case event := <-events:
 		t.Fatalf("stale deletion was delivered: %#v", event)

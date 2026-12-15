@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/klog/v2"
@@ -59,7 +60,7 @@ func (s *imitator) Inject(msg model.Message) {
 	}
 }
 
-//TODO: filter out insert or update req that the obj's rev is smaller than the stored
+// TODO: filter out insert or update req that the obj's rev is smaller than the stored
 func (s *imitator) InsertOrUpdateObj(ctx context.Context, obj runtime.Object) error {
 	key, err := metaserver.KeyFuncObj(obj)
 	if err != nil {
@@ -124,17 +125,20 @@ func (s *imitator) DeleteObj(ctx context.Context, obj runtime.Object) error {
 
 const maxDeletePodByUIDRetries = 3
 
-// DeletePodByUID deletes the meta_v2 Pod record for pod.Namespace/pod.Name only when
-// the stored Pod's metadata.uid matches pod.UID, then notifies matching WatchHooks.
-// For local deletions without an authoritative ResourceVersion (e.g. 404/UID-mismatch
-// self-healing), it synthesizes a monotonically increasing revision past s.revision+1
-// and advances s.revision so list-then-watch clients receive the Deleted event.
+// DeletePodByUID implements Client.DeletePodByUID, including its validation and revision guarantees.
 func (s *imitator) DeletePodByUID(ctx context.Context, pod corev1.Pod) error {
 	if pod.Namespace == "" || pod.Name == "" || pod.UID == "" {
 		return fmt.Errorf("pod delete requires namespace, name and metadata.uid")
 	}
+	if errs := validation.IsDNS1123Label(pod.Namespace); len(errs) != 0 {
+		return fmt.Errorf("invalid pod delete namespace %q: %s", pod.Namespace, strings.Join(errs, "; "))
+	}
+	if errs := validation.IsDNS1123Subdomain(pod.Name); len(errs) != 0 {
+		return fmt.Errorf("invalid pod delete name %q: %s", pod.Name, strings.Join(errs, "; "))
+	}
 	key := fmt.Sprintf("/core/v1/pods/%s/%s", pod.Namespace, pod.Name)
 	var events []watch.Event
+	var invalidate func()
 
 	if err := func() error {
 		s.lock.Lock()
@@ -164,6 +168,9 @@ func (s *imitator) DeletePodByUID(ctx context.Context, pod corev1.Pod) error {
 					continue retry
 				}
 				eventSent = true
+				if pod.ResourceVersion == "" {
+					continue
+				}
 				object := &unstructured.Unstructured{}
 				if err := json.Unmarshal([]byte(record.Value), &object.Object); err != nil {
 					return err
@@ -174,33 +181,19 @@ func (s *imitator) DeletePodByUID(ctx context.Context, pod corev1.Pod) error {
 				if object.GetKind() == "" {
 					object.SetKind("Pod")
 				}
-				if pod.ResourceVersion != "" {
-					object.SetResourceVersion(pod.ResourceVersion)
-					if rv, err := s.versioner.ParseResourceVersion(pod.ResourceVersion); err == nil && rv > s.revision {
-						s.revision = rv
-					}
-				} else {
-					// Watchers start from initialRev+1 and filter strictly with hookRV < eventRV.
-					deleteRV := s.revision + 2
-					if record.ResourceVersion+1 > deleteRV {
-						deleteRV = record.ResourceVersion + 1
-					}
-					if storedRV, err := s.versioner.ParseResourceVersion(object.GetResourceVersion()); err == nil && storedRV+1 > deleteRV {
-						deleteRV = storedRV + 1
-					}
-					s.revision = deleteRV
-					object.SetResourceVersion(strconv.FormatUint(deleteRV, 10))
-				}
+				object.SetResourceVersion(pod.ResourceVersion)
 				events = append(events, watch.Event{Type: watch.Deleted, Object: object})
+			}
+			if pod.ResourceVersion == "" {
+				if eventSent {
+					invalidate = watchhook.PreparePodWatchInvalidation(key)
+				}
+				return nil
 			}
 			if !eventSent && !hasRecords {
 				podCopy := pod
-				if podCopy.APIVersion == "" {
-					podCopy.APIVersion = "v1"
-				}
-				if podCopy.Kind == "" {
-					podCopy.Kind = "Pod"
-				}
+				podCopy.APIVersion = "v1"
+				podCopy.Kind = "Pod"
 				data, err := json.Marshal(&podCopy)
 				if err != nil {
 					return err
@@ -208,15 +201,6 @@ func (s *imitator) DeletePodByUID(ctx context.Context, pod corev1.Pod) error {
 				object := &unstructured.Unstructured{}
 				if err := json.Unmarshal(data, &object.Object); err != nil {
 					return err
-				}
-				if podCopy.ResourceVersion != "" {
-					if rv, err := s.versioner.ParseResourceVersion(podCopy.ResourceVersion); err == nil && rv > s.revision {
-						s.revision = rv
-					}
-				} else {
-					deleteRV := s.revision + 2
-					s.revision = deleteRV
-					object.SetResourceVersion(strconv.FormatUint(deleteRV, 10))
 				}
 				events = append(events, watch.Event{Type: watch.Deleted, Object: object})
 			}
@@ -227,6 +211,9 @@ func (s *imitator) DeletePodByUID(ctx context.Context, pod corev1.Pod) error {
 		return err
 	}
 
+	if invalidate != nil {
+		invalidate()
+	}
 	for _, event := range events {
 		watchhook.TriggerPodDeletion(event)
 	}
@@ -250,22 +237,51 @@ func (s *imitator) Get(ctx context.Context, key string) (Resp, error) {
 	}
 }
 func (s *imitator) List(ctx context.Context, key string) (Resp, error) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.listLocked(key)
+}
+
+func (s *imitator) listLocked(key string) (Resp, error) {
 	gvr, ns, name := metaserver.ParseKey(key)
 	//if name != NullName {
 	//	return Resp{}, fmt.Errorf("dao client list must not have resource name")
 	//}
-	klog.Infof("%v,%v,%v", gvr, ns, name)
+	klog.Infof("list gvr=%q namespace=%q name=%q", gvr.String(), ns, name)
 	var resp Resp
-	s.lock.RLock()
 	results, err := v2.RawMetaByGVRNN(gvr, ns, name)
 	resp.Revision = s.revision
-
-	s.lock.RUnlock()
 	if err != nil {
 		return Resp{}, err
 	}
 	resp.Kvs = results
 	return resp, nil
+}
+
+func (s *imitator) ListAndWatch(ctx context.Context, key string) (Resp, <-chan watch.Event, error) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	resp, err := s.listLocked(key)
+	if err != nil {
+		return Resp{}, nil, err
+	}
+	events, err := s.watchLocked(ctx, key, resp.Revision, watchQueueSize(len(*resp.Kvs)))
+	if err != nil {
+		return Resp{}, nil, err
+	}
+	return resp, events, nil
+}
+
+// watchQueueSize bounds the live backlog at min(100 + rows, 8192); overflow expires
+// the watch during either snapshot delivery or steady-state consumption.
+func watchQueueSize(rows int) int {
+	// Keep base headroom at least as large as either SQLite watcher buffer (incomingBufSize, outgoingBufSize).
+	const baseQueueSize = 100
+	const maxQueueSize = 8192
+	if rows >= maxQueueSize-baseQueueSize {
+		return maxQueueSize
+	}
+	return baseQueueSize + rows
 }
 
 func (s *imitator) GetRevision() uint64 {
@@ -290,13 +306,14 @@ func (s *imitator) SetRevision(version interface{}) {
 	}
 }
 
-func (s *imitator) Watch(ctx context.Context, key string, rev uint64) <-chan watch.Event {
-	wch := make(chan watch.Event)
-	receiver := watchhook.NewChanReceiver(wch)
+// watchLocked requires the caller to retain s.lock from listLocked through registration:
+// otherwise a new hook can miss the invalidation for a Pod still in its snapshot,
+// leaving the client with a deleted Pod until its next list.
+func (s *imitator) watchLocked(ctx context.Context, key string, rev uint64, queueSize int) (<-chan watch.Event, error) {
+	receiver, wch := watchhook.NewContextChanReceiver(ctx, key, queueSize)
 	wh, err := watchhook.NewWatchHook(key, rev, receiver)
 	if err != nil {
-		klog.Errorf("add hook for %s failed, %v", key, err)
-		return nil
+		return nil, fmt.Errorf("register watch for %s: %w", key, err)
 	}
 
 	go func() {
@@ -304,7 +321,7 @@ func (s *imitator) Watch(ctx context.Context, key string, rev uint64) <-chan wat
 		wh.Stop()
 		close(wch)
 	}()
-	return wch
+	return wch, nil
 }
 
 // Event transform the message to watch.event

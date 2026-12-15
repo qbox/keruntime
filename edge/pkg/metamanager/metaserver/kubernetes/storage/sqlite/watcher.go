@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -22,8 +22,6 @@ package sqlite
 
 import (
 	"context"
-	"fmt"
-	"strings"
 	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,7 +30,7 @@ import (
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/klog/v2"
 
-	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
+	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/agent"
 	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/metaserver/kubernetes/storage/sqlite/imitator"
 	"github.com/kubeedge/kubeedge/pkg/metaserver"
@@ -54,7 +52,6 @@ type watcher struct {
 type watchChan struct {
 	watcher           *watcher
 	key               string
-	initialRev        int64
 	recursive         bool
 	internalPred      storage.SelectionPredicate
 	ctx               context.Context
@@ -73,16 +70,8 @@ func newWatcher(client imitator.Client, codec runtime.Codec) *watcher {
 	}
 }
 
-// To implement Receiver
-func (wc *watchChan) Receive(e watch.Event) error {
-	wc.sendEvent(&e)
-	return nil
-}
-
 // Watch watches on a key and returns a watch.Interface that transfers relevant notifications.
-// If rev is zero, it will return the existing object(s) and then start watching from
-// the maximum revision+1 from returned objects.
-// If rev is non-zero, it will watch events happened after given revision.
+// It returns existing objects followed by events newer than the LIST revision; rev is ignored.
 // If recursive is false, it watches on given key.
 // If recursive is true, it watches any children and directories under the key, excluding the root key itself.
 // pred must be non-nil. Only if pred matches the change, it will be returned.
@@ -90,18 +79,16 @@ func (w *watcher) Watch(ctx context.Context, key string, rev int64, recursive bo
 	// TODO: support rev != 0
 	if rev != 0 {
 		klog.Warningf("base storage now only support rev == 0, but get rev == %v, force set to 0!", rev)
-		rev = 0
 	}
-	wc := w.createWatchChan(ctx, key, rev, recursive, pred)
+	wc := w.createWatchChan(ctx, key, recursive, pred)
 	go wc.run()
 	return wc, nil
 }
 
-func (w *watcher) createWatchChan(ctx context.Context, key string, rev int64, recursive bool, pred storage.SelectionPredicate) *watchChan {
+func (w *watcher) createWatchChan(ctx context.Context, key string, recursive bool, pred storage.SelectionPredicate) *watchChan {
 	wc := &watchChan{
 		watcher:           w,
 		key:               key,
-		initialRev:        rev,
 		recursive:         recursive,
 		internalPred:      pred,
 		incomingEventChan: make(chan *watch.Event, incomingBufSize),
@@ -159,49 +146,22 @@ func (wc *watchChan) ResultChan() <-chan watch.Event {
 	return wc.resultChan
 }
 
-// sync tries to retrieve existing data and send them to process.
-// The revision to watch will be set to the revision in response.
-// All events sent will have isCreated=true
-func (wc *watchChan) sync() error {
-	switch wc.recursive {
-	case true: /*list*/
-		resp, err := wc.watcher.client.List(context.TODO(), wc.key)
-		if err != nil {
-			return err
-		}
-		for _, kv := range *resp.Kvs {
-			event, err := wc.parseMeta(&kv)
-			if err != nil {
-				klog.Errorf("parse meta failed, %v", err)
-				continue
-			}
-			wc.sendEvent(event)
-		}
-		wc.initialRev = int64(resp.Revision)
-	case false: /*get*/
-		resp, err := wc.watcher.client.List(context.TODO(), wc.key)
-		if err != nil {
-			return err
-		}
-		if len(*resp.Kvs) > 1 {
-			klog.Warningf("get %v obj in key %v", len(*resp.Kvs), wc.key)
-		}
-		for _, kv := range *resp.Kvs {
-			event, err := wc.parseMeta(&kv)
-			if err != nil {
-				klog.Errorf("parse meta failed, %v", err)
-				continue
-			}
-			wc.sendEvent(event)
-		}
-		wc.initialRev = int64(resp.Revision)
+// sendInitialEvents delivers the LIST snapshot before consuming live events.
+func (wc *watchChan) sendInitialEvents(resp imitator.Resp) {
+	if !wc.recursive && len(*resp.Kvs) > 1 {
+		klog.Warningf("get %v obj in key %v", len(*resp.Kvs), wc.key)
 	}
-	klog.Infof("get storage revision:%v", wc.initialRev)
-	return nil
+	for _, kv := range *resp.Kvs {
+		event, err := wc.parseMeta(&kv)
+		if err != nil {
+			klog.Errorf("parse meta failed, %v", err)
+			continue
+		}
+		wc.sendEvent(event)
+	}
 }
 
-// parseMeta converts meta data to watch.Event
-// and is only called in sync()
+// parseMeta converts snapshot data to an Added event.
 func (wc *watchChan) parseMeta(kv *v2.MetaV2) (*watch.Event, error) {
 	obj, err := runtime.Decode(wc.watcher.codec, []byte(kv.Value))
 	if err != nil {
@@ -213,42 +173,38 @@ func (wc *watchChan) parseMeta(kv *v2.MetaV2) (*watch.Event, error) {
 	}, nil
 }
 
-// logWatchChannelErr checks whether the error is about mvcc revision compaction which is regarded as warning
-func logWatchChannelErr(err error) {
-	if !strings.Contains(err.Error(), "mvcc: required revision has been compacted") {
-		klog.Errorf("watch chan error: %v", err)
-	} else {
-		klog.Warningf("watch chan error: %v", err)
-	}
-}
-
-// startWatching does:
-// - get current objects if initialRev=0; set initialRev to current rev
-// - watch on given key and send events to process.
+// startWatching enqueues the LIST snapshot before consuming live events.
 func (wc *watchChan) startWatching(watchClosedCh chan struct{}) {
-	klog.Infof("start watching, rev:%v", wc.initialRev)
-	if wc.initialRev == 0 {
-		if err := wc.sync(); err != nil {
-			klog.Errorf("failed to sync with latest state: %v", err)
-			wc.sendError(err)
-			return
-		}
+	resp, liveEvents, err := wc.watcher.client.ListAndWatch(wc.ctx, wc.key)
+	if err != nil {
+		klog.Errorf("failed to sync with latest state: %v", err)
+		wc.sendError(err)
+		return
 	}
-	wch := wc.watcher.client.Watch(wc.ctx, wc.key, uint64(wc.initialRev+1))
-	for wres := range wch {
-		wc.sendEvent(&wres)
+	wc.sendInitialEvents(resp)
+	for wres := range liveEvents {
+		event := wres
+		wc.sendEvent(&event)
 	}
-	wc.sendError(fmt.Errorf("stop to watch sqlite/meta_v2"))
 	close(watchClosedCh)
 }
 
-// processEvent processes events from etcd watcher and sends results to resultChan.
+// processEvent translates selector transitions into Added or Deleted and forwards matching events.
+// A watch.Error is forwarded before canceling the watch.
 func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	for {
 		select {
 		case e := <-wc.incomingEventChan:
+			if e.Type == watch.Error {
+				select {
+				case wc.resultChan <- *e:
+				case <-wc.ctx.Done():
+				}
+				wc.cancel()
+				return
+			}
 			var res = e
 			key, err := metaserver.KeyFuncObj(e.Object)
 			if err != nil {
@@ -267,7 +223,7 @@ func (wc *watchChan) processEvent(wg *sync.WaitGroup) {
 			case hasBeenAdded && matched:
 				//It has been added and is not dropped. Continue
 			case !hasBeenAdded && !matched:
-				//It has been added and is not dropped. Continue
+				// The object was never visible to this watch; drop it.
 				klog.V(4).Infof("[apiservelite-watchChan]drop event: %v", e)
 				continue
 			case !hasBeenAdded && matched && res.Type == watch.Modified:
@@ -305,10 +261,6 @@ func (wc *watchChan) filter(obj runtime.Object) bool {
 	}
 	matched, err := wc.internalPred.Matches(obj)
 	return err == nil && matched
-}
-
-func (wc *watchChan) acceptAll() bool {
-	return wc.internalPred.Empty()
 }
 
 func transformErrorToEvent(err error) *watch.Event {

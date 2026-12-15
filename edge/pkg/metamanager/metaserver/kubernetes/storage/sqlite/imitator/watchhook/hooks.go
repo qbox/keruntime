@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage/etcd3"
@@ -50,6 +51,31 @@ func TriggerPodDeletion(e watch.Event) {
 	trigger(e, true)
 }
 
+// PreparePodWatchInvalidation must snapshot hooks under the storage write lock to exclude later watches.
+// Invoke after unlocking so delivery cannot block storage. Local cleanup has no authoritative cloud RV
+// for a Deleted event, so matching watches receive 410 and must relist.
+func PreparePodWatchInvalidation(key string) func() {
+	gvr, namespace, name := metaserver.ParseKey(key)
+	hooksLock.RLock()
+	matching := make([]*WatchHook, 0)
+	for _, hook := range hooks {
+		if (hook.GetGVR().Empty() || hook.GetGVR() == gvr) &&
+			(hook.GetNamespace() == "" || hook.GetNamespace() == namespace) &&
+			(hook.GetName() == "" || hook.GetName() == name) {
+			matching = append(matching, hook)
+		}
+	}
+	hooksLock.RUnlock()
+	return func() {
+		status := apierrors.NewResourceExpired("local Pod cache changed; relist required").Status()
+		for _, hook := range matching {
+			if err := hook.Do(watch.Event{Type: watch.Error, Object: status.DeepCopy()}); err != nil {
+				klog.Errorf("failed to invalidate Pod watch: %v", err)
+			}
+		}
+	}
+}
+
 // trigger dispatches e to all matching hooks. When allowUIDFallback is true, Deleted events
 // are additionally guarded by each hook's per-key observedUID (recorded only from non-Deleted
 // events delivered through trigger).
@@ -92,7 +118,7 @@ func trigger(e watch.Event, allowUIDFallback bool) {
 			rev, err := etcd3.Versioner.ParseResourceVersion(accessor.GetResourceVersion())
 			if err != nil {
 				klog.Errorf("failed to parse resource version, %v", err)
-				return
+				continue
 			}
 			compRev = hook.GetResourceVersion() < rev
 		}
