@@ -174,10 +174,14 @@ type CloudHub struct {
 	// TokenRefreshDuration indicates the interval of cloudcore token refresh, unit is hour
 	// default 12h
 	TokenRefreshDuration time.Duration `json:"tokenRefreshDuration,omitempty"`
-	// ObjectSyncNamespace limits namespaced reliable delivery and reconciliation to one namespace.
+	// ObjectSyncNamespace identifies the primary namespace for reliable delivery and reconciliation.
 	// It is required with ObjectSyncOnDemand, where it scopes point requests without starting a checkpoint informer.
 	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
 	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
+	// AdditionalObjectSyncNamespaces enables reliable delivery for extra workload
+	// namespaces in on-demand mode. Certificate sync and reconnect replay keep
+	// using their existing namespaces.
+	AdditionalObjectSyncNamespaces []string `json:"additionalObjectSyncNamespaces,omitempty"`
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
 	// point requests instead. This canary mode has no offline reconciliation.
 	ObjectSyncOnDemand bool `json:"objectSyncOnDemand,omitempty"`

@@ -110,6 +110,29 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	allErrs := field.ErrorList{}
+	if len(c.AdditionalObjectSyncNamespaces) > 0 {
+		path := field.NewPath("modules", "cloudHub", "additionalObjectSyncNamespaces")
+		if !c.Enable || !c.ObjectSyncOnDemand || c.ObjectSyncNamespace == "" {
+			allErrs = append(allErrs, field.Forbidden(path, "requires namespaced on-demand ObjectSync"))
+		}
+		reserved := map[string]bool{c.ResolvedStateNamespace(): true, c.DomainCertificateSyncNamespace: true, c.LegacyBroadcastCertificateJournalNamespace: true}
+		for _, source := range c.DomainCertificateSyncSourceNamespaces {
+			reserved[source] = true
+		}
+		seen := map[string]bool{c.ObjectSyncNamespace: true}
+		for i, ns := range c.AdditionalObjectSyncNamespaces {
+			for _, reason := range kubevalidation.IsDNS1123Label(ns) {
+				allErrs = append(allErrs, field.Invalid(path.Index(i), ns, reason))
+			}
+			if reserved[ns] || strings.HasPrefix(ns, "kube-") {
+				allErrs = append(allErrs, field.Forbidden(path.Index(i), "reserved namespace"))
+			}
+			if seen[ns] {
+				allErrs = append(allErrs, field.Duplicate(path.Index(i), ns))
+			}
+			seen[ns] = true
+		}
+	}
 	if raw := c.TerminatingPodReplayNodeSelector; raw != "" {
 		path := field.NewPath("modules", "cloudHub", "terminatingPodReplayNodeSelector")
 		if selector, err := labels.Parse(raw); err != nil || selector.Empty() {

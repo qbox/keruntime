@@ -129,14 +129,15 @@ type lookup struct {
 
 // Store is shared by all sessions on one replica. It needs no List or Watch.
 type Store struct {
-	root            context.Context
-	client          dynamic.Interface
-	gate            chan struct{}
-	limit           *rate.Limiter
-	admission       time.Duration
-	request         time.Duration
-	namespace       string
-	deferredDeletes deferredDeleteQueue
+	root                 context.Context
+	client               dynamic.Interface
+	gate                 chan struct{}
+	limit                *rate.Limiter
+	admission            time.Duration
+	request              time.Duration
+	namespace            string
+	additionalNamespaces map[string]bool
+	deferredDeletes      deferredDeleteQueue
 
 	mu            sync.Mutex
 	lookups       map[Key]*lookup
@@ -153,20 +154,36 @@ func New(ctx context.Context, client dynamic.Interface, namespaces ...string) *S
 	if len(namespaces) != 0 {
 		namespace = namespaces[0]
 	}
+	var additional map[string]bool
+	if len(namespaces) > 1 && namespace != "" {
+		additional = make(map[string]bool, len(namespaces)-1)
+		for _, ns := range namespaces[1:] {
+			if ns != "" {
+				additional[ns] = true
+			}
+		}
+	}
 	return &Store{
-		namespace:       namespace,
-		deferredDeletes: deferredDeleteQueue{jobs: make(chan deferredDelete, deferredDeleteCapacity)},
-		root:            ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
+		additionalNamespaces: additional,
+		namespace:            namespace,
+		deferredDeletes:      deferredDeleteQueue{jobs: make(chan deferredDelete, deferredDeleteCapacity)},
+		root:                 ctx, client: client, gate: make(chan struct{}, maxInflight), limit: rate.NewLimiter(requestsPerSecond, burst),
 		admission: admissionTimeout, request: requestTimeout,
 		order: list.New(), entries: make(map[Key]*list.Element), lookups: make(map[Key]*lookup),
 		ttl: positiveTTL, missingTTL: negativeTTL, capacity: cacheCapacity,
 	}
 }
 
+// AllowsAdditionalNamespace reports explicit extra delivery scopes only.
+// An unscoped store must never widen a dispatcher's configured scope.
+func (s *Store) AllowsAdditionalNamespace(ns string) bool {
+	return s.additionalNamespaces[ns]
+}
+
 // Allows restricts namespaced checkpoints. Cluster-scoped checkpoints retain
 // their existing cluster scope.
 func (s *Store) Allows(k Key) bool {
-	return k.Namespace == "" || s.namespace == "" || k.Namespace == s.namespace
+	return k.Namespace == "" || s.namespace == "" || k.Namespace == s.namespace || s.AllowsAdditionalNamespace(k.Namespace)
 }
 
 func (s *Store) resource(k Key) dynamic.ResourceInterface {

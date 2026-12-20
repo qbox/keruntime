@@ -100,7 +100,7 @@ kubernetes controller which manages devices so that the device metadata/status d
 			// To help debugging, immediately log version
 			klog.Infof("Version: %+v", version.Get())
 			hub := config.Modules.CloudHub
-			client.InitKubeEdgeClientWithCheckpointPolicy(config.KubeAPIConfig, hub.ObjectSyncNamespace, hub.ObjectSyncOnDemand)
+			client.InitKubeEdgeClientWithCheckpointPolicy(config.KubeAPIConfig, hub.ObjectSyncNamespace, hub.ObjectSyncOnDemand, hub.AdditionalObjectSyncNamespaces...)
 
 			// Negotiate TunnelPort for multi cloudcore instances
 			waitTime := rand.Int31n(10)

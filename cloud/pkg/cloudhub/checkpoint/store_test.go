@@ -509,3 +509,33 @@ func TestDeleteRetriesConflictForSameIncarnation(t *testing.T) {
 		t.Fatalf("conditional cleanup should retry once: deletes=%d, err=%v", atomic.LoadInt32(&deletes), err)
 	}
 }
+
+func TestExtraWorkloadCheckpointIsolation(t *testing.T) {
+	ctx := context.Background()
+	probe := fakeRecord("23")
+	probe.SetNamespace("e2e-probe")
+	probe.SetUID("probe-checkpoint")
+	d := fake.NewSimpleDynamicClient(runtime.NewScheme(), fakeRecord("12"), probe)
+	s := New(ctx, d, "default", "e2e-probe")
+	ref := testRef
+	ref.Key.Namespace = "e2e-probe"
+	ref.ObjectName = "prober"
+	r, err := s.Prepare(ctx, ref)
+	if err != nil || r.Confirmed != "23" {
+		t.Fatalf("probe: %+v, %v", r, err)
+	}
+	if err = s.Acknowledge(ctx, ref.Key, r.UID, "24"); err != nil {
+		t.Fatal(err)
+	}
+	for ns, rv := range map[string]string{"default": "12", "e2e-probe": "24"} {
+		r, err = s.Lookup(ctx, Key{Namespace: ns, Name: testKey.Name})
+		if err != nil || r.Confirmed != rv {
+			t.Fatalf("%s: %+v %v", ns, r, err)
+		}
+	}
+	count := len(d.Actions())
+	ref.Key.Namespace = "unrelated"
+	if _, err = s.Prepare(ctx, ref); err == nil || len(d.Actions()) != count {
+		t.Fatal("out-of-scope prepare must fail before contacting the API")
+	}
+}
