@@ -48,6 +48,7 @@ func (uc *UpstreamController) snapshotFilter(node, kind string) func(metav1.Obje
 // tombstones, so deletion can still clean up after the last Pod is gone.
 func (dc *DownstreamController) workloadTargets(obj metav1.Object, kind, op string) ([]string, metav1.Object) {
 	ns, name := obj.GetNamespace(), obj.GetName()
+	labels := obj.GetLabels()
 	nodes := workloadref.Lookup(dc.podLister, ns, "", kind)[name]
 	if op == model.DeleteOperation {
 		if nodes == nil {
@@ -65,7 +66,7 @@ func (dc *DownstreamController) workloadTargets(obj metav1.Object, kind, op stri
 	}
 	var targets []string
 	for n := range nodes {
-		if dc.lc.IsEdgeNode(n) && matchesTarget(obj.GetLabels(), n) {
+		if dc.lc.IsEdgeNode(n) && matchesTarget(labels, n) {
 			targets = append(targets, n)
 		}
 	}

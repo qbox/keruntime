@@ -117,3 +117,90 @@ func TestAdditionalWorkloadScope(t *testing.T) {
 		t.Fatal("expected identity-only deletion without mutating informer object")
 	}
 }
+
+func TestAdditionalNativeDeletion(t *testing.T) {
+	const ns = "e2e-probe"
+	old := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = old })
+	hubconfig.Config.AdditionalObjectSyncNamespaces = []string{ns}
+	lc := &manager.LocationCache{}
+	// Two former consumers remain after the Pods are gone. Only the
+	// directed node should see even the data-free delete.
+	for _, node := range []string{"target", "other"} {
+		lc.UpdateEdgeNode(node)
+		lc.AddOrUpdatePod(v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns}, Spec: v1.PodSpec{
+			NodeName: node, Volumes: []v1.Volume{
+				{VolumeSource: v1.VolumeSource{Secret: &v1.SecretVolumeSource{SecretName: "obj"}}},
+				{VolumeSource: v1.VolumeSource{ConfigMap: &v1.ConfigMapVolumeSource{LocalObjectReference: v1.LocalObjectReference{Name: "obj"}}}},
+			},
+		}})
+	}
+	dc := &DownstreamController{lc: lc}
+	for _, kind := range []string{model.ResourceTypeSecret, model.ResourceTypeConfigmap} {
+		t.Run(kind, func(t *testing.T) {
+			m := metav1.ObjectMeta{Namespace: ns, Name: "obj", UID: "uid", ResourceVersion: "71",
+				Labels:      map[string]string{constants.ConfigType: constants.Native, constants.AppName: "app", constants.NodeName: "target", "extra": "private"},
+				Annotations: map[string]string{"last-applied": "private"}}
+			var obj metav1.Object
+			if kind == model.ResourceTypeSecret {
+				m.Labels[constants.Domain] = "test.invalid"
+				obj = &v1.Secret{ObjectMeta: m, Data: map[string][]byte{"private": []byte("value")}}
+			} else {
+				obj = &v1.ConfigMap{ObjectMeta: m, Data: map[string]string{"private": "value"}}
+			}
+			want := "obj/app"
+			if kind == model.ResourceTypeSecret {
+				want += "/test.invalid"
+			}
+			if id := nativeResourceID(obj); id != want {
+				t.Errorf("route %q, want %q", id, want)
+			}
+			targets, tomb := dc.workloadTargets(obj, kind, model.DeleteOperation)
+			if len(targets) != 1 || targets[0] != "target" {
+				t.Errorf("delete reached %v, want only target", targets)
+			}
+			if tomb.GetUID() != m.UID || tomb.GetResourceVersion() != m.ResourceVersion || tomb.GetLabels() != nil || tomb.GetAnnotations() != nil || obj.GetLabels()["extra"] != "private" {
+				t.Fatal("delete must carry only identity and must not mutate the original")
+			}
+			switch v := tomb.(type) {
+			case *v1.Secret:
+				if v.Data != nil || v.StringData != nil {
+					t.Fatal("secret data in tombstone")
+				}
+			case *v1.ConfigMap:
+				if v.Data != nil || v.BinaryData != nil {
+					t.Fatal("configmap data in tombstone")
+				}
+			}
+			m.Labels[constants.NodeName] = ""
+			if targets, _ := dc.workloadTargets(obj, kind, model.DeleteOperation); len(targets) != 0 {
+				t.Fatalf("empty target allowed %v", targets)
+			}
+		})
+	}
+}
+
+func TestNativeResourceID(t *testing.T) {
+	old := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = old })
+	hubconfig.Config.AdditionalObjectSyncNamespaces = []string{"extra"}
+	meta := metav1.ObjectMeta{Name: "item", Namespace: "extra", Labels: map[string]string{
+		constants.ConfigType: constants.Native, constants.AppName: "app", constants.Domain: "site.test",
+	}}
+	primary := meta
+	primary.Namespace = "default"
+	for _, tc := range []struct {
+		obj  metav1.Object
+		want string
+	}{
+		{&v1.ConfigMap{ObjectMeta: meta}, "item/app/site.test"},
+		{&v1.Secret{ObjectMeta: meta}, "item/app/site.test"},
+		{&v1.ConfigMap{ObjectMeta: primary}, "item/app"},
+		{&v1.Secret{ObjectMeta: primary}, "item/app/site.test"},
+		{&v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "plain", Labels: map[string]string{constants.AppName: "app"}}}, "plain"},
+	} {
+		if id := nativeResourceID(tc.obj); id != tc.want {
+			t.Errorf("%T in %s: %q, want %q", tc.obj, tc.obj.GetNamespace(), id, tc.want)
+		}
+	}
+}

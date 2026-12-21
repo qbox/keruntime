@@ -330,11 +330,7 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 		if internalCertificateConfigMap(configMap) {
 			continue
 		}
-		appName, _ := parseNativeLabels(configMap.Labels)
-		resourceID := configMap.Name
-		if appName != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + appName
-		}
+		resourceID := nativeResourceID(configMap)
 		resource, err := messagelayer.BuildResource(nodeId, configMap.Namespace, model.ResourceTypeConfigmap, resourceID)
 		if err != nil {
 			klog.Warningf("build message resource failed with error: %s", err)
@@ -370,14 +366,7 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 			(node == "" || node != nodeId) {
 			continue
 		}
-		appName, domain := parseNativeLabels(secret.Labels)
-		resourceID := secret.Name
-		if appName != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + appName
-		}
-		if domain != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + domain
-		}
+		resourceID := nativeResourceID(secret)
 		resource, err := messagelayer.BuildResource(nodeId, secret.Namespace, model.ResourceTypeSecret, resourceID)
 		if err != nil {
 			klog.Warningf("build message resource failed with error: %s", err)
@@ -396,21 +385,24 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	}
 }
 
-func parseNativeLabels(labels map[string]string) (string, string) {
-	if labels == nil || len(labels) == 0 {
-		return "", ""
+// Use the original object for both snapshots and watch events. A delete
+// payload has no labels, so its route must already contain the edge cache key.
+func nativeResourceID(obj metaV1.Object) string {
+	id, labels := obj.GetName(), obj.GetLabels()
+	if labels[constants.ConfigType] != constants.Native {
+		return id
 	}
-	appName, domain := "", ""
-	configType := labels[constants.ConfigType]
-	if configType == constants.Native {
-		if val, ok := labels[constants.AppName]; ok {
-			appName = val
-		}
-		if val, ok := labels[constants.Domain]; ok {
-			domain = val
-		}
+	app := labels[constants.AppName]
+	if app != "" {
+		id += commonconstants.ResourceSep + app
 	}
-	return appName, domain
+	// Legacy ConfigMap routes only use the app. For an additional namespace
+	// include the domain when the edge would derive it from the body.
+	_, secret := obj.(*v1.Secret)
+	if domain := labels[constants.Domain]; domain != "" && (secret || (app != "" && additionalWorkload(obj.GetNamespace()))) {
+		id += commonconstants.ResourceSep + domain
+	}
+	return id
 }
 
 func (uc *UpstreamController) updateRuleStatus() {

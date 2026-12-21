@@ -129,9 +129,8 @@ func (dc *DownstreamController) syncConfigMap() {
 				continue // continue to next select
 			}
 			var nodes []string
-			labels := configMap.ObjectMeta.Labels
-			appName := ""
-
+			labels := configMap.Labels
+			resourceID := nativeResourceID(configMap)
 			var payload metav1.Object = configMap
 			if additionalWorkload(configMap.Namespace) {
 				nodes, payload = dc.workloadTargets(configMap, model.ResourceTypeConfigmap, operation)
@@ -143,9 +142,6 @@ func (dc *DownstreamController) syncConfigMap() {
 							nodes = []string{val}
 						} else {
 							nodes, _ = util.GetEdgeNodes()
-						}
-						if val, ok := labels[constants.AppName]; ok {
-							appName = val
 						}
 					}
 				}
@@ -160,10 +156,6 @@ func (dc *DownstreamController) syncConfigMap() {
 			}
 			klog.V(4).Infof("there are %d nodes need to sync config map, operation: %s", len(nodes), e.Type)
 			for _, n := range nodes {
-				resourceID := configMap.Name
-				if appName != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + appName
-				}
 				resource, err := messagelayer.BuildResource(n, configMap.Namespace, model.ResourceTypeConfigmap, resourceID)
 				if err != nil {
 					klog.Warningf("build message resource failed with error: %s", err)
@@ -219,8 +211,8 @@ func (dc *DownstreamController) syncSecret() {
 			}
 
 			var nodes []string
-			labels := secret.ObjectMeta.Labels
-			appName, domain := "", ""
+			labels := secret.Labels
+			resourceID := nativeResourceID(secret)
 			var payload metav1.Object = secret
 			if additionalWorkload(secret.Namespace) {
 				nodes, payload = dc.workloadTargets(secret, model.ResourceTypeSecret, operation)
@@ -233,12 +225,6 @@ func (dc *DownstreamController) syncSecret() {
 						} else {
 							nodes, _ = util.GetEdgeNodes()
 						}
-						if val, ok := labels[constants.AppName]; ok {
-							appName = val
-						}
-						if val, ok := labels[constants.Domain]; ok {
-							domain = val
-						}
 					}
 				}
 				if nodes == nil || len(nodes) == 0 {
@@ -250,13 +236,6 @@ func (dc *DownstreamController) syncSecret() {
 			}
 			klog.V(4).Infof("there are %d nodes need to sync secret, operation: %s", len(nodes), e.Type)
 			for _, n := range nodes {
-				resourceID := secret.Name
-				if appName != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + appName
-				}
-				if domain != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + domain
-				}
 				resource, err := messagelayer.BuildResource(n, secret.Namespace, model.ResourceTypeSecret, resourceID)
 				if err != nil {
 					klog.Warningf("build message resource failed with error: %s", err)
