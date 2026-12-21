@@ -132,22 +132,27 @@ func (dc *DownstreamController) syncConfigMap() {
 			labels := configMap.ObjectMeta.Labels
 			appName := ""
 
-			if labels != nil && len(labels) != 0 {
-				configType := labels[constants.ConfigType]
-				if configType == constants.Native {
-					if val, ok := labels[constants.NodeName]; ok {
-						nodes = []string{val}
-					} else {
-						nodes, _ = util.GetEdgeNodes()
-					}
-					if val, ok := labels[constants.AppName]; ok {
-						appName = val
+			var payload metav1.Object = configMap
+			if additionalWorkload(configMap.Namespace) {
+				nodes, payload = dc.workloadTargets(configMap, model.ResourceTypeConfigmap, operation)
+			} else {
+				if labels != nil && len(labels) != 0 {
+					configType := labels[constants.ConfigType]
+					if configType == constants.Native {
+						if val, ok := labels[constants.NodeName]; ok {
+							nodes = []string{val}
+						} else {
+							nodes, _ = util.GetEdgeNodes()
+						}
+						if val, ok := labels[constants.AppName]; ok {
+							appName = val
+						}
 					}
 				}
-			}
 
-			if nodes == nil || len(nodes) == 0 {
-				nodes = dc.lc.ConfigMapNodes(configMap.Namespace, configMap.Name)
+				if nodes == nil || len(nodes) == 0 {
+					nodes = dc.lc.ConfigMapNodes(configMap.Namespace, configMap.Name)
+				}
 			}
 
 			if e.Type == watch.Deleted {
@@ -167,7 +172,7 @@ func (dc *DownstreamController) syncConfigMap() {
 				msg := model.NewMessage("").
 					SetResourceVersion(configMap.ResourceVersion).
 					BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, operation).
-					FillBody(configMap)
+					FillBody(payload)
 				err = dc.messageLayer.Send(*msg)
 				if err != nil {
 					klog.Warningf("send message failed with error: %s, operation: %s, resource: %s", err, msg.GetOperation(), msg.GetResource())
@@ -216,24 +221,29 @@ func (dc *DownstreamController) syncSecret() {
 			var nodes []string
 			labels := secret.ObjectMeta.Labels
 			appName, domain := "", ""
-			if labels != nil && len(labels) != 0 {
-				configType := labels[constants.ConfigType]
-				if configType == constants.Native {
-					if val, ok := labels[constants.NodeName]; ok {
-						nodes = []string{val}
-					} else {
-						nodes, _ = util.GetEdgeNodes()
-					}
-					if val, ok := labels[constants.AppName]; ok {
-						appName = val
-					}
-					if val, ok := labels[constants.Domain]; ok {
-						domain = val
+			var payload metav1.Object = secret
+			if additionalWorkload(secret.Namespace) {
+				nodes, payload = dc.workloadTargets(secret, model.ResourceTypeSecret, operation)
+			} else {
+				if labels != nil && len(labels) != 0 {
+					configType := labels[constants.ConfigType]
+					if configType == constants.Native {
+						if val, ok := labels[constants.NodeName]; ok {
+							nodes = []string{val}
+						} else {
+							nodes, _ = util.GetEdgeNodes()
+						}
+						if val, ok := labels[constants.AppName]; ok {
+							appName = val
+						}
+						if val, ok := labels[constants.Domain]; ok {
+							domain = val
+						}
 					}
 				}
-			}
-			if nodes == nil || len(nodes) == 0 {
-				nodes = dc.lc.SecretNodes(secret.Namespace, secret.Name)
+				if nodes == nil || len(nodes) == 0 {
+					nodes = dc.lc.SecretNodes(secret.Namespace, secret.Name)
+				}
 			}
 			if e.Type == watch.Deleted {
 				dc.lc.DeleteSecret(secret.Namespace, secret.Name)
@@ -255,7 +265,7 @@ func (dc *DownstreamController) syncSecret() {
 				msg := model.NewMessage("").
 					SetResourceVersion(secret.ResourceVersion).
 					BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, operation).
-					FillBody(secret)
+					FillBody(payload)
 				err = dc.messageLayer.Send(*msg)
 				if err != nil {
 					klog.Warningf("send message failed with error: %s, operation: %s, resource: %s", err, msg.GetOperation(), msg.GetResource())

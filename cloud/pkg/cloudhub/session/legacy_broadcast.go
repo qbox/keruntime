@@ -82,6 +82,9 @@ func (ns *NodeSession) writeOrderedMessage(msg *beehivemodel.Message, atWrite fu
 			return err
 		}
 	}
+	if !ns.workloadAllowed(msg) {
+		return errWorkloadReferenceGone
+	}
 	if err := ns.connection.WriteMessageAsync(msg); err != nil {
 		return transportWriteError{err}
 	}

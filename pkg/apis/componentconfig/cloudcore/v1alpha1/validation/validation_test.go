@@ -722,6 +722,30 @@ func TestTerminatingPodReplaySelector(t *testing.T) {
 	}
 }
 
+func TestAdditionalObjectSyncNamespaces(t *testing.T) {
+	c := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	c.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "hub.sock")
+	c.Enable = true
+	c.ObjectSyncOnDemand = true
+	c.ObjectSyncNamespace = "default"
+	c.StateNamespace = "hub-state"
+	c.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	if errs := ValidateModuleCloudHub(*c); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	for _, ns := range []string{"", "*", "default", "e2e-probe", "kube-system", "hub-state", "UPPER", "a,b"} {
+		c.AdditionalObjectSyncNamespaces = []string{"e2e-probe", ns}
+		if errs := ValidateModuleCloudHub(*c); len(errs) == 0 {
+			t.Errorf("allowed %q", ns)
+		}
+	}
+	c.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	c.ObjectSyncOnDemand = false
+	if errs := ValidateModuleCloudHub(*c); len(errs) == 0 {
+		t.Error("unscoped informer mode accepted extra namespace")
+	}
+}
+
 func TestPendingReplayOptions(t *testing.T) {
 	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
 	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")

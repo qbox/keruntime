@@ -115,6 +115,39 @@ func TestLegacyCertificateQueriesDoNotCoalesceWithBroadcasts(t *testing.T) {
 	}
 }
 
+func TestAdditionalOnDemandNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		namespaces []string
+		enabled    bool
+	}{
+		{[]string{"default"}, false},
+		{[]string{"default", "e2e-probe"}, true},
+		{nil, false},
+	} {
+		store := checkpoint.New(context.Background(), nil, tc.namespaces...)
+		d := NewOnDemandMessageDispatcher(nil, store, "default").(*messageDispatcher)
+		for ns, want := range map[string]bool{"default": true, "e2e-probe": tc.enabled, "other": false, "kube-system": false} {
+			if len(tc.namespaces) > 0 && store.Allows(checkpoint.Key{Namespace: ns}) != want {
+				t.Errorf("store mismatch for %q in %v", ns, tc.namespaces)
+			}
+			for _, op := range []string{beehivemodel.InsertOperation, beehivemodel.UpdateOperation, beehivemodel.DeleteOperation, beehivemodel.ResponseOperation} {
+				resource, err := messagelayer.BuildResource("edge", ns, "pod", "probe")
+				if err != nil {
+					t.Fatal(err)
+				}
+				msg := beehivemodel.NewMessage("").SetResourceVersion("30").BuildRouter("edgecontroller", "resource", resource, op).FillBody(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "probe", UID: "probe-uid"}})
+				pool := common.InitNodeMessagePool("edge")
+				d.enqueueDownstreamMessage("edge", pool, msg)
+				got := pool.AckMessageQueue.Len() == 1
+				pool.ShutDown()
+				if got != want {
+					t.Errorf("%s %s in %v: queued=%v want %v", ns, op, tc.namespaces, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
