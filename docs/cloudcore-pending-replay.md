@@ -27,11 +27,13 @@ modules:
 * `legacyBroadcastCertificateMessagesPerSecond` caps the transmission rate
   of journaled certificate inserts and updates **per session**, including
   retries. It requires the legacy broadcast certificate journal. A positive
-  rate uses an independent ACK worker. Zero keeps the serial path. Neither
-  directed Secrets nor revocations are placed behind this queue. Existing
-  delivery scope, journal admission, ordering and revocation checks still
-  apply. A smaller rate extends the time required for a complete first
-  certificate sync. At 20/s, allow at least 50 seconds for 1,007 entries,
+  rate enables an independent ACK worker on WebSocket sessions. QUIC
+  sessions apply the same cap on the serial ACK path because writes on
+  different streams can arrive out of order. On QUIC, certificate delivery
+  can still delay workloads. Zero disables pacing on both transports.
+  Existing scope, journal admission and revocation checks still apply.
+  A smaller rate extends the time required for a complete first certificate
+  sync. At 20/s, allow at least 50 seconds for 1,007 entries,
   plus ACK time, retries and journal preparation.
 * `prioritizeRootCAQueryReplies` routes successful, scoped
   `kube-root-ca.crt` ConfigMap query replies by message ID through the

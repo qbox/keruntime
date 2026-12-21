@@ -149,7 +149,7 @@ func (ns *NodeSession) sendLegacyCertificateQueryReply(wire *beehivemodel.Messag
 
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
 // selected legacy message. It does not create another live delivery path.
-func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference, paced bool) (bool, error) {
+func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference, fromWorker bool) (bool, error) {
 	cfg := ns.legacyBroadcast
 	if cfg == nil || ref.Kind != "Secret" || original.GetSource() != modules.EdgeControllerModuleName || original.GetGroup() != edgeconstants.GroupResource {
 		return false, nil
@@ -180,19 +180,19 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
 		return true, err
 	}
-	if ns.broadcasts != nil && !paced && (original.GetOperation() == beehivemodel.InsertOperation || original.GetOperation() == beehivemodel.UpdateOperation) {
-		ns.broadcasts.queue.Add(broadcastKey{key, original.GetID()})
-		return true, nil
+	var before func(context.Context) error
+	if sender := ns.broadcasts; sender != nil && (original.GetOperation() == beehivemodel.InsertOperation || original.GetOperation() == beehivemodel.UpdateOperation) {
+		if sender.queue != nil && !fromWorker {
+			sender.queue.Add(broadcastKey{key, original.GetID()})
+			return true, nil
+		}
+		before = sender.limit.Wait
 	}
 	check := func() error {
 		if !ns.isCurrentMessage(key, original) {
 			return errCertificateSuperseded
 		}
 		return legacyBroadcastAdmissionError(cfg.Journal.Admission(secret))
-	}
-	var before func(context.Context) error
-	if paced {
-		before = ns.broadcasts.limit.Wait
 	}
 	err := ns.writeWithAckGuard(wire, before, check, 5)
 	switch {

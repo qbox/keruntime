@@ -17,6 +17,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	edgeconst "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
+	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
 func legacyBroadcastSecret(name, uid string) *corev1.Secret {
@@ -471,10 +472,10 @@ func TestLegacyBroadcastQueryRepliesCompleteWithoutObjectSync(t *testing.T) {
 	}
 }
 
-// A slow background certificate must not consume the workload sender.
-func TestPacedCertificateDoesNotBlockPodOrCreateCheckpoint(t *testing.T) {
+func admittedBroadcast(t *testing.T) (*certsync.LegacyBroadcastJournal, *corev1.Secret) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 	kube := fake.NewSimpleClientset()
 	factory := informers.NewSharedInformerFactory(kube, 0)
 	journal := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, factory.Core().V1().Secrets(), nil)
@@ -489,9 +490,15 @@ func TestPacedCertificateDoesNotBlockPodOrCreateCheckpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return journal, secret
+}
+
+// A slow background certificate must not consume the workload sender.
+func TestPacedCertificateDoesNotBlockPodOrCreateCheckpoint(t *testing.T) {
+	journal, secret := admittedBroadcast(t)
 	ns, transport, api := newCheckpointSession(t, trackedDeleteRecord())
 	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: journal, MessagesPerSecond: 20})
-	ns.broadcasts = newBroadcastSender(20)
+	ns.broadcasts = newBroadcastSender(&conn.WSConnection{}, 20)
 	defer ns.broadcasts.queue.ShutDown()
 	cert := beehivemodel.NewMessage("").SetResourceVersion("1").BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource, "node/edge-1/default/secret/domain/miku-agent/domain.invalid", beehivemodel.InsertOperation).FillBody(secret)
 	enqueueAckMessage(ns.nodeMessagePool, cert)
@@ -536,5 +543,86 @@ func TestPacedCertificateDoesNotBlockPodOrCreateCheckpoint(t *testing.T) {
 	}
 	if ack := <-ns.checkpointACKs; ack.version != "2" || ack.record.UID != "cp" {
 		t.Fatal("wrong ACK record")
+	}
+}
+
+func TestBroadcastPacingByTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport conn.Connection
+		split     bool
+	}{
+		{"WebSocket", &conn.WSConnection{}, true},
+		{"QUIC", &conn.QuicConnection{}, false},
+		{"unknown", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newBroadcastSender(tc.transport, 20)
+			if s.queue != nil {
+				defer s.queue.ShutDown()
+			}
+			if (s.queue != nil) != tc.split {
+				t.Fatalf("independent worker enabled = %v", s.queue != nil)
+			}
+			if s.limit.Limit() != 20 || s.limit.Burst() != 1 {
+				t.Fatal("per-session rate cap lost")
+			}
+		})
+	}
+}
+
+// Model a transport where returning from a write does not guarantee its
+// delivery before the next write. Delay the upsert ACK while a delete for
+// the same Secret is queued on the normal sender.
+func TestUnorderedBroadcastWaitsForACKBeforeDelete(t *testing.T) {
+	journal, secret := admittedBroadcast(t)
+	ns, transport, _ := newCheckpointSession(t)
+	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{
+		Journal: journal, MessagesPerSecond: 20,
+		Eligible: func(string) bool { return false },
+	})
+	message := func(op, rv string) *beehivemodel.Message {
+		obj := secret.DeepCopy()
+		obj.ResourceVersion = rv
+		return beehivemodel.NewMessage("").SetResourceVersion(rv).
+			BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource,
+				"node/edge-1/default/secret/domain/miku-agent/domain.invalid", op).FillBody(obj)
+	}
+	upsert := message(beehivemodel.InsertOperation, "1")
+	del := message(beehivemodel.DeleteOperation, "2")
+	writes := make(chan string, 2)
+	transport.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(m *beehivemodel.Message) error {
+		writes <- m.GetID()
+		if m.GetID() == del.GetID() {
+			ns.ReceiveMessageAck(m.GetID())
+		}
+		return nil
+	}).Times(2)
+	done := make(chan struct{})
+	go func() { defer close(done); ns.Start() }()
+	defer func() { ns.OnReadTransportErr(); <-done }()
+	enqueueAckMessage(ns.nodeMessagePool, upsert)
+	select {
+	case id := <-writes:
+		if id != upsert.GetID() {
+			t.Fatalf("unexpected first message %s", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upsert missing")
+	}
+	enqueueAckMessage(ns.nodeMessagePool, del)
+	select {
+	case <-writes:
+		t.Fatal("delete was written while the broadcast was still in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	ns.ReceiveMessageAck(upsert.GetID())
+	select {
+	case id := <-writes:
+		if id != del.GetID() {
+			t.Fatalf("expected deletion, got %s", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("delete was not sent after ACK")
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	"github.com/kubeedge/viaduct/pkg/conn"
 )
 
 // Only journaled broadcast upserts use this worker. Store identities here,
@@ -19,8 +20,15 @@ type broadcastSender struct {
 	limit *rate.Limiter
 }
 
-func newBroadcastSender(perSecond int) *broadcastSender {
-	return &broadcastSender{queue: workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()), limit: rate.NewLimiter(rate.Limit(perSecond), 1)}
+func newBroadcastSender(transport conn.Connection, perSecond int) *broadcastSender {
+	s := &broadcastSender{limit: rate.NewLimiter(rate.Limit(perSecond), 1)}
+	// A write mutex orders submissions, not delivery across QUIC streams.
+	// Split the ACK workers only on a single ordered WebSocket. QUIC and
+	// unknown transports keep the original serial ACK path and the rate cap.
+	if _, ok := transport.(*conn.WSConnection); ok {
+		s.queue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter())
+	}
+	return s
 }
 
 func (ns *NodeSession) sendBroadcasts() {

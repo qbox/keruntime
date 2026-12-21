@@ -173,9 +173,11 @@ func (ns *NodeSession) Start() {
 	klog.Infof("Start session for edge node %s", ns.nodeID)
 
 	if cfg := ns.legacyBroadcast; cfg != nil && cfg.Journal != nil && cfg.MessagesPerSecond > 0 && ns.checkpointStore != nil {
-		ns.broadcasts = newBroadcastSender(cfg.MessagesPerSecond)
-		defer ns.broadcasts.queue.ShutDown()
-		go ns.sendBroadcasts()
+		ns.broadcasts = newBroadcastSender(ns.connection, cfg.MessagesPerSecond)
+		if ns.broadcasts.queue != nil {
+			defer ns.broadcasts.queue.ShutDown()
+			go ns.sendBroadcasts()
+		}
 	}
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
