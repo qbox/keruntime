@@ -58,6 +58,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 	"github.com/kubeedge/kubeedge/cloud/pkg/devicecontroller/controller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/types"
@@ -321,7 +322,11 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 	if configMapList == nil || len(configMapList) == 0 {
 		return
 	}
+	allow := uc.snapshotFilter(nodeId, model.ResourceTypeConfigmap)
 	for _, configMap := range configMapList {
+		if !allow(configMap) {
+			continue
+		}
 		if internalCertificateConfigMap(configMap) {
 			continue
 		}
@@ -352,7 +357,11 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	if secretList == nil || len(secretList) == 0 {
 		return
 	}
+	allow := uc.snapshotFilter(nodeId, model.ResourceTypeSecret)
 	for _, secret := range secretList {
+		if !allow(secret) {
+			continue
+		}
 		if hubconfig.Config.IsStateSecret(secret) ||
 			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
 			continue
@@ -813,6 +822,12 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	}
 	if err != nil {
 		return nil, err
+	}
+	if additionalWorkload(namespace) && (queryType == model.ResourceTypeSecret || queryType == model.ResourceTypeConfigmap) {
+		node, err := messagelayer.GetNodeID(msg)
+		if err != nil || !matchesTarget(obj.GetLabels(), node) || !workloadref.Lookup(uc.podLister, namespace, node, queryType)[name].Has(node) {
+			return nil, errors.NewNotFound(v1.Resource(queryType), name)
+		}
 	}
 	if err := util.SetMetaType(obj.(runtime.Object)); err != nil {
 		return nil, err

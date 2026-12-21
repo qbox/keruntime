@@ -83,3 +83,32 @@ func TestOnDemandTransportBlocksBothCheckpointCollections(t *testing.T) {
 		t.Fatalf("server received %d requests, want 5", seen)
 	}
 }
+
+func TestExtraNamespacePolicyWithPointTransport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	c := srv.Client()
+	c.Transport = objectSyncScopeTransport("default", "e2e-probe")(objectSyncPointTransport(c.Transport))
+	for _, ns := range []string{"default", "e2e-probe", "other"} {
+		for _, tc := range []struct {
+			verb, sub string
+			allowed   bool
+		}{
+			{"GET", "/od-example", true}, {"POST", "", true}, {"PUT", "/od-example/status", true}, {"DELETE", "/od-example", true},
+			{"GET", "", false}, {"GET", "?watch=true", false}, {"DELETE", "", false},
+		} {
+			url := srv.URL + objectSyncAPIBase + "namespaces/" + ns + "/objectsyncs" + tc.sub
+			req, err := http.NewRequest(tc.verb, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := c.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if (err == nil) != (tc.allowed && ns != "other") {
+				t.Fatalf("%s %s: %v", tc.verb, url, err)
+			}
+		}
+	}
+}

@@ -195,7 +195,8 @@ func (md *messageDispatcher) withinReliableScope(msg *beehivemodel.Message) bool
 		return true
 	}
 	ns, err := messagelayer.GetNamespace(*msg)
-	return err == nil && (ns == md.objectSyncNamespace || ns == v2.NullNamespace)
+	return err == nil && (ns == md.objectSyncNamespace || ns == v2.NullNamespace ||
+		(md.checkpointStore != nil && md.checkpointStore.AllowsAdditionalNamespace(ns)))
 }
 
 func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo) {
