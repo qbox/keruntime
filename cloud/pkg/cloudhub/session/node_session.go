@@ -26,6 +26,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -104,6 +105,7 @@ type NodeSession struct {
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
 	checkpointStore   *checkpoint.Store
+	workloadPods      corelisters.PodLister
 	checkpointACKs    chan onDemandAck
 	checkpointDeletes chan onDemandAck
 	checkpointRetries map[string]preparationRetry
@@ -347,6 +349,9 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 		common.TrimMessage(msg)
 		errWrite = ns.writeOrderedMessage(msg, nil)
 	}
+	if errors.Is(errWrite, errWorkloadReferenceGone) {
+		return false, nil
+	}
 	if err := errWrite; err != nil {
 		ns.SetTerminateErr(TransportErr)
 		return true, fmt.Errorf("send message to edge node %s err: %v", ns.nodeID, err)
@@ -381,6 +386,11 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 
 	if ns.checkpointStore != nil {
 		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
+		if errors.Is(err, errWorkloadReferenceGone) {
+			ns.nodeMessagePool.DropAckMessageIfCurrent(key.(string), msg)
+			ns.nodeMessagePool.AckMessageQueue.Forget(key)
+			return false, nil
+		}
 		if errors.Is(err, errCheckpointRequeued) {
 			return false, nil
 		}

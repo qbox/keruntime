@@ -179,8 +179,9 @@ type CloudHub struct {
 	// Empty preserves the cluster-wide behavior. ClusterObjectSync is not affected.
 	ObjectSyncNamespace string `json:"objectSyncNamespace,omitempty"`
 	// AdditionalObjectSyncNamespaces enables reliable delivery for extra workload
-	// namespaces in on-demand mode. Certificate sync and reconnect replay keep
-	// using their existing namespaces.
+	// namespaces in on-demand mode. Secret and ConfigMap data in these namespaces
+	// requires a direct reference from an active Pod assigned to the recipient.
+	// Certificate sync and Pod replay keep using their existing namespaces.
 	AdditionalObjectSyncNamespaces []string `json:"additionalObjectSyncNamespaces,omitempty"`
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
 	// point requests instead. This canary mode has no offline reconciliation.

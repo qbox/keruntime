@@ -5,6 +5,7 @@ import (
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -60,6 +61,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 
 	var messageDispatcher dispatcher.MessageDispatcher
 	var checkpointSynced []cache.InformerSynced
+	var workloadPods corelisters.PodLister
+	if modules.CloudHub.Enable && len(modules.CloudHub.AdditionalObjectSyncNamespaces) != 0 {
+		pods := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Pods()
+		checkpointSynced = append(checkpointSynced, pods.Informer().HasSynced)
+		workloadPods = pods.Lister()
+	}
 	monitor.ObjectSyncOnDemand.Set(0)
 	if modules.CloudHub.ObjectSyncOnDemand {
 		namespaces := append([]string{modules.CloudHub.ObjectSyncNamespace}, modules.CloudHub.AdditionalObjectSyncNamespaces...)
@@ -200,7 +207,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection, legacy)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection, legacy, workloadPods)
 
 	ch := &cloudHub{
 		enable:               modules.CloudHub.Enable,
