@@ -203,6 +203,22 @@ func TestParseResourceFromObjectBoundaries(t *testing.T) {
 	}
 }
 
+func TestNativeConfigMapKeyUsesRouteKind(t *testing.T) {
+	// Both an empty ConfigMap and base64 text also decode as a Secret.
+	for _, data := range []map[string]string{nil, {"value": "YWJj"}, {"value": "plain text"}} {
+		cm := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "extra", Name: "config",
+			Labels: map[string]string{edgecontrollerConstants.ConfigType: constants.Native, edgecontrollerConstants.AppName: "app"},
+		}, Data: data}
+		for _, route := range []string{"extra/configmap/config", "extra/configmap/config/app"} {
+			msg := model.NewMessage("").BuildRouter(ModuleNameController, modules.MetaGroup, route, model.UpdateOperation).FillBody(cm)
+			if key, _, _ := parseResourceFromObject(msg); key != "extra/configmap/config/app" {
+				t.Errorf("ConfigMap route %q resolved to %q", route, key)
+			}
+		}
+	}
+}
+
 func TestProcessUnsupportedOperation(t *testing.T) {
 	manager := newMetaManager(true)
 	message := model.NewMessage("").BuildRouter(manager.Name(), modules.MetaGroup, "default/unknown", "unsupported")
