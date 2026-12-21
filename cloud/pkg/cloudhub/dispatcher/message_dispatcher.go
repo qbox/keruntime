@@ -196,7 +196,7 @@ func (md *messageDispatcher) enqueueDownstreamMessage(nodeID string, pool *commo
 	}
 	// These are synchronous RPC responses. Do not merge two parent IDs or
 	// replace an asynchronous ConfigMap update in the UID-keyed ACK store.
-	if md.isRootCAQueryReply(nodeID, msg) {
+	if pool.OrderedRootCA && md.isRootCAQueryReply(nodeID, msg) {
 		md.enqueueNoAckMessage(pool, msg)
 		monitor.ObjectSyncDeliveryEvents.WithLabelValues("root_ca_query_reply").Inc()
 		return
@@ -214,7 +214,11 @@ func (md *messageDispatcher) isRootCAQueryReply(nodeID string, msg *beehivemodel
 		return false
 	}
 	cm, ok := msg.GetContent().(*corev1.ConfigMap)
-	if !ok || cm == nil || cm.Namespace != md.objectSyncNamespace || cm.Name != "kube-root-ca.crt" {
+	if !ok || cm == nil || cm.Namespace != md.objectSyncNamespace || cm.Name != "kube-root-ca.crt" ||
+		cm.UID == "" || cm.ResourceVersion != msg.GetResourceVersion() {
+		return false
+	}
+	if version, err := checkpoint.ParseVersion(cm.ResourceVersion); err != nil || version == 0 {
 		return false
 	}
 	resource, err := messagelayer.BuildResource(nodeID, cm.Namespace, beehivemodel.ResourceTypeConfigmap, cm.Name)

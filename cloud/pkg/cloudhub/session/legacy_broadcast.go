@@ -85,6 +85,17 @@ func (ns *NodeSession) writeOrderedMessage(msg *beehivemodel.Message, atWrite fu
 	if !ns.workloadAllowed(msg) {
 		return errWorkloadReferenceGone
 	}
+	if o := ns.rootCA; o != nil && msg.GetResource() == o.resource {
+		o.Lock()
+		defer o.Unlock()
+		if err := ns.ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		if msg, err = o.prepare(msg); err != nil {
+			return err
+		}
+	}
 	if err := ns.connection.WriteMessageAsync(msg); err != nil {
 		return transportWriteError{err}
 	}

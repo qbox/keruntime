@@ -155,6 +155,7 @@ func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
 	d := NewOnDemandMessageDispatcher(nil, store, "default", WithRootCAQueryPriority(true)).(*messageDispatcher)
 	pool := common.InitNodeMessagePool("edge")
 	defer pool.ShutDown()
+	pool.OrderedRootCA = true
 	makeMsg := func(parent, ns, name, op string) *beehivemodel.Message {
 		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: "config", ResourceVersion: "3"}}
 		return beehivemodel.NewMessage(parent).SetResourceVersion("3").BuildRouter("edgecontroller", "resource", "node/edge/"+ns+"/configmap/"+name, op).FillBody(cm)
@@ -191,6 +192,22 @@ func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
 	d.enqueueDownstreamMessage("edge", pool, probe)
 	if m, err := pool.GetAckMessage("probe-config"); err != nil || m != probe || pool.NoAckMessageQueue.Len() != 2 {
 		t.Fatal("extra namespace root CA should stay on the reliable delivery path")
+	}
+	// Without a single ordered transport, leave the reply on the serial
+	// path. A response with no comparable version cannot overtake it either.
+	serial := common.InitNodeMessagePool("edge")
+	defer serial.ShutDown()
+	d.enqueueDownstreamMessage("edge", serial, first)
+	if serial.NoAckMessageQueue.Len() != 0 || serial.AckMessageQueue.Len() != 1 {
+		t.Fatal("priority bypassed the transport guard")
+	}
+	for _, rv := range []string{"", "opaque", "0"} {
+		msg := makeMsg("query", "default", "kube-root-ca.crt", "response")
+		msg.SetResourceVersion(rv)
+		msg.Content.(*corev1.ConfigMap).ResourceVersion = rv
+		if d.isRootCAQueryReply("edge", msg) {
+			t.Errorf("prioritized unorderable version %q", rv)
+		}
 	}
 	d.prioritizeRootCAQueryReplies = false
 	if d.isRootCAQueryReply("edge", first) {

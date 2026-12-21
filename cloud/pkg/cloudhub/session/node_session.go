@@ -97,6 +97,8 @@ type NodeSession struct {
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 
+	rootCA *rootCAOrder
+
 	// certificateSync is set before this session starts, when explicitly enabled.
 	certificateSync   *certificateStream
 	legacyBroadcast   *LegacyBroadcastConfig
@@ -357,7 +359,7 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 		common.TrimMessage(msg)
 		errWrite = ns.writeOrderedMessage(msg, nil)
 	}
-	if errors.Is(errWrite, errWorkloadReferenceGone) {
+	if errors.Is(errWrite, errWorkloadReferenceGone) || errors.Is(errWrite, errRootCASuperseded) {
 		return false, nil
 	}
 	if err := errWrite; err != nil {
@@ -396,7 +398,7 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 
 	if ns.checkpointStore != nil {
 		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
-		if errors.Is(err, errWorkloadReferenceGone) {
+		if errors.Is(err, errWorkloadReferenceGone) || errors.Is(err, errRootCASuperseded) {
 			ns.nodeMessagePool.DropAckMessageIfCurrent(key.(string), msg)
 			ns.nodeMessagePool.AckMessageQueue.Forget(key)
 			return false, nil

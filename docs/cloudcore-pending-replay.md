@@ -43,11 +43,12 @@ modules:
   A smaller rate extends the time required for a complete first certificate
   sync. At 20/s, allow at least 50 seconds for 1,007 entries,
   plus ACK time, retries and journal preparation.
-* `prioritizeRootCAQueryReplies` routes successful, scoped
-  `kube-root-ca.crt` ConfigMap query replies by message ID through the
-  existing non-ACK response queue. Each request keeps its parent ID. The
-  edge retries a timed-out query. Ordinary ConfigMap changes still use
-  reliable delivery. The default is false.
+* `prioritizeRootCAQueryReplies` lets WebSocket sessions send successful
+  `kube-root-ca.crt` queries in the primary namespace through the non-ACK
+  response queue. Each reply keeps its parent ID. A queued update or retry
+  for the same UID carries the latest version already sent on this session
+  if its own version is older. The reliable operation still requires an ACK.
+  QUIC sessions keep the serial delivery path. The default is false.
 
 The last two options apply to sessions on the configured CloudCore, even
 when a Node is outside the Pending selector. Use a separate instance for

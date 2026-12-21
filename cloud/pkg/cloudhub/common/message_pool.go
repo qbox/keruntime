@@ -32,6 +32,8 @@ import (
 // and one that does not. For each type of message, we use the `queue` to
 // mark the order of sending, and use the `store` to store specific messages
 type NodeMessagePool struct {
+	// Set before publication when the session orders root CA writes.
+	OrderedRootCA bool
 	InitTime      int64
 	ackMessagesMu sync.Mutex
 	// Set before the owning session is published. Query replies are keyed by

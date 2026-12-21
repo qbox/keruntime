@@ -27,6 +27,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
+	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/dispatcher"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/session"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/certsync"
@@ -182,6 +183,9 @@ func (mh *messageHandler) HandleConnection(connection conn.Connection) {
 	nodeSession := session.NewNodeSession(nodeID, projectID, nodeInfo.CloudID, connection,
 		keepaliveInterval, common.InitNodeMessagePool(nodeID), mh.reliableClient)
 	nodeSession.WithCheckpointStore(mh.pointLookup)
+	if hubconfig.Config.PrioritizeRootCAQueryReplies {
+		nodeSession.WithRootCAQueryPriority(hubconfig.Config.ObjectSyncNamespace)
+	}
 	nodeSession.WithWorkloadPods(mh.workloadPods)
 	nodeSession.WithLegacyBroadcastJournal(mh.legacyBroadcast)
 	if mh.certificateSync != nil {
