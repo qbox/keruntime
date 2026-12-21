@@ -31,9 +31,10 @@ var (
 )
 
 type LegacyBroadcastConfig struct {
-	Journal     *certsync.LegacyBroadcastJournal
-	Revocations *rate.Limiter
-	Eligible    func(node string) bool
+	MessagesPerSecond int
+	Journal           *certsync.LegacyBroadcastJournal
+	Revocations       *rate.Limiter
+	Eligible          func(node string) bool
 }
 
 type legacySecretWriteOrder [32]sync.Mutex
@@ -148,7 +149,7 @@ func (ns *NodeSession) sendLegacyCertificateQueryReply(wire *beehivemodel.Messag
 
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
 // selected legacy message. It does not create another live delivery path.
-func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference) (bool, error) {
+func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference, paced bool) (bool, error) {
 	cfg := ns.legacyBroadcast
 	if cfg == nil || ref.Kind != "Secret" || original.GetSource() != modules.EdgeControllerModuleName || original.GetGroup() != edgeconstants.GroupResource {
 		return false, nil
@@ -179,13 +180,21 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
 		return true, err
 	}
+	if ns.broadcasts != nil && !paced && (original.GetOperation() == beehivemodel.InsertOperation || original.GetOperation() == beehivemodel.UpdateOperation) {
+		ns.broadcasts.queue.Add(broadcastKey{key, original.GetID()})
+		return true, nil
+	}
 	check := func() error {
 		if !ns.isCurrentMessage(key, original) {
 			return errCertificateSuperseded
 		}
 		return legacyBroadcastAdmissionError(cfg.Journal.Admission(secret))
 	}
-	err := ns.writeWithAckGuard(wire, nil, check, 5)
+	var before func(context.Context) error
+	if paced {
+		before = ns.broadcasts.limit.Wait
+	}
+	err := ns.writeWithAckGuard(wire, before, check, 5)
 	switch {
 	case errors.Is(err, errLegacyJournalPending):
 		return requeue("legacy_certificate_journal_wait", nextCheckpointPrepareWindow()/30)

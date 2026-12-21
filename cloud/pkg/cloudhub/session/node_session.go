@@ -100,6 +100,7 @@ type NodeSession struct {
 	certificateSync   *certificateStream
 	legacyBroadcast   *LegacyBroadcastConfig
 	legacySecretOrder *legacySecretWriteOrder
+	broadcasts        *broadcastSender
 
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
@@ -171,6 +172,11 @@ func (ns *NodeSession) ReceiveMessageAck(parentID string) {
 func (ns *NodeSession) Start() {
 	klog.Infof("Start session for edge node %s", ns.nodeID)
 
+	if cfg := ns.legacyBroadcast; cfg != nil && cfg.Journal != nil && cfg.MessagesPerSecond > 0 && ns.checkpointStore != nil {
+		ns.broadcasts = newBroadcastSender(cfg.MessagesPerSecond)
+		defer ns.broadcasts.queue.ShutDown()
+		go ns.sendBroadcasts()
+	}
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
 	if ns.checkpointStore != nil {
@@ -363,6 +369,8 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 	}
 	defer ns.nodeMessagePool.AckMessageQueue.Done(key)
 	switch replay := key.(type) {
+	case PendingPodReplay:
+		return ns.sendPendingPodReplay(replay)
 	case PodReadinessReplay:
 		return ns.sendPodReadinessReplay(replay)
 	case PodTerminationReplay:

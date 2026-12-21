@@ -470,3 +470,71 @@ func TestLegacyBroadcastQueryRepliesCompleteWithoutObjectSync(t *testing.T) {
 		})
 	}
 }
+
+// A slow background certificate must not consume the workload sender.
+func TestPacedCertificateDoesNotBlockPodOrCreateCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kube := fake.NewSimpleClientset()
+	factory := informers.NewSharedInformerFactory(kube, 0)
+	journal := certsync.NewLegacyBroadcastJournal("history", "default", 0, kube, factory.Core().V1().Secrets(), nil)
+	factory.Start(ctx.Done())
+	go journal.Run(ctx)
+	secret := legacyBroadcastSecret("domain", "secret-uid")
+	if _, err := kube.CoreV1().Secrets("default").Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollImmediate(10*time.Millisecond, 7*time.Second, func() (bool, error) {
+		return journal.Admission(secret) == certsync.LegacyBroadcastAdmitted, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ns, transport, api := newCheckpointSession(t, trackedDeleteRecord())
+	ns.WithLegacyBroadcastJournal(&LegacyBroadcastConfig{Journal: journal, MessagesPerSecond: 20})
+	ns.broadcasts = newBroadcastSender(20)
+	defer ns.broadcasts.queue.ShutDown()
+	cert := beehivemodel.NewMessage("").SetResourceVersion("1").BuildRouter(modules.EdgeControllerModuleName, edgeconst.GroupResource, "node/edge-1/default/secret/domain/miku-agent/domain.invalid", beehivemodel.InsertOperation).FillBody(secret)
+	enqueueAckMessage(ns.nodeMessagePool, cert)
+	consumeOne(t, ns)
+	if ns.broadcasts.queue.Len() != 1 || len(api.Actions()) != 0 {
+		t.Fatal("certificate did not enter its own queue")
+	}
+	sent := make(chan struct{})
+	finished := make(chan struct{})
+	transport.EXPECT().WriteMessageAsync(gomock.Any()).DoAndReturn(func(wire *beehivemodel.Message) error {
+		if wire.GetID() != cert.GetID() {
+			t.Errorf("wrong first write")
+		}
+		close(sent)
+		return nil
+	}).Times(1)
+	go func() { defer close(finished); ns.sendBroadcasts() }()
+	select {
+	case <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("certificate was not sent")
+	}
+	// Leave the certificate unacknowledged while the normal sender handles a Pod.
+	pod := onDemandMessage(beehivemodel.UpdateOperation, "2", checkpointPod())
+	enqueueAckMessage(ns.nodeMessagePool, pod)
+	expectEdgeAck(t, ns, transport, pod)
+	consumeOne(t, ns)
+	ns.ReceiveMessageAck(cert.GetID())
+	ns.broadcasts.queue.ShutDown()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("worker shutdown")
+	}
+	for _, a := range api.Actions() {
+		if a.GetResource().Resource != "objectsyncs" {
+			t.Fatal(a)
+		}
+	}
+	if len(ns.checkpointACKs) != 1 {
+		t.Fatal("expected only a Pod checkpoint")
+	}
+	if ack := <-ns.checkpointACKs; ack.version != "2" || ack.record.UID != "cp" {
+		t.Fatal("wrong ACK record")
+	}
+}

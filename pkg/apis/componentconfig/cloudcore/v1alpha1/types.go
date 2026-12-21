@@ -181,6 +181,16 @@ type CloudHub struct {
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
 	// point requests instead. This canary mode has no offline reconciliation.
 	ObjectSyncOnDemand bool `json:"objectSyncOnDemand,omitempty"`
+	// PendingPodReplayNodeSelector opts selected Ready edges into periodic repair
+	// of assigned Pods with neither a startup report nor a confirmed checkpoint.
+	// Empty disables repair. Requires namespaced on-demand delivery.
+	PendingPodReplayNodeSelector string `json:"pendingPodReplayNodeSelector,omitempty"`
+	// PrioritizeRootCAQueryReplies sends each scoped kube-root-ca.crt
+	// request response independently of background resource deliveries.
+	PrioritizeRootCAQueryReplies bool `json:"prioritizeRootCAQueryReplies,omitempty"`
+	// LegacyBroadcastCertificateMessagesPerSecond limits journaled broadcast
+	// upserts per edge session. Zero keeps the original serial delivery path.
+	LegacyBroadcastCertificateMessagesPerSecond int `json:"legacyBroadcastCertificateMessagesPerSecond,omitempty"`
 	// TerminatingPodReplayNodeSelector opts selected Ready edge nodes into
 	// replaying graceful Pod termination on connection or Ready recovery.
 	// Empty disables replay. Requires namespaced on-demand delivery.

@@ -721,3 +721,32 @@ func TestTerminatingPodReplaySelector(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingReplayOptions(t *testing.T) {
+	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	hub.ObjectSyncNamespace = "default"
+	for _, tc := range []struct {
+		sel, journal       string
+		qps                int
+		rpc, demand, valid bool
+	}{
+		{"", "", 0, false, false, true},
+		{"pilot=yes", "", 0, false, false, false},
+		{"bad===", "", 0, false, true, false},
+		{"", "", 0, true, false, false},
+		{"", "", 20, false, true, false},
+		{"", "history", -1, false, true, false},
+		{"", "history", 10001, false, true, false},
+		{"pilot=yes", "history", 20, true, true, true},
+	} {
+		hub.ObjectSyncOnDemand = tc.demand
+		hub.PendingPodReplayNodeSelector = tc.sel
+		hub.LegacyBroadcastCertificateJournalNamespace = tc.journal
+		hub.LegacyBroadcastCertificateMessagesPerSecond = tc.qps
+		hub.PrioritizeRootCAQueryReplies = tc.rpc
+		if errs := ValidateModuleCloudHub(*hub); (len(errs) == 0) != tc.valid {
+			t.Errorf("%+v: %v", tc, errs)
+		}
+	}
+}

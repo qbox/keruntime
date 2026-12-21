@@ -63,7 +63,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	monitor.ObjectSyncOnDemand.Set(0)
 	if modules.CloudHub.ObjectSyncOnDemand {
 		pointLookup := checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient(), modules.CloudHub.ObjectSyncNamespace)
-		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager, pointLookup, modules.CloudHub.ObjectSyncNamespace)
+		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager, pointLookup, modules.CloudHub.ObjectSyncNamespace, dispatcher.WithRootCAQueryPriority(modules.CloudHub.PrioritizeRootCAQueryReplies))
 		monitor.ObjectSyncOnDemand.Set(1)
 	} else {
 		crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
@@ -135,6 +135,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		nodes := core.Nodes()
 		lister, synced := nodes.Lister(), nodes.Informer().HasSynced
 		legacy = &session.LegacyBroadcastConfig{
+			MessagesPerSecond: modules.CloudHub.LegacyBroadcastCertificateMessagesPerSecond,
 			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(status certsync.LegacyBroadcastJournalStatus) {
 				monitor.LegacyCertificateJournalHealthy.Set(boolGauge(status.Healthy))
 				monitor.LegacyCertificateJournalQuotaBlocked.Set(boolGauge(status.QuotaBlocked))
@@ -180,6 +181,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		if err != nil {
 			klog.ErrorS(err, "Unable to initialize Pod readiness replay")
 		} else {
+			if raw := modules.CloudHub.PendingPodReplayNodeSelector; raw != "" {
+				podReadiness.pending, err = newPendingPodResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
+				if err != nil {
+					klog.ErrorS(err, "Unable to initialize Pending Pod replay")
+				}
+			}
 			if raw := modules.CloudHub.TerminatingPodReplayNodeSelector; raw != "" {
 				podReadiness.termination, err = newPodTerminationResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
 				if err != nil {

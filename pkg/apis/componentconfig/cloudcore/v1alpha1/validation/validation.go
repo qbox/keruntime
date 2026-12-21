@@ -66,6 +66,9 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 				"must be disabled with on-demand ObjectSync"))
 		}
 	}
+	if c.Modules.CloudHub.PendingPodReplayNodeSelector != "" && !c.Modules.EdgeController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "pendingPodReplayNodeSelector"), "requires EdgeController"))
+	}
 	if c.Modules.CloudHub.TerminatingPodReplayNodeSelector != "" && !c.Modules.EdgeController.Enable {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "terminatingPodReplayNodeSelector"),
 			"requires EdgeController"))
@@ -110,13 +113,32 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	objectSyncPath := field.NewPath("modules", "cloudHub", "objectSyncNamespace")
 	onDemandPath := field.NewPath("modules", "cloudHub", "objectSyncOnDemand")
 	allErrs := field.ErrorList{}
-	if raw := c.TerminatingPodReplayNodeSelector; raw != "" {
-		path := field.NewPath("modules", "cloudHub", "terminatingPodReplayNodeSelector")
+	for _, opt := range []struct{ name, value string }{
+		{"terminatingPodReplayNodeSelector", c.TerminatingPodReplayNodeSelector},
+		{"pendingPodReplayNodeSelector", c.PendingPodReplayNodeSelector},
+	} {
+		raw := opt.value
+		if raw == "" {
+			continue
+		}
+		path := field.NewPath("modules", "cloudHub", opt.name)
 		if selector, err := labels.Parse(raw); err != nil || selector.Empty() {
 			allErrs = append(allErrs, field.Invalid(path, raw, "must be an explicit node label selector"))
 		}
 		if !c.Enable || !c.ObjectSyncOnDemand || c.ObjectSyncNamespace == "" {
 			allErrs = append(allErrs, field.Forbidden(path, "requires CloudHub and namespaced on-demand ObjectSync"))
+		}
+	}
+	if c.PrioritizeRootCAQueryReplies && (!c.Enable || !c.ObjectSyncOnDemand || c.ObjectSyncNamespace == "") {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "prioritizeRootCAQueryReplies"), "requires CloudHub and namespaced on-demand ObjectSync"))
+	}
+	if limit := c.LegacyBroadcastCertificateMessagesPerSecond; limit != 0 {
+		path := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateMessagesPerSecond")
+		if limit < 0 || limit > 10000 {
+			allErrs = append(allErrs, field.Invalid(path, limit, "must be between 0 and 10000"))
+		}
+		if c.LegacyBroadcastCertificateJournalNamespace == "" {
+			allErrs = append(allErrs, field.Forbidden(path, "requires the legacy certificate journal"))
 		}
 	}
 	journalPath := field.NewPath("modules", "cloudHub", "legacyBroadcastCertificateJournalNamespace")

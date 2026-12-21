@@ -34,9 +34,9 @@ func (ns *NodeSession) retryPodReplay(r interface{}, result string) (bool, error
 	return false, nil
 }
 
-// Both repairs use an independent queue key, the same ordered sender and
-// the same version floor. Neither advances or deletes an ObjectSync.
-func (ns *NodeSession) sendPodSnapshot(r interface{}, pod *corev1.Pod, version uint64, prefix string) (bool, error) {
+// Repairs share an ordered sender and version floor. Only a missing initial
+// delivery supplies a prepared checkpoint for a successful wire ACK.
+func (ns *NodeSession) sendPodSnapshot(r interface{}, pod *corev1.Pod, version uint64, prefix string, ack *onDemandAck) (bool, error) {
 	q := ns.nodeMessagePool.AckMessageQueue
 	// The normal UID slot may already contain a more recent workload or
 	// a delete which takes priority over the Pod snapshot.
@@ -84,6 +84,9 @@ func (ns *NodeSession) sendPodSnapshot(r interface{}, pod *corev1.Pod, version u
 			ns.SetTerminateErr(TransportErr)
 		}
 		return true, err
+	}
+	if ack != nil {
+		ns.queueCheckpointACK(*ack)
 	}
 	monitor.ObjectSyncDeliveryEvents.WithLabelValues(prefix + "_ack").Inc()
 	return false, nil
