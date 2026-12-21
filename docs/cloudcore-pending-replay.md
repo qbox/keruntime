@@ -14,12 +14,20 @@ modules:
   cloudHub:
     objectSyncOnDemand: true
     objectSyncNamespace: default
+    additionalObjectSyncNamespaces: ["e2e-probe"]
     legacyBroadcastCertificateJournalNamespace: miku-legacy-cert-journal
     pendingPodReplayNodeSelector: "ops.example.com/pending-canary=true"
     legacyBroadcastCertificateMessagesPerSecond: 20
     prioritizeRootCAQueryReplies: true
 ```
 
+* `additionalObjectSyncNamespaces` is optional. List only the extra
+  workload namespaces whose Pods should be delivered to the edge. Secrets
+  and ConfigMaps in these namespaces require a reference by an active Pod
+  assigned to the receiving node. Adding a namespace does not extend the
+  Pending, readiness or termination replay scopes, root CA query priority,
+  or certificate broadcast scope. Keep system and journal namespaces out
+  of this list.
 * `pendingPodReplayNodeSelector` limits Pending repair to matching, Ready
   edge Nodes with a locally owned session. An empty selector disables it.
   EdgeController must be enabled. The existing readiness and termination
@@ -43,9 +51,12 @@ modules:
 
 The last two options apply to sessions on the configured CloudCore, even
 when a Node is outside the Pending selector. Use a separate instance for
-a limited rollout. To revert, remove the three optional fields and restart
-only the canary through the normal deployment process. Keep on-demand
-delivery and the existing journal settings unchanged.
+a limited rollout. To revert the delivery optimizations, remove the three
+replay, pacing and query priority fields, then restart only the canary
+through the normal deployment process. Keep on-demand delivery and the
+existing journal settings unchanged. Before removing an extra namespace,
+retire its workloads while delivery to that namespace is still enabled and
+verify their removal on the edge.
 
 ## Behavior and acceptance
 

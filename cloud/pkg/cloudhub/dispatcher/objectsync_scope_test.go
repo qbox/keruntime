@@ -151,7 +151,7 @@ func TestAdditionalOnDemandNamespaces(t *testing.T) {
 func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	store := checkpoint.New(ctx, nil, "default")
+	store := checkpoint.New(ctx, nil, "default", "e2e-probe")
 	d := NewOnDemandMessageDispatcher(nil, store, "default", WithRootCAQueryPriority(true)).(*messageDispatcher)
 	pool := common.InitNodeMessagePool("edge")
 	defer pool.ShutDown()
@@ -183,6 +183,14 @@ func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
 	}
 	if d.isRootCAQueryReply("unrelated", first) {
 		t.Fatal("node mismatch")
+	}
+	// An extra namespace is eligible for reliable workload delivery, but
+	// must still use the normal reference-checked path for its ConfigMaps.
+	probe := makeMsg("probe", "e2e-probe", "kube-root-ca.crt", "response")
+	probe.GetContent().(*corev1.ConfigMap).UID = "probe-config"
+	d.enqueueDownstreamMessage("edge", pool, probe)
+	if m, err := pool.GetAckMessage("probe-config"); err != nil || m != probe || pool.NoAckMessageQueue.Len() != 2 {
+		t.Fatal("extra namespace root CA should stay on the reliable delivery path")
 	}
 	d.prioritizeRootCAQueryReplies = false
 	if d.isRootCAQueryReply("edge", first) {

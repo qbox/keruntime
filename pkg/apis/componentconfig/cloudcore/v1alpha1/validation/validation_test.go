@@ -774,3 +774,23 @@ func TestPendingReplayOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingReplayWithAdditionalWorkloadNamespace(t *testing.T) {
+	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "hub.sock")
+	hub.ObjectSyncOnDemand = true
+	hub.ObjectSyncNamespace = "default"
+	hub.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	hub.PendingPodReplayNodeSelector = "pilot=yes"
+	hub.TerminatingPodReplayNodeSelector = "node-role.kubernetes.io/edge"
+	hub.PrioritizeRootCAQueryReplies = true
+	hub.LegacyBroadcastCertificateJournalNamespace = "cert-history"
+	hub.LegacyBroadcastCertificateMessagesPerSecond = 20
+	if errs := ValidateModuleCloudHub(*hub); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	hub.AdditionalObjectSyncNamespaces = []string{"cert-history"}
+	if errs := ValidateModuleCloudHub(*hub); len(errs) == 0 {
+		t.Fatal("certificate journal must remain outside workload scope")
+	}
+}
