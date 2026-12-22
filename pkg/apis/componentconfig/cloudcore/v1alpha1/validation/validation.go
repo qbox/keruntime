@@ -66,6 +66,9 @@ func ValidateCloudCoreConfiguration(c *v1alpha1.CloudCoreConfig) field.ErrorList
 				"must be disabled with on-demand ObjectSync"))
 		}
 	}
+	if c.Modules.CloudHub.PeriodicPodReplayNodeSelector != "" && !c.Modules.EdgeController.Enable {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "periodicPodReplayNodeSelector"), "requires EdgeController"))
+	}
 	if c.Modules.CloudHub.PendingPodReplayNodeSelector != "" && !c.Modules.EdgeController.Enable {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("modules", "cloudHub", "pendingPodReplayNodeSelector"), "requires EdgeController"))
 	}
@@ -138,6 +141,7 @@ func ValidateModuleCloudHub(c v1alpha1.CloudHub) field.ErrorList {
 	}
 	for _, opt := range []struct{ name, value string }{
 		{"terminatingPodReplayNodeSelector", c.TerminatingPodReplayNodeSelector},
+		{"periodicPodReplayNodeSelector", c.PeriodicPodReplayNodeSelector},
 		{"pendingPodReplayNodeSelector", c.PendingPodReplayNodeSelector},
 	} {
 		raw := opt.value

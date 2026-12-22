@@ -794,3 +794,39 @@ func TestPendingReplayWithAdditionalWorkloadNamespace(t *testing.T) {
 		t.Fatal("certificate journal must remain outside workload scope")
 	}
 }
+
+func TestPeriodicPodReplayOptions(t *testing.T) {
+	cfg := v1alpha1.NewDefaultCloudCoreConfig()
+	hub := cfg.Modules.CloudHub
+	if hub.PeriodicPodReplayNodeSelector != "" {
+		t.Fatal("periodic repair enabled by default")
+	}
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "hub.sock")
+	hub.ObjectSyncOnDemand = true
+	hub.ObjectSyncNamespace = "default"
+	for _, tc := range []struct {
+		selector               string
+		demand, enabled, valid bool
+	}{
+		{"pilot=yes", true, true, true},
+		{" ", true, true, false},
+		{"bad===", true, true, false},
+		{"pilot=yes", false, true, false},
+		{"pilot=yes", true, false, false},
+	} {
+		hub.PeriodicPodReplayNodeSelector = tc.selector
+		hub.ObjectSyncOnDemand = tc.demand
+		hub.Enable = tc.enabled
+		if errs := ValidateModuleCloudHub(*hub); (len(errs) == 0) != tc.valid {
+			t.Errorf("%+v: %v", tc, errs)
+		}
+	}
+	hub.Enable = true
+	cfg.Modules.EdgeController.Enable = false
+	for _, err := range ValidateCloudCoreConfiguration(cfg) {
+		if err.Field == "modules.cloudHub.periodicPodReplayNodeSelector" {
+			return
+		}
+	}
+	t.Fatal("accepted periodic repair without EdgeController")
+}
