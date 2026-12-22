@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	k8sinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	clientgov1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -49,7 +49,7 @@ type DownstreamController struct {
 
 	lc *manager.LocationCache
 
-	podLister clientgov1.PodLister
+	podIndex cache.Indexer
 }
 
 func (dc *DownstreamController) syncPod() {
@@ -489,7 +489,7 @@ func NewDownstreamController(config *v1alpha1.EdgeController, k8sInformerFactory
 		nodeManager:          nodesManager,
 		messageLayer:         messagelayer.EdgeControllerMessageLayer(),
 		lc:                   lc,
-		podLister:            podInformer.Lister(),
+		podIndex:             podInformer.Informer().GetIndexer(),
 		rulesManager:         rulesManager,
 		ruleEndpointsManager: ruleEndpointsManager,
 	}

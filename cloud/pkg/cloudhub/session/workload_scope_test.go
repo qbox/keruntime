@@ -8,11 +8,11 @@ import (
 	"github.com/golang/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 )
 
 func TestWorkloadReferenceRecheckedAtWrite(t *testing.T) {
@@ -20,10 +20,10 @@ func TestWorkloadReferenceRecheckedAtWrite(t *testing.T) {
 	ns.WithCheckpointStore(checkpoint.New(ns.ctx, d, "default", "probe"))
 	msg := model.NewMessage("").BuildRouter("edgecontroller", "resource", "probe/secret/key", model.InsertOperation)
 	if ns.workloadAllowed(msg) {
-		t.Fatal("missing Pod lister allowed delivery")
+		t.Fatal("missing Pod index allowed delivery")
 	}
-	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	ns.WithWorkloadPods(corelisters.NewPodLister(index))
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, workloadref.Indexers([]string{"probe"}))
+	ns.WithWorkloadPods(index)
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "probe"}, Spec: v1.PodSpec{
 		NodeName:       "edge-1",
 		InitContainers: []v1.Container{{EnvFrom: []v1.EnvFromSource{{SecretRef: &v1.SecretEnvSource{LocalObjectReference: v1.LocalObjectReference{Name: "key"}}}}}},

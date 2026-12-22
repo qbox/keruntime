@@ -3,52 +3,66 @@ package workloadref
 
 import (
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
-	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 )
 
-// References maps object names to the nodes currently using them. Do not
-// retain it across events: a Pod may have disappeared or moved in between.
-type References map[string]sets.String
+const indexName = "cloudhubWorkloadReferences"
 
-// Lookup takes one namespace snapshot, optionally limited to one node.
-// Missing Pod information is never a reason to fall back to broadcast.
-func Lookup(lister corelisters.PodLister, namespace, node, kind string) References {
-	if lister == nil || namespace == "" {
-		return nil
-	}
-	visit := podutil.VisitPodSecretNames
-	switch kind {
-	case model.ResourceTypeConfigmap:
-		visit = podutil.VisitPodConfigmapNames
-	case model.ResourceTypeSecret:
-	default:
-		return nil
-	}
-	pods, err := lister.Pods(namespace).List(labels.Everything())
-	if err != nil {
-		klog.ErrorS(err, "Cannot resolve workload references", "namespace", namespace)
-		return nil
-	}
-	refs := References{}
-	for _, p := range pods {
-		n := p.Spec.NodeName
-		if n == "" || (node != "" && node != n) || p.DeletionTimestamp != nil ||
+// Indexers is installed once on the Pod informer shared by CloudHub and
+// EdgeController. Both keys change atomically with the cached Pod. Consumers
+// never have to wait for a separate event handler to revoke an old reference.
+func Indexers(namespaces []string) cache.Indexers {
+	scope := sets.NewString(namespaces...)
+	return cache.Indexers{indexName: func(obj interface{}) ([]string, error) {
+		p := obj.(*v1.Pod)
+		if !scope.Has(p.Namespace) || p.Spec.NodeName == "" || p.DeletionTimestamp != nil ||
 			p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
-			continue
+			return nil, nil
 		}
-		visit(p, func(name string) bool {
-			if refs[name] == nil {
-				refs[name] = sets.NewString()
+		var keys []string
+		add := func(kind string) func(string) bool {
+			return func(name string) bool {
+				key := p.Namespace + "/" + kind + "/" + name
+				keys = append(keys, key, key+"/"+p.Spec.NodeName)
+				return true
 			}
-			refs[name].Insert(n)
-			return true
-		})
+		}
+		podutil.VisitPodSecretNames(p, add(model.ResourceTypeSecret))
+		podutil.VisitPodConfigmapNames(p, add(model.ResourceTypeConfigmap))
+		return keys, nil
+	}}
+}
+
+func lookup(index cache.Indexer, key string) []interface{} {
+	if index == nil {
+		return nil
 	}
-	return refs
+	pods, err := index.ByIndex(indexName, key)
+	if err != nil {
+		klog.ErrorS(err, "Cannot resolve indexed workload references")
+		return nil
+	}
+	return pods
+}
+
+// Allows checks only consumers of this exact object on the receiving node.
+func Allows(index cache.Indexer, namespace, node, kind, name string) bool {
+	if namespace == "" || node == "" || name == "" {
+		return false
+	}
+	return len(lookup(index, namespace+"/"+kind+"/"+name+"/"+node)) != 0
+}
+
+// Nodes returns a private set so tombstone routing can add former consumers.
+func Nodes(index cache.Indexer, namespace, kind, name string) sets.String {
+	nodes := sets.NewString()
+	for _, obj := range lookup(index, namespace+"/"+kind+"/"+name) {
+		nodes.Insert(obj.(*v1.Pod).Spec.NodeName)
+	}
+	return nodes
 }

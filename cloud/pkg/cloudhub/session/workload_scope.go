@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
@@ -13,7 +13,7 @@ import (
 var errWorkloadReferenceGone = errors.New("node no longer references workload resource")
 
 // WithWorkloadPods supplies the shared informer before the session starts.
-func (ns *NodeSession) WithWorkloadPods(pods corelisters.PodLister) { ns.workloadPods = pods }
+func (ns *NodeSession) WithWorkloadPods(pods cache.Indexer) { ns.workloadPods = pods }
 
 // Recheck at each wire attempt, including retries and untracked fallbacks.
 // The edge controller sends data-free tombstones after the last Pod is gone.
@@ -32,5 +32,5 @@ func (ns *NodeSession) workloadAllowed(msg *model.Message) bool {
 	if parts[1] != model.ResourceTypeSecret && parts[1] != model.ResourceTypeConfigmap {
 		return true
 	}
-	return len(parts) >= 3 && workloadref.Lookup(ns.workloadPods, parts[0], ns.nodeID, parts[1])[parts[2]].Has(ns.nodeID)
+	return len(parts) >= 3 && workloadref.Allows(ns.workloadPods, parts[0], ns.nodeID, parts[1], parts[2])
 }

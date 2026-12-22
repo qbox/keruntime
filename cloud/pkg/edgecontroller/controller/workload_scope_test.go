@@ -12,6 +12,7 @@ import (
 	"github.com/kubeedge/beehive/pkg/core/model"
 	hubconfig "github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/config"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/manager"
 )
@@ -21,7 +22,7 @@ func TestAdditionalWorkloadScope(t *testing.T) {
 	defer func() { hubconfig.Config = old }()
 	const ns = "e2e-probe"
 	hubconfig.Config.AdditionalObjectSyncNamespaces = []string{ns}
-	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, workloadref.Indexers([]string{ns}))
 	p := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "probe"}, Spec: v1.PodSpec{
 		NodeName: "edge", Volumes: []v1.Volume{{VolumeSource: v1.VolumeSource{Projected: &v1.ProjectedVolumeSource{Sources: []v1.VolumeProjection{
 			{Secret: &v1.SecretProjection{LocalObjectReference: v1.LocalObjectReference{Name: "needed"}}},
@@ -58,7 +59,7 @@ func TestAdditionalWorkloadScope(t *testing.T) {
 	}
 	layer := &certsyncRecordingLayer{}
 	secrets := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	uc := &UpstreamController{messageLayer: layer, podLister: corelisters.NewPodLister(index), secretLister: corelisters.NewSecretLister(secrets)}
+	uc := &UpstreamController{messageLayer: layer, podIndex: index, secretLister: corelisters.NewSecretLister(secrets)}
 	meta := func(name string) metav1.ObjectMeta {
 		return metav1.ObjectMeta{Namespace: ns, Name: name, UID: "sample", ResourceVersion: "37"}
 	}
@@ -92,7 +93,7 @@ func TestAdditionalWorkloadScope(t *testing.T) {
 	}
 	checkQuery("needed", true)
 	checkQuery("unrelated", false)
-	dc := &DownstreamController{podLister: uc.podLister, lc: &manager.LocationCache{}}
+	dc := &DownstreamController{podIndex: uc.podIndex, lc: &manager.LocationCache{}}
 	dc.lc.UpdateEdgeNode("edge")
 	dc.lc.AddOrUpdatePod(*p)
 	if nodes, _ := dc.workloadTargets(needed, model.ResourceTypeSecret, model.UpdateOperation); len(nodes) != 1 || nodes[0] != "edge" {
@@ -202,5 +203,56 @@ func TestNativeResourceID(t *testing.T) {
 		if id := nativeResourceID(tc.obj); id != tc.want {
 			t.Errorf("%T in %s: %q, want %q", tc.obj, tc.obj.GetNamespace(), id, tc.want)
 		}
+	}
+}
+
+func TestNativeConfigMapSnapshotTarget(t *testing.T) {
+	layer := &certsyncRecordingLayer{}
+	uc := &UpstreamController{messageLayer: layer}
+	for _, node := range []string{"edge", "other", ""} {
+		cm := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "settings", Labels: map[string]string{
+			constants.ConfigType: constants.Native, constants.NodeName: node, constants.AppName: "app", constants.Domain: "site.test",
+		}}}
+		uc.dispatchConfigMapList("edge", []*v1.ConfigMap{cm})
+	}
+	if len(layer.sent) != 1 || layer.sent[0].GetContent().(*v1.ConfigMap).Labels[constants.NodeName] != "edge" {
+		t.Fatalf("expected only ConfigMap for edge, got %d", len(layer.sent))
+	}
+}
+
+func TestDomainOnlySecretQueryRoute(t *testing.T) {
+	old := hubconfig.Config
+	t.Cleanup(func() { hubconfig.Config = old })
+	hubconfig.Config.AdditionalObjectSyncNamespaces = []string{"extra"}
+	for _, ns := range []string{"default", "extra"} {
+		t.Run(ns, func(t *testing.T) {
+			pods := cache.NewIndexer(cache.MetaNamespaceKeyFunc, workloadref.Indexers([]string{ns}))
+			if err := pods.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "consumer"}, Spec: v1.PodSpec{NodeName: "edge", ImagePullSecrets: []v1.LocalObjectReference{{Name: "item"}}}}); err != nil {
+				t.Fatal(err)
+			}
+			secrets := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			secret := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "item", Namespace: ns, ResourceVersion: "22", Labels: map[string]string{
+				constants.ConfigType: constants.Native, constants.Domain: "site.test",
+			}}}
+			if err := secrets.Add(secret); err != nil {
+				t.Fatal(err)
+			}
+			layer := &certsyncRecordingLayer{}
+			uc := &UpstreamController{messageLayer: layer, podIndex: pods, secretLister: corelisters.NewSecretLister(secrets)}
+			resource, err := messagelayer.BuildResource("edge", ns, model.ResourceTypeSecret, "item")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := model.NewMessage("").BuildRouter("metaManager", constants.GroupResource, resource, model.QueryOperation)
+			queryInner(uc, *req, model.ResourceTypeSecret)
+			uc.dispatchSecretList("edge", []*v1.Secret{secret})
+			if len(layer.responses) != 1 || len(layer.sent) != 1 {
+				t.Fatal("missing query response or snapshot")
+			}
+			got := layer.responses[0]
+			if got.GetParentID() != req.GetID() || got.GetContent() != secret || got.GetResource() != layer.sent[0].GetResource() || got.GetResource() != resource+"/site.test" {
+				t.Fatalf("response %s, snapshot %s", got.GetResource(), layer.sent[0].GetResource())
+			}
+		})
 	}
 }

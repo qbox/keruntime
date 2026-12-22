@@ -2052,3 +2052,51 @@ func TestProcessSecretQueryRetryReplyIsForwardedWithoutCacheWrite(t *testing.T) 
 	}
 	<-done
 }
+
+// Primary ConfigMap deletes retain their labels. Additional namespace
+// tombstones have only the route. Both must remove the key written by the edge.
+func TestNativeCacheWriteAndDeleteKeys(t *testing.T) {
+	labels := map[string]string{edgecontrollerConstants.ConfigType: constants.Native, edgecontrollerConstants.AppName: "app", edgecontrollerConstants.Domain: "site.test"}
+	primary := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "item", Labels: labels}}
+	extra := primary.DeepCopy()
+	extra.Namespace = "extra"
+	tomb := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "extra", Name: "item"}}
+	secret := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "extra", Name: "item", Labels: map[string]string{
+		edgecontrollerConstants.ConfigType: constants.Native, edgecontrollerConstants.Domain: "site.test",
+	}}}
+	for _, tc := range []struct {
+		route, key    string
+		body, deleted interface{}
+	}{
+		{"default/configmap/item/app", "default/configmap/item/app/site.test", primary, primary},
+		{"extra/configmap/item/app/site.test", "extra/configmap/item/app/site.test", extra, tomb},
+		{"extra/secret/item/site.test", "extra/secret/item/site.test", secret, &v1.Secret{ObjectMeta: tomb.ObjectMeta}},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			prev := dbm.DBAccess
+			defer func() { dbm.DBAccess = prev }()
+			db := beego.NewMockOrmer(ctrl)
+			dbm.DBAccess = db
+			raw := beego.NewMockRawSeter(ctrl)
+			q := beego.NewMockQuerySeter(ctrl)
+			db.EXPECT().Raw(gomock.Any(), tc.key, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(raw)
+			raw.EXPECT().Exec().Return(nil, nil)
+			db.EXPECT().QueryTable(dao.MetaTableName).Return(q)
+			q.EXPECT().Filter("key", tc.key).Return(q)
+			q.EXPECT().Delete().Return(int64(1), nil)
+			m := &metaManager{}
+			for _, op := range []string{model.ResponseOperation, model.DeleteOperation} {
+				data := tc.body
+				if op == model.DeleteOperation {
+					data = tc.deleted
+				}
+				msg := model.NewMessage("").BuildRouter(ModuleNameController, modules.MetaGroup, tc.route, op).FillBody(data)
+				if err := m.handleMessage(msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

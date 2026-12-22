@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
-	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/checkpoint"
@@ -56,7 +56,7 @@ func NewMessageHandler(
 	certificateRate, certificateRepairRate, certificateRevokeRate *rate.Limiter,
 	certificateAccess func(conn.ConnectionState, string) session.CertificateAccess,
 	enqueueNodeConnection func(nodeconnection.Event),
-	legacyBroadcast *session.LegacyBroadcastConfig, workloadPods corelisters.PodLister) Handler {
+	legacyBroadcast *session.LegacyBroadcastConfig, workloadPods cache.Indexer) Handler {
 	messageHandler := &messageHandler{
 		KeepaliveInterval:     KeepaliveInterval,
 		SessionManager:        manager,
@@ -80,7 +80,7 @@ func NewMessageHandler(
 }
 
 type messageHandler struct {
-	workloadPods      corelisters.PodLister
+	workloadPods      cache.Indexer
 	KeepaliveInterval int
 
 	// SessionManager

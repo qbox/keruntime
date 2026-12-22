@@ -26,7 +26,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -108,7 +108,7 @@ type NodeSession struct {
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
 	checkpointStore   *checkpoint.Store
-	workloadPods      corelisters.PodLister
+	workloadPods      cache.Indexer
 	checkpointACKs    chan onDemandAck
 	checkpointDeletes chan onDemandAck
 	checkpointRetries map[string]preparationRetry

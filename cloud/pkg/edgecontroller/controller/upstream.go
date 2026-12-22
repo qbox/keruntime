@@ -48,6 +48,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	coordinationlisters "k8s.io/client-go/listers/coordination/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -129,8 +130,8 @@ type UpstreamController struct {
 	queryLeaseChan            chan model.Message
 	nodeConnectionReports     *nodeconnection.Queue
 
-	// lister
-	podLister       corelisters.PodLister
+	// Shared Pod index and resource listers
+	podIndex        cache.Indexer
 	configMapLister corelisters.ConfigMapLister
 	secretLister    corelisters.SecretLister
 	nodeLister      corelisters.NodeLister
@@ -322,9 +323,9 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 	if configMapList == nil || len(configMapList) == 0 {
 		return
 	}
-	allow := uc.snapshotFilter(nodeId, model.ResourceTypeConfigmap)
+
 	for _, configMap := range configMapList {
-		if !allow(configMap) {
+		if !uc.snapshotAllowed(nodeId, model.ResourceTypeConfigmap, configMap) {
 			continue
 		}
 		if internalCertificateConfigMap(configMap) {
@@ -353,17 +354,13 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	if secretList == nil || len(secretList) == 0 {
 		return
 	}
-	allow := uc.snapshotFilter(nodeId, model.ResourceTypeSecret)
+
 	for _, secret := range secretList {
-		if !allow(secret) {
+		if !uc.snapshotAllowed(nodeId, model.ResourceTypeSecret, secret) {
 			continue
 		}
 		if hubconfig.Config.IsStateSecret(secret) ||
 			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
-			continue
-		}
-		if node, directed := secret.Labels[constants.NodeName]; directed && secret.Labels[constants.ConfigType] == constants.Native &&
-			(node == "" || node != nodeId) {
 			continue
 		}
 		resourceID := nativeResourceID(secret)
@@ -817,7 +814,7 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	}
 	if additionalWorkload(namespace) && (queryType == model.ResourceTypeSecret || queryType == model.ResourceTypeConfigmap) {
 		node, err := messagelayer.GetNodeID(msg)
-		if err != nil || !matchesTarget(obj.GetLabels(), node) || !workloadref.Lookup(uc.podLister, namespace, node, queryType)[name].Has(node) {
+		if err != nil || !matchesTarget(obj.GetLabels(), node) || !workloadref.Allows(uc.podIndex, namespace, node, queryType, name) {
 			return nil, errors.NewNotFound(v1.Resource(queryType), name)
 		}
 	}
@@ -876,6 +873,14 @@ func queryInner(uc *UpstreamController, msg model.Message, queryType string) {
 			return
 		}
 
+		// Without an app, older edges use the literal response route as
+		// the cache key. Match the domain-only Secret's snapshot and delete.
+		if secret, ok := object.(*v1.Secret); ok && secret.Labels[constants.AppName] == "" && secret.Labels[constants.Domain] != "" {
+			resource, err = messagelayer.BuildResource(nodeID, namespace, queryType, nativeResourceID(secret))
+			if err != nil {
+				return
+			}
+		}
 		resMsg := model.NewMessage(msg.GetID()).
 			SetResourceVersion(object.GetResourceVersion()).
 			FillBody(object).
@@ -1565,7 +1570,7 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 		config:       *config,
 	}
 	uc.nodeLister = factory.Core().V1().Nodes().Lister()
-	uc.podLister = factory.Core().V1().Pods().Lister()
+	uc.podIndex = factory.Core().V1().Pods().Informer().GetIndexer()
 	uc.configMapLister = factory.Core().V1().ConfigMaps().Lister()
 	uc.secretLister = factory.Core().V1().Secrets().Lister()
 	uc.leaseLister = factory.Coordination().V1().Leases().Lister()

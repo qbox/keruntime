@@ -5,7 +5,6 @@ import (
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
-	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	commonconstants "github.com/kubeedge/kubeedge/common/constants"
@@ -61,11 +61,14 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 
 	var messageDispatcher dispatcher.MessageDispatcher
 	var checkpointSynced []cache.InformerSynced
-	var workloadPods corelisters.PodLister
+	var workloadPods cache.Indexer
 	if modules.CloudHub.Enable && len(modules.CloudHub.AdditionalObjectSyncNamespaces) != 0 {
 		pods := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Pods()
 		checkpointSynced = append(checkpointSynced, pods.Informer().HasSynced)
-		workloadPods = pods.Lister()
+		if err := pods.Informer().AddIndexers(workloadref.Indexers(modules.CloudHub.AdditionalObjectSyncNamespaces)); err != nil {
+			klog.Fatalf("Cannot register workload reference index: %v", err)
+		}
+		workloadPods = pods.Informer().GetIndexer()
 	}
 	monitor.ObjectSyncOnDemand.Set(0)
 	if modules.CloudHub.ObjectSyncOnDemand {
