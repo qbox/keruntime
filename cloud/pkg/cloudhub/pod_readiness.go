@@ -31,6 +31,7 @@ type podReadinessResync struct {
 	namespace   string
 	termination *podTerminationResync
 	pending     *pendingPodResync
+	periodic    *periodicPodResync
 }
 
 func newPodReadinessResync(pods v1informers.PodInformer, nodes v1informers.NodeInformer, namespace string,
@@ -122,7 +123,7 @@ func (c *podReadinessResync) needsResync(pod *corev1.Pod) bool {
 	return true
 }
 
-// Only session and Node Ready events schedule termination replay. An
+// Only session and Node Ready events schedule node-wide termination replay. An
 // unrelated readiness change on a sibling Pod must not trigger termination.
 func (c *podReadinessResync) enqueue(node string) {
 	c.enqueueReadiness(node)
@@ -144,6 +145,9 @@ func (c *podReadinessResync) run(ctx context.Context) {
 	}()
 	if !cache.WaitForCacheSync(ctx.Done(), c.pods.HasSynced, c.nodeSync) {
 		return
+	}
+	if c.periodic != nil {
+		go c.periodic.run(ctx)
 	}
 	if c.pending != nil {
 		go c.pending.run(ctx)

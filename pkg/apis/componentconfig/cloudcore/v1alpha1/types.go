@@ -186,6 +186,10 @@ type CloudHub struct {
 	// ObjectSyncOnDemand avoids listing reliable checkpoints and uses bounded
 	// point requests instead. This canary mode has no offline reconciliation.
 	ObjectSyncOnDemand bool `json:"objectSyncOnDemand,omitempty"`
+	// PeriodicPodReplayNodeSelector enables periodic readiness repair on
+	// selected edges. Deletion repair also requires the terminating selector.
+	// Empty disables both periodic paths. Pending has its own selector.
+	PeriodicPodReplayNodeSelector string `json:"periodicPodReplayNodeSelector,omitempty"`
 	// PendingPodReplayNodeSelector opts selected Ready edges into periodic repair
 	// of assigned Pods with neither a startup report nor a confirmed checkpoint.
 	// Empty disables repair. Requires namespaced on-demand delivery.

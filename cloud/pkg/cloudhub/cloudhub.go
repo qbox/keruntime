@@ -201,6 +201,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 					klog.ErrorS(err, "Unable to initialize terminating Pod replay")
 				}
 			}
+			if raw := modules.CloudHub.PeriodicPodReplayNodeSelector; raw != "" {
+				podReadiness.periodic, err = newPeriodicPodResync(podReadiness, raw)
+				if err != nil {
+					klog.ErrorS(err, "Unable to initialize periodic Pod replay")
+				}
+			}
 			forward := enqueueNodeConnection
 			enqueueNodeConnection = func(event nodeconnection.Event) {
 				if forward != nil {
