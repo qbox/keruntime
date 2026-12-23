@@ -13,7 +13,7 @@ import (
 
 	"github.com/kubeedge/beehive/pkg/core/model"
 	"github.com/kubeedge/kubeedge/edge/pkg/common/dbm"
-	"github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
+	v2 "github.com/kubeedge/kubeedge/edge/pkg/metamanager/dao/v2"
 )
 
 // DefaultV2Client is the only one client. Because of v2Client
@@ -27,9 +27,12 @@ type Client interface {
 	// Inject the msg to the backend storage
 	Inject(msg model.Message)
 	InsertOrUpdateObj(ctx context.Context, obj runtime.Object) error
+	// DeleteObj deletes by object key without checking the stored UID.
 	DeleteObj(ctx context.Context, obj runtime.Object) error
-	// DeletePodByUID removes a Pod record from meta_v2 only when its stored UID matches pod.UID
-	// and dispatches the corresponding watch.Deleted event under imitator's revision contract.
+	// DeletePodByUID requires a DNS1123 label namespace, a DNS1123 subdomain name and a nonempty UID.
+	// A nonempty pod.ResourceVersion selects cloud deletion (Deleted even if no record exists).
+	// An empty RV selects local cleanup (410 only after removing a matching record, never Deleted).
+	// UID mismatches produce no event, and neither path advances revision.
 	DeletePodByUID(ctx context.Context, pod corev1.Pod) error
 
 	GetRevision() uint64
@@ -38,7 +41,10 @@ type Client interface {
 	// This set of functions for upper storage
 	List(ctx context.Context, key string) (Resp, error)
 	Get(ctx context.Context, key string) (Resp, error)
-	Watch(ctx context.Context, key string, ResourceVersion uint64) <-chan watch.Event
+	// ListAndWatch reads the snapshot and registers the hook atomically with respect to local Pod cleanup.
+	// Errors returned here indicate setup failure; after registration, failures arrive as watch.Error events.
+	// Overflow of the hook queue (min(100 + snapshot rows, 8192) live events, excluding downstream buffers) requires a relist (410).
+	ListAndWatch(ctx context.Context, key string) (Resp, <-chan watch.Event, error)
 }
 
 type Resp struct {
