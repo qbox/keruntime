@@ -53,6 +53,8 @@ class Gateway:
             columns = {row[1] for row in db.execute("PRAGMA table_info(release)")}
             if "recheck_offset" not in columns:
                 db.execute("ALTER TABLE release ADD COLUMN recheck_offset INTEGER")
+            if "restart_baseline" not in columns:
+                db.execute("ALTER TABLE release ADD COLUMN restart_baseline BLOB")
             db.commit()
 
     @contextmanager
@@ -102,6 +104,7 @@ class Gateway:
             r = dict(db.execute("SELECT * FROM release").fetchone())
             r.pop("plan")
             r.pop("receipt")
+            r.pop("restart_baseline")
             r["counts"] = dict(db.execute("SELECT phase,count(*) FROM pin GROUP BY phase"))
             return r
 
@@ -155,7 +158,18 @@ class Gateway:
                 ).fetchone(),
                 "reconcile before resume",
             )
-            require(not r["last_request"], "reconcile outstanding report before resume")
+            if r["last_request"]:
+                pending = self._last_report_request(db)
+                prior = self._last_decision(db, r)
+                require(
+                    prior
+                    and pending["incident"]
+                    and digest(pending) == r["last_request"]
+                    and self._rejected_window(pending["stable"], pending["offset"], prior),
+                    "reconcile outstanding report before resume",
+                )
+                # This incident could never have been committed by Reports.submit.
+                self._cancel_report(db, now, r, "incident window rejected by report policy")
             last = db.execute(
                 "SELECT action FROM event WHERE action IN ('resume','rollback') "
                 "ORDER BY seq DESC LIMIT 1"
@@ -163,8 +177,8 @@ class Gateway:
             require(not last or last[0] != "rollback", "continue rollback only")
             if same_window:
                 require(
-                    r["rev"] and r["stable"] and r["reason"].endswith("HOLD"),
-                    "only HOLD can use same-window recheck",
+                    r["rev"] and r["stable"] and r["restart_baseline"] and r["reason"].endswith("HOLD"),
+                    "same-window recheck requires HOLD and a restart baseline",
                 )
                 previous = self._last_report_request(db)
                 require(
@@ -178,7 +192,9 @@ class Gateway:
                     (previous["offset"],),
                 )
             else:
-                db.execute("UPDATE release SET phase='APPLY',reason='',stable=0,recheck_offset=NULL")
+                db.execute(
+                    "UPDATE release SET phase='APPLY',reason='',stable=0,recheck_offset=NULL,restart_baseline=NULL"
+                )
             self.log(db, now, r["epoch"], "resume", reason)
 
     @staticmethod
@@ -302,11 +318,11 @@ class Gateway:
                 "UPDATE pin SET pod=?,phase=?,changed=? WHERE uid=?", (proof["pod"], phase, now, uid)
             )
             if rebuilt and not planned:
-                db.execute("UPDATE release SET stable=0,recheck_offset=NULL")
+                db.execute("UPDATE release SET stable=0,recheck_offset=NULL,restart_baseline=NULL")
             self.log(db, now, r["epoch"], "reconcile", proof)
             return True
 
-    def stabilize(self, lease):
+    def stabilize(self, lease, snapshot):
         with self.tx() as (db, now):
             r = self.fence(db, now, lease, ("APPLY",))
             target = self.target(db, r["stage"])
@@ -314,17 +330,54 @@ class Gateway:
                 not db.execute("SELECT 1 FROM pin WHERE pos<? AND phase!='NEW'", (target,)).fetchone(),
                 "stage incomplete",
             )
-            # Begin observing the full set now. Request requires continuous evidence.
-            stable = now + 60
-            if r["rev"]:
-                prior = json.loads(
-                    db.execute(
-                        "SELECT details FROM event WHERE action='decision' ORDER BY seq DESC LIMIT 1"
-                    ).fetchone()[0]
-                )
-                stable = max(stable, prior["end"])
-            db.execute("UPDATE release SET phase='OBSERVE',stable=?", (stable,))
+            rows = self._observe(db, now, r, snapshot, latest_since=now)
+            baseline = {uid: [row["pod"], row["restarts"]] for uid, row in rows.items()}
+            prior = self._last_decision(db, r)
+            stable = max(now + 60, prior["end"]) if prior else now + 60
+            db.execute(
+                "UPDATE release SET phase='OBSERVE',stable=?,restart_baseline=?",
+                (stable, canonical(baseline)),
+            )
             return stable
+
+    @staticmethod
+    def _last_decision(db, release):
+        if not release["rev"]:
+            return None
+        row = db.execute(
+            "SELECT details FROM event WHERE action='decision' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        prior = json.loads(row[0]) if row else None
+        require(
+            prior and (prior["stage"], prior["revision"]) == (release["stage"], release["rev"]),
+            "prior decision missing",
+        )
+        return prior
+
+    @staticmethod
+    def _rejected_window(stable, offset, prior):
+        # Keep the permanent recheck restrictions in sync with Reports.submit.
+        start = ((stable + 299) // 300 + offset) * 300
+        return (
+            stable < prior["stable"]
+            or start < prior["start"]
+            or (prior["verdict"] == "FAIL" and start < prior["end"])
+        )
+
+    def _cancel_report(self, db, now, release, reason):
+        self.log(
+            db,
+            now,
+            release["epoch"],
+            "cancel_report",
+            {
+                "request_hash": release["last_request"],
+                "stage": release["stage"],
+                "revision": release["rev"] + 1,
+                "reason": reason,
+            },
+        )
+        db.execute("UPDATE release SET last_request=''")
 
     @staticmethod
     def _last_report_request(db):
@@ -370,12 +423,13 @@ class Gateway:
     def inspect(self, lease, snapshot):
         with self.tx() as (db, now):
             release = self.fence(db, now, lease, ("OBSERVE",))
-            rows = self._observe(db, now, release, snapshot)
+            rows = self._observe(db, now, release, snapshot, latest_since=release["stable"] - 60)
+            self._check_restart_baseline(release, rows)
             _, _, end = self.window(release)
             return rows, now, end + 90
 
     @staticmethod
-    def _observe(db, now, release, snapshot):
+    def _observe(db, now, release, snapshot, *, latest_since):
         from identity import observe
 
         require(type(snapshot["at"]) is int and 0 <= now - snapshot["at"] <= 30, "stale snapshot")
@@ -386,7 +440,9 @@ class Gateway:
             require(
                 row["image"] == pin["image"]
                 and row["pod"] == pin["pod"]
-                and row["since"] <= release["stable"] - 60
+                and type(row["restarts"]) is int
+                and row["restarts"] >= 0
+                and row["since"] <= latest_since
                 and snapshot["at"] - 30 <= row["until"] <= now
                 and not row.get("fault")
                 and all(row.get(k) is True for k in ("probe", "ready", "serving", "heartbeat")),
@@ -394,12 +450,24 @@ class Gateway:
             )
         return rows
 
+    @staticmethod
+    def _check_restart_baseline(release, rows):
+        require(release["restart_baseline"], "restart baseline missing")
+        baseline = json.loads(release["restart_baseline"])
+        require(rows.keys() == baseline.keys(), "observation does not cover the restart baseline")
+        for uid, row in rows.items():
+            require(
+                [row.get("pod"), row.get("restarts")] == baseline[uid],
+                "Pod or restart count changed during observation: " + uid,
+            )
+
     def request(self, lease, observed, *, reason="", offset=None, incident=""):
         with self.tx() as (db, now):
             r = self.fence(db, now, lease, ("OBSERVE", "PAUSED") if incident else ("OBSERVE",))
             stable, offset, end = self.window(r, offset)
             if not incident:
                 require(now >= end + 90, "window not complete")
+                self._check_restart_baseline(r, observed)
                 for n in db.execute("SELECT * FROM pin WHERE phase!='EXCLUDED'"):
                     row = observed.get(n["uid"], {})
                     if (
@@ -411,6 +479,25 @@ class Gateway:
                     ):
                         incident = "identity, stability or health drift: " + n["uid"]
                         break
+            if incident:
+                prior = self._last_decision(db, r)
+                if not r["first"] or (
+                    prior
+                    and (
+                        not r["stable"]
+                        or now < end + 90
+                        or self._rejected_window(stable, offset, prior)
+                    )
+                ):
+                    self._pause(db, now, incident)
+                    self.log(
+                        db,
+                        now,
+                        r["epoch"],
+                        "incident",
+                        {"stage": r["stage"], "reason": reason, "fault": incident},
+                    )
+                    return None
             req = dict(
                 json.loads(r["receipt"]),
                 stage=r["stage"],
@@ -462,7 +549,8 @@ class Gateway:
                 now = int(self.clock())
                 self.fence(db, now, lease, ("EVALUATE",))
                 require(now < summary["expires"], "report expired")
-                rows = self._observe(db, now, r, snapshot)
+                rows = self._observe(db, now, r, snapshot, latest_since=r["stable"] - 60)
+                self._check_restart_baseline(r, rows)
                 _, _, end = self.window(r, req["offset"])
                 for uid, row in rows.items():
                     previous = req["observed"][uid]
@@ -480,7 +568,7 @@ class Gateway:
                 db.execute("UPDATE release SET phase='DONE'")
             else:
                 db.execute("""UPDATE release SET phase='APPLY',stage=stage+1,first=0,
-                           stable=0,rev=0,last_request='',recheck_offset=NULL""")
+                           stable=0,rev=0,last_request='',recheck_offset=NULL,restart_baseline=NULL""")
             return True
 
     def rollback(self, lease, reason):
@@ -494,19 +582,8 @@ class Gateway:
                 "rollback needs reconciliation and authorization",
             )
             if r["last_request"]:
-                self.log(
-                    db,
-                    now,
-                    r["epoch"],
-                    "cancel_report",
-                    {
-                        "request_hash": r["last_request"],
-                        "stage": r["stage"],
-                        "revision": r["rev"] + 1,
-                        "reason": reason,
-                    },
-                )
-            db.execute("UPDATE release SET phase='ROLLBACK',last_request='',recheck_offset=NULL")
+                self._cancel_report(db, now, r, reason)
+            db.execute("UPDATE release SET phase='ROLLBACK',recheck_offset=NULL,restart_baseline=NULL")
             self.log(db, now, r["epoch"], "rollback", reason)
 
     def finish_rollback(self, lease):

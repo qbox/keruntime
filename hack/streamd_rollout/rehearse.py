@@ -145,7 +145,7 @@ def run(directory, size=506, fault=0):
     for stage, limit in enumerate([1, 5, 25, 125, 500, size], 1):
         for node in nodes[previous:limit]:
             replace(g, lease, node, now)
-        stable = g.stabilize(lease)
+        stable = g.stabilize(lease, snapshot(nodes, limit, now, now))
         end = ((stable + 299) // 300) * 300 + 300
         if stage == fault:
             fault_window = end

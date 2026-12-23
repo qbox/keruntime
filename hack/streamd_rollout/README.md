@@ -24,12 +24,12 @@ PYTHONPATH="$Q" python3 hack/streamd_rollout/rehearse_http.py
 2. 从生产使用的 /root 模板与在线对象核对 OnDelete、UID、代次、终止行为。忽略 /opt 旧模板。预先按地域、运营商、源版本、协议和流量档选择顺序。确认独立 canary、静态池和已有目标版本的暴露量。计划中 nodes 是固定的嵌套顺序，group 是同类对照与容量约束的分层标识。excluded 只填写已知原版本的保留节点。身份不清的节点拒绝模拟准入。
 3. 通过 `python3 shadow.py DB ACTION` 从标准输入传入 JSON。init 接收完整计划。lease 接收 holder 并返回 epoch。除 init、status、pause、lease 外每次提交都带 holder 和 epoch。每个执行实例使用唯一 holder。租约 60 秒，至少每 15 秒续租一次。接管后先对账再恢复。
 4. 按 drain、replace、reconcile 记录观察到的单机过程。rehearse.py 中的 replace 展示字段。budget 中 global 与 zones 已扣除自然故障，网关另扣除排流中、待恢复及在途节点，上限 5。摘流不等于允许换版。只有近 15 秒内的调度摘流证明、零存量连接、边缘在线、容量、节点与 Pod 身份、代次全部符合才受理替换。超过 300 秒仍未排空时提交失败证据并恢复原调度。实际进程退出、新 Pod、运行摘要、探测、调度恢复和真实流量证据缺一不可。
-5. 阶段成员全部完成后调用 stabilize，再运行 `python3 watch.py DB SNAPSHOT HOLDER EPOCH`。监控器每 10 秒读取原子替换的 JSON 快照，命令只跟踪当前阶段。快照结构见 rehearse_http.py，来自只读 Node、Pod、DaemonSet、Runtime 和独立业务证据。images 需要经镜像清单核实的 imageID 到完整摘要映射。since 与 until 必须来自连续观测记录，不能由单次 Ready 推断。快照超过 30 秒、外部告警或身份漂移触发暂停。通过后仅解锁下一阶段的演练操作。
+5. 阶段成员全部完成后调用 stabilize 并传入 snapshot_path，记录每个节点的 Pod UID 和容器重启计数。再运行 `python3 watch.py DB SNAPSHOT HOLDER EPOCH`。监控器每 10 秒读取原子替换的 JSON 快照，命令只跟踪当前阶段。快照结构见 rehearse_http.py，来自只读 Node、Pod、DaemonSet、Runtime 和独立业务证据。images 需要经镜像清单核实的 imageID 到完整摘要映射。since 与 until 必须来自连续观测记录，不能由单次 Ready 推断。快照超过 30 秒、外部告警、Pod UID 或重启计数变化时暂停。通过后仅解锁下一阶段的演练操作。
 6. status 查看进度。pause 传 reason。未受理节点进入 RESTORE，已受理节点进入 INFLIGHT 等待对账。
    - report 传 snapshot_path，指向 watch 使用的刷新快照文件。可附带同样包含 at 和 inventory 的 snapshot 作为初次观测。报告提交与回读后，放行前会重新读取文件。故障报告可传 incident 和空 observed。
    - 响应丢失时用 retry 取回原请求。仍在 EVALUATE 时传 snapshot_path 供放行前核验。PAUSED 状态的重试仅记录报告结果。
    - OLD 或 NEW 节点自然重建后，暂停并用 reconcile 核对新 Pod UID、原 Pod UID（old_pod）、DaemonSet UID、代次、旧进程退出及接流证据。对账保留节点镜像摘要，恢复时重新稳定并观察。
-   - resume 指定 reason。迟到数据用 same_window 保留原窗口及 offset，其他情况重新 stabilize。复检报告附带原因。
+   - resume 指定 reason。迟到数据用 same_window 保留原窗口及 offset，其他情况重新 stabilize。复检报告附带原因。如果新窗口还未完成就再次故障，记录事故事件并保留原报告修订。恢复时仅撤销可以按窗口规则确定会被拒绝的待决故障报告，响应丢失仍用 retry 对账。
    - rollback 说明授权原因。节点对账完成后，启动回滚时会在同一事务中撤销待决评估。逐台传 rollback=true 走排流和替换流程，最后用 finish_rollback 核对所有原摘要。
 7. identity.admission 供本地模拟主池 Pod CREATE 镜像选择和最终验证。按 DaemonSet UID、节点名和实时 Node UID 读取版本，兼容 nodeAffinity。控制服务不可达、未知用户态映射或新节点一律拒绝。这一取舍意味着故障时可能无法重建。R6 后继续保留例外版本，不能通过删除记录解除限制。
 

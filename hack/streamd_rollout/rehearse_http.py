@@ -34,7 +34,7 @@ if __name__ == "__main__":
         g.initialize(plan, c.freeze(plan))
         lease = ("test", g.lease("test"))
         replace(g, lease, nodes[0], now)
-        stable = g.stabilize(lease)
+        stable = g.stabilize(lease, snapshot(nodes, 1, now, now))
         while now < 1800000690:
             now += 30
             g.lease("test")

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from controller import Blocked, Gateway, digest
 from identity import admission, observe
 from rehearse import NEW, OLD, inventory, replace, snapshot
-from shadow import run_report
+from shadow import deliver, run_report
 from watch import watch
 
 
@@ -201,7 +201,7 @@ class GateTest(unittest.TestCase):
 
     def ready_to_report(self):
         replace(self.g, self.lease, self.nodes[0], self.now)
-        stable = self.g.stabilize(self.lease)
+        stable = self.g.stabilize(self.lease, snapshot(self.nodes, 1, self.now, self.now))
         observed = {
             n["uid"]: dict(pod=n["pod"], image=OLD, since=self.now, until=self.now + 600)
             for n in self.nodes[:505]
@@ -224,7 +224,8 @@ class GateTest(unittest.TestCase):
             request_hash=digest(req),
             first=req["first"],
             stable=stable,
-            end=self.now - 90,
+            end=((stable + 299) // 300 + 1) * 300,
+            start=((stable + 299) // 300) * 300,
             stage=1,
             revision=1,
             verdict="PASS",
@@ -301,6 +302,7 @@ class GateTest(unittest.TestCase):
                 first=req["first"],
                 stable=req["stable"],
                 end=((req["stable"] + 299) // 300 + req["offset"] + 1) * 300,
+                start=((req["stable"] + 299) // 300 + req["offset"]) * 300,
                 page_hash=hashlib.sha256(page).hexdigest(),
             )
             reports.get.return_value = summary, page
@@ -370,6 +372,8 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             run_report(self.g, self.lease, reports, "retry", {})
         self.assertEqual(self.g.status()["phase"], "PAUSED")
+        with self.assertRaisesRegex(Blocked, "reconcile outstanding report"):
+            self.g.resume(self.lease, "response may have been lost")
         self.g.rollback(self.lease, "revert while QoS service is unavailable")
         self.assertEqual(self.g.status()["last_request"], "")
         with self.assertRaises(Blocked):
@@ -386,7 +390,7 @@ class GateTest(unittest.TestCase):
         d = self.decision()
         self.assertFalse(self.g.decide(self.lease, dict(d, verdict="HOLD"), True))
         self.g.resume(self.lease, "new observation")
-        stable = self.g.stabilize(self.lease)
+        stable = self.g.stabilize(self.lease, snapshot(self.nodes, 1, self.now, self.now))
         offset = 2
         end = ((stable + 299) // 300 + offset + 1) * 300
         while self.now < end + 90:
@@ -420,3 +424,68 @@ class GateTest(unittest.TestCase):
         self.assertTrue(watch(self.g, self.lease, reports, path, reason="check late data"))
         req = reports.submit.call_args.args[0]
         self.assertEqual((req["revision"], req["stable"], req["offset"]), (3, stable, offset))
+
+    def test_restart_during_observation_pauses_even_if_counts_agree(self):
+        self.ready_to_report()
+        path = self.path.with_suffix(".json")
+        initial, _, _ = self.g.inspect(self.lease, self.snapshot)
+        self.assertEqual(initial[self.uid]["restarts"], 0)
+        self.snapshot["inventory"]["pods"][0]["status"]["containerStatuses"][0]["restartCount"] = 1
+        self.snapshot["inventory"]["evidence"][self.uid]["restarts"] = 1
+        path.write_text(json.dumps(self.snapshot))
+        reopened = Gateway(self.path, lambda: self.now)
+        self.assertFalse(watch(reopened, self.lease, self.reports(), path))
+        self.assertEqual(reopened.status()["phase"], "PAUSED")
+        with reopened.tx() as (db, _):
+            self.assertEqual(db.execute("SELECT count(*) FROM consumed").fetchone()[0], 0)
+            request = json.loads(
+                db.execute("SELECT details FROM event WHERE action='request'").fetchone()[0]
+            )
+        self.assertIn("restart count changed", request["incident"])
+
+    def test_second_fault_before_stabilize_does_not_occupy_revision(self):
+        d = self.decision()
+        self.assertFalse(self.g.decide(self.lease, dict(d, verdict="FAIL"), True))
+        self.g.resume(self.lease, "first fault fixed")
+        self.g.pause("second fault")
+        rejected = self.g.request(self.lease, {}, reason="second fault", incident="fault again")
+        self.assertIsNone(rejected)
+        self.assertEqual(self.g.status()["rev"], 1)
+        self.assertEqual(self.g.status()["last_request"], "")
+
+        self.g.resume(self.lease, "second fault fixed")
+        stable = self.g.stabilize(self.lease, snapshot(self.nodes, 1, self.now, self.now))
+        due = ((stable + 299) // 300 + 1) * 300 + 90
+        while self.now < due:
+            self.now = min(self.now + 30, due)
+            self.g.lease("a")
+        report_snapshot = snapshot(self.nodes, 1, stable - 60, self.now)
+        rows, _, _ = self.g.inspect(self.lease, report_snapshot)
+        req = self.g.request(self.lease, rows, reason="new stable window")
+        self.assertEqual(req["revision"], 2)
+        with self.assertRaises(Blocked):
+            self.g.decide(self.lease, d, True)
+        self.assertTrue(
+            deliver(self.g, self.lease, self.reports(), req, read_snapshot=lambda: report_snapshot)
+        )
+        self.assertEqual(self.g.status()["stage"], 2)
+
+    def test_resume_discard_only_legacy_incident_with_permanently_invalid_window(self):
+        d = self.decision()
+        original = self.g.pending_request(self.lease)
+        self.g.decide(self.lease, dict(d, verdict="FAIL"), True)
+        self.g.resume(self.lease, "fixed")
+        self.g.pause("again")
+        # Recreate the f311f996 request shape that the report service always rejects.
+        invalid = dict(original, revision=2, reason="again", incident="second fault", observed={})
+        with self.g.tx() as (db, now):
+            self.g.log(db, now, self.lease[1], "request", invalid)
+            db.execute("UPDATE release SET last_request=?", (digest(invalid),))
+        self.g.resume(self.lease, "new attempt")
+        self.assertEqual(self.g.status()["last_request"], "")
+        self.assertEqual(self.g.status()["rev"], 1)
+        with self.g.tx() as (db, _):
+            event = json.loads(
+                db.execute("SELECT details FROM event WHERE action='cancel_report'").fetchone()[0]
+            )
+        self.assertEqual(event["request_hash"], digest(invalid))

@@ -41,6 +41,8 @@ class Client:
 
 
 def deliver(gateway, lease, reports, req, *, read_snapshot=None):
+    if req is None:
+        return False
     try:
         summary = reports.submit(req)
         latest, page = reports.get(req["id"], req["stage"])
@@ -123,6 +125,8 @@ def main():
         lease = (data.pop("holder"), data.pop("epoch"))
         if action in ("report", "retry"):
             run_report(g, lease, client, action, data)
+        elif action == "stabilize":
+            g.stabilize(lease, load_snapshot(data["snapshot_path"]))
         else:
             getattr(g, action)(lease, **data)
     return g.status()
