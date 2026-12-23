@@ -184,6 +184,9 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 				podReadiness.termination, err = newPodTerminationResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
 				if err != nil {
 					klog.ErrorS(err, "Unable to initialize terminating Pod replay")
+				} else if err := podReadiness.indexTerminatingPods(); err != nil {
+					klog.ErrorS(err, "Unable to index terminating Pods for periodic replay and metrics")
+					podReadiness.termination = nil
 				}
 			}
 			forward := enqueueNodeConnection
