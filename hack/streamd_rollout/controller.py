@@ -49,6 +49,12 @@ class Gateway:
             CREATE TABLE IF NOT EXISTS consumed(stage INTEGER PRIMARY KEY, decision TEXT UNIQUE);
             """)
 
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(release)")}
+            if "recheck_offset" not in columns:
+                db.execute("ALTER TABLE release ADD COLUMN recheck_offset INTEGER")
+            db.commit()
+
     @contextmanager
     def tx(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
@@ -70,7 +76,8 @@ class Gateway:
         )
         with self.tx() as (db, now):
             db.execute(
-                """INSERT INTO release VALUES
+                """INSERT INTO release(singleton,plan,receipt,epoch,holder,until_ts,
+                  stage,phase,first,stable,rev,last_request,reason) VALUES
                 (1,?,?,0,'',0,1,'APPLY',0,0,0,'','')""",
                 (canonical(plan), canonical(receipt)),
             )
@@ -159,9 +166,19 @@ class Gateway:
                     r["rev"] and r["stable"] and r["reason"].endswith("HOLD"),
                     "only HOLD can use same-window recheck",
                 )
-                db.execute("UPDATE release SET phase='OBSERVE',reason=''")
+                previous = self._last_report_request(db)
+                require(
+                    previous["stage"] == r["stage"]
+                    and previous["revision"] == r["rev"]
+                    and previous["stable"] == r["stable"],
+                    "previous window unavailable",
+                )
+                db.execute(
+                    "UPDATE release SET phase='OBSERVE',reason='',recheck_offset=?",
+                    (previous["offset"],),
+                )
             else:
-                db.execute("UPDATE release SET phase='APPLY',reason='',stable=0")
+                db.execute("UPDATE release SET phase='APPLY',reason='',stable=0,recheck_offset=NULL")
             self.log(db, now, r["epoch"], "resume", reason)
 
     @staticmethod
@@ -249,16 +266,30 @@ class Gateway:
         with self.tx() as (db, now):
             r = self.fence(db, now, lease, ("APPLY", "PAUSED", "ROLLBACK"))
             n = db.execute("SELECT * FROM pin WHERE uid=?", (uid,)).fetchone()
-            require(n and n["phase"] in ("RESTORE", "INFLIGHT"), "no pending action")
-            replacing = n["phase"] == "INFLIGHT"
+            require(n, "unknown node")
+            natural = n["phase"] in ("OLD", "NEW")
+            if natural:
+                require(r["phase"] in ("PAUSED", "ROLLBACK"), "pause before reconciling a rebuilt Pod")
+            else:
+                require(n["phase"] in ("RESTORE", "INFLIGHT"), "no pending action")
+            rebuilt = proof.get("pod") != n["pod"]
+            planned = n["phase"] == "INFLIGHT"
+            if rebuilt and not planned:
+                plan = json.loads(r["plan"])
+                require(
+                    proof.get("old_pod") == n["pod"]
+                    and proof.get("ds_uid") == plan["ds_uid"]
+                    and proof.get("generation") == plan["generation"],
+                    "natural rebuild identity unproven",
+                )
             if (
                 proof.get("node_uid") != uid
                 or proof.get("image") != n["image"]
                 or not proof.get("pod")
-                or (proof["pod"] != n["pod"]) != replacing
+                or ((natural or planned) and not rebuilt)
                 or not n["changed"] <= proof.get("at", 0) <= now
                 or now - proof["at"] > 15
-                or (replacing and proof.get("old_exited") is not True)
+                or (rebuilt and proof.get("old_exited") is not True)
                 or not all(
                     proof.get(k) is True
                     for k in ("edge_online", "ready", "serving", "probe", "scheduled", "traffic")
@@ -270,6 +301,8 @@ class Gateway:
             db.execute(
                 "UPDATE pin SET pod=?,phase=?,changed=? WHERE uid=?", (proof["pod"], phase, now, uid)
             )
+            if rebuilt and not planned:
+                db.execute("UPDATE release SET stable=0,recheck_offset=NULL")
             self.log(db, now, r["epoch"], "reconcile", proof)
             return True
 
@@ -293,21 +326,87 @@ class Gateway:
             db.execute("UPDATE release SET phase='OBSERVE',stable=?", (stable,))
             return stable
 
-    def request(self, lease, observed, *, reason="", offset=0, incident=""):
+    @staticmethod
+    def _last_report_request(db):
+        row = db.execute(
+            "SELECT details FROM event WHERE action='request' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        require(row, "report request unavailable")
+        return json.loads(row[0])
+
+    def pending_request(self, lease):
+        with self.tx() as (db, now):
+            release = self.fence(db, now, lease, ("EVALUATE", "PAUSED"))
+            require(release["last_request"], "no pending report")
+            req = self._last_report_request(db)
+            require(digest(req) == release["last_request"], "request changed")
+            return req
+
+    def pause_evaluation(self, lease, req, reason):
+        with self.tx() as (db, now):
+            release = db.execute("SELECT * FROM release").fetchone()
+            if (
+                (release["holder"], release["epoch"]) == lease
+                and now < release["until_ts"]
+                and release["phase"] == "EVALUATE"
+                and release["last_request"] == digest(req)
+            ):
+                self._pause(db, now, reason)
+
+    @staticmethod
+    def window(release, offset=None):
+        fixed = release["recheck_offset"]
+        if offset is None:
+            offset = 0 if fixed is None else fixed
+        require(
+            type(offset) is int and 0 <= offset <= 3 and (offset == 0 or release["rev"] > 0),
+            "invalid bucket",
+        )
+        require(fixed is None or offset == fixed, "same-window recheck cannot change offset")
+        stable = release["stable"] or release["first"] + 60
+        start = ((stable + 299) // 300 + offset) * 300
+        return stable, offset, start + 300
+
+    def inspect(self, lease, snapshot):
+        with self.tx() as (db, now):
+            release = self.fence(db, now, lease, ("OBSERVE",))
+            rows = self._observe(db, now, release, snapshot)
+            _, _, end = self.window(release)
+            return rows, now, end + 90
+
+    @staticmethod
+    def _observe(db, now, release, snapshot):
+        from identity import observe
+
+        require(type(snapshot["at"]) is int and 0 <= now - snapshot["at"] <= 30, "stale snapshot")
+        require(not snapshot.get("alarm"), "external alarm")
+        rows = observe(json.loads(release["plan"]), **snapshot["inventory"])
+        for pin in db.execute("SELECT * FROM pin WHERE phase!='EXCLUDED'"):
+            row = rows[pin["uid"]]
+            require(
+                row["image"] == pin["image"]
+                and row["pod"] == pin["pod"]
+                and row["since"] <= release["stable"] - 60
+                and snapshot["at"] - 30 <= row["until"] <= now
+                and not row.get("fault")
+                and all(row.get(k) is True for k in ("probe", "ready", "serving", "heartbeat")),
+                "unstable node " + pin["uid"],
+            )
+        return rows
+
+    def request(self, lease, observed, *, reason="", offset=None, incident=""):
         with self.tx() as (db, now):
             r = self.fence(db, now, lease, ("OBSERVE", "PAUSED") if incident else ("OBSERVE",))
-            stable = r["stable"] or r["first"] + 60
-            start = ((stable + 299) // 300 + offset) * 300
+            stable, offset, end = self.window(r, offset)
             if not incident:
-                require(type(offset) is int and (not offset or r["rev"] > 0), "invalid bucket")
-                require(0 <= offset <= 3 and now >= start + 390, "window not complete")
+                require(now >= end + 90, "window not complete")
                 for n in db.execute("SELECT * FROM pin WHERE phase!='EXCLUDED'"):
                     row = observed.get(n["uid"], {})
                     if (
                         row.get("image") != n["image"]
                         or row.get("pod") != n["pod"]
                         or row.get("since", now) > stable - 60
-                        or row.get("until", 0) < start + 300
+                        or row.get("until", 0) < end
                         or row.get("fault")
                     ):
                         incident = "identity, stability or health drift: " + n["uid"]
@@ -332,7 +431,7 @@ class Gateway:
             self.log(db, now, r["epoch"], "request", req)
             return req
 
-    def decide(self, lease, summary, readable):
+    def decide(self, lease, summary, readable, *, read_snapshot=None):
         with self.tx() as (db, now):
             r = self.fence(db, now, lease, ("EVALUATE", "PAUSED"))
             receipt = json.loads(r["receipt"])
@@ -344,6 +443,7 @@ class Gateway:
                 and summary["request_hash"] == r["last_request"],
                 "decision mismatch",
             )
+            req = self._last_report_request(db)
             db.execute("UPDATE release SET rev=rev+1,last_request=''")
             self.log(db, now, r["epoch"], "decision", summary)
             if r["phase"] == "PAUSED":
@@ -356,12 +456,31 @@ class Gateway:
             ):
                 self._pause(db, now, "report missing, expired or " + summary["verdict"])
                 return False
+            try:
+                require(read_snapshot is not None and not req["incident"], "fresh snapshot required")
+                snapshot = read_snapshot()
+                now = int(self.clock())
+                self.fence(db, now, lease, ("EVALUATE",))
+                require(now < summary["expires"], "report expired")
+                rows = self._observe(db, now, r, snapshot)
+                _, _, end = self.window(r, req["offset"])
+                for uid, row in rows.items():
+                    previous = req["observed"][uid]
+                    require(
+                        row["until"] >= max(end, previous["until"])
+                        and row["restarts"] == previous["restarts"]
+                        and row["since"] <= previous["until"],
+                        "continuity changed: " + uid,
+                    )
+            except (Blocked, OSError, ValueError, KeyError, TypeError) as err:
+                self._pause(db, now, "final observation failed: " + str(err))
+                return False
             db.execute("INSERT INTO consumed VALUES(?,?)", (r["stage"], digest(summary)))
             if r["stage"] == 6:
                 db.execute("UPDATE release SET phase='DONE'")
             else:
                 db.execute("""UPDATE release SET phase='APPLY',stage=stage+1,first=0,
-                           stable=0,rev=0,last_request=''""")
+                           stable=0,rev=0,last_request='',recheck_offset=NULL""")
             return True
 
     def rollback(self, lease, reason):
@@ -369,13 +488,25 @@ class Gateway:
             r = self.fence(db, now, lease, ("PAUSED",))
             require(
                 reason
-                and not r["last_request"]
                 and not db.execute(
                     "SELECT 1 FROM pin WHERE phase IN ('INFLIGHT','RESTORE')"
                 ).fetchone(),
                 "rollback needs reconciliation and authorization",
             )
-            db.execute("UPDATE release SET phase='ROLLBACK'")
+            if r["last_request"]:
+                self.log(
+                    db,
+                    now,
+                    r["epoch"],
+                    "cancel_report",
+                    {
+                        "request_hash": r["last_request"],
+                        "stage": r["stage"],
+                        "revision": r["rev"] + 1,
+                        "reason": reason,
+                    },
+                )
+            db.execute("UPDATE release SET phase='ROLLBACK',last_request='',recheck_offset=NULL")
             self.log(db, now, r["epoch"], "rollback", reason)
 
     def finish_rollback(self, lease):

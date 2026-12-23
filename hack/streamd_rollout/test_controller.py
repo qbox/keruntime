@@ -1,10 +1,15 @@
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from controller import Blocked, Gateway, digest
 from identity import admission, observe
-from rehearse import NEW, OLD, inventory, replace
+from rehearse import NEW, OLD, inventory, replace, snapshot
+from shadow import run_report
+from watch import watch
 
 
 class GateTest(unittest.TestCase):
@@ -194,7 +199,7 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(Blocked):
             observe(*args)
 
-    def decision(self):
+    def ready_to_report(self):
         replace(self.g, self.lease, self.nodes[0], self.now)
         stable = self.g.stabilize(self.lease)
         observed = {
@@ -207,6 +212,12 @@ class GateTest(unittest.TestCase):
         while self.now < stable + 540:
             self.now += 30
             self.g.lease("a")
+        self.snapshot = snapshot(self.nodes, 1, stable - 60, self.now)
+        return stable
+
+    def decision(self):
+        stable = self.ready_to_report()
+        observed, _, _ = self.g.inspect(self.lease, self.snapshot)
         req = self.g.request(self.lease, observed)
         return dict(
             self.receipt,
@@ -224,15 +235,15 @@ class GateTest(unittest.TestCase):
 
     def test_once(self):
         d = self.decision()
-        self.assertTrue(self.g.decide(self.lease, d, True))
+        self.assertTrue(self.g.decide(self.lease, d, True, read_snapshot=lambda: self.snapshot))
         with self.assertRaises(Blocked):
-            self.g.decide(self.lease, d, True)
+            self.g.decide(self.lease, d, True, read_snapshot=lambda: self.snapshot)
         self.assertEqual(self.g.status()["stage"], 2)
 
     def test_pause_during_report(self):
         d = self.decision()
         self.g.pause("cancel")
-        self.assertFalse(self.g.decide(self.lease, d, True))
+        self.assertFalse(self.g.decide(self.lease, d, True, read_snapshot=lambda: self.snapshot))
         self.assertEqual(self.g.status()["stage"], 1)
         self.assertEqual(self.g.status()["phase"], "PAUSED")
 
@@ -243,7 +254,7 @@ class GateTest(unittest.TestCase):
 
     def test_expired_before_drain(self):
         decision = self.decision()
-        self.g.decide(self.lease, decision, True)
+        self.g.decide(self.lease, decision, True, read_snapshot=lambda: self.snapshot)
         for _ in range(10):
             self.now += 30
             self.g.lease("a")
@@ -251,3 +262,161 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.g.status()["stage"], 1)
         self.assertEqual(self.g.status()["phase"], "PAUSED")
         self.assertEqual(self.g.status()["counts"]["NEW"], 1)
+
+    def test_cli_report_reads_documented_snapshot(self):
+        self.ready_to_report()
+        reports = self.reports()
+        source = self.path.with_suffix(".json")
+        source.write_text(json.dumps(self.snapshot))
+        self.assertTrue(
+            run_report(
+                self.g,
+                self.lease,
+                reports,
+                "report",
+                {
+                    "snapshot": self.snapshot,
+                    "snapshot_path": source,
+                },
+            )
+        )
+        self.assertEqual(self.g.status()["stage"], 2)
+
+    def reports(self, after_submit=None):
+        reports = Mock()
+        page = b"<html>test</html>"
+
+        def submit(req):
+            if after_submit:
+                after_submit()
+            summary = dict(
+                self.receipt,
+                stage=req["stage"],
+                revision=req["revision"],
+                request_hash=digest(req),
+                shadow=True,
+                verdict="PASS",
+                created=self.now,
+                expires=self.now + 300,
+                first=req["first"],
+                stable=req["stable"],
+                end=((req["stable"] + 299) // 300 + req["offset"] + 1) * 300,
+                page_hash=hashlib.sha256(page).hexdigest(),
+            )
+            reports.get.return_value = summary, page
+            return summary
+
+        reports.submit.side_effect = submit
+        return reports
+
+    def test_cli_retry_rechecks_snapshot_after_http(self):
+        self.decision()
+        source = self.path.with_suffix(".json")
+        source.write_text(json.dumps(self.snapshot))
+
+        def alarm_after_submit():
+            source.write_text(json.dumps(dict(self.snapshot, alarm="new alarm")))
+
+        self.assertFalse(
+            run_report(
+                self.g, self.lease, self.reports(alarm_after_submit), "retry", {"snapshot_path": source}
+            )
+        )
+        status = self.g.status()
+        self.assertEqual((status["stage"], status["phase"]), (1, "PAUSED"))
+        self.assertIn("external alarm", status["reason"])
+
+    def test_pass_without_snapshot_is_rejected(self):
+        d = self.decision()
+        self.assertFalse(self.g.decide(self.lease, d, True))
+        self.assertEqual(self.g.status()["phase"], "PAUSED")
+
+    def test_rebuilt_old_and_new_pods_keep_their_pins(self):
+        replace(self.g, self.lease, self.nodes[0], self.now)
+        self.g.pause("natural rebuild")
+        for index, image in ((0, NEW), (1, OLD)):
+            node = self.nodes[index]
+            uid = node["uid"]
+            current = "new-" + uid if index == 0 else node["pod"]
+            ack = dict(
+                node_uid=uid,
+                ds_uid="lab",
+                generation=1,
+                old_pod=current,
+                pod="rebuilt-" + uid,
+                image=image,
+                at=self.now,
+                edge_online=True,
+                ready=True,
+                serving=True,
+                probe=True,
+                scheduled=True,
+                traffic=True,
+                old_exited=True,
+            )
+            with self.assertRaises(Blocked):
+                self.g.reconcile(self.lease, uid, dict(ack, ds_uid="other"))
+            self.assertFalse(self.g.reconcile(self.lease, uid, dict(ack, image="wrong-image")))
+            self.assertTrue(self.g.reconcile(self.lease, uid, ack))
+            self.assertEqual(self.g.pinned("lab", node["name"], uid), image)
+        self.g.rollback(self.lease, "revert")
+        self.assertTrue(self.g.drain(self.lease, self.uid, self.budget, rollback=True))
+        self.assertTrue(self.g.replace(self.lease, self.uid, dict(self.proof, pod="rebuilt-uid-0")))
+
+    def test_rollback_cancels_pending_evaluation(self):
+        pending = self.decision()
+        reports = Mock()
+        reports.submit.side_effect = TimeoutError("QoS service unavailable")
+        with self.assertRaises(TimeoutError):
+            run_report(self.g, self.lease, reports, "retry", {})
+        self.assertEqual(self.g.status()["phase"], "PAUSED")
+        self.g.rollback(self.lease, "revert while QoS service is unavailable")
+        self.assertEqual(self.g.status()["last_request"], "")
+        with self.assertRaises(Blocked):
+            self.g.decide(self.lease, pending, True)
+        with self.g.tx() as (db, _):
+            canceled = json.loads(
+                db.execute("SELECT details FROM event WHERE action='cancel_report'").fetchone()[0]
+            )
+        self.assertEqual(canceled["request_hash"], pending["request_hash"])
+        replace(self.g, self.lease, self.nodes[0], self.now, rollback=True)
+        self.g.finish_rollback(self.lease)
+
+    def test_watch_reuses_nonzero_offset_after_hold(self):
+        d = self.decision()
+        self.assertFalse(self.g.decide(self.lease, dict(d, verdict="HOLD"), True))
+        self.g.resume(self.lease, "new observation")
+        stable = self.g.stabilize(self.lease)
+        offset = 2
+        end = ((stable + 299) // 300 + offset + 1) * 300
+        while self.now < end + 90:
+            self.now = min(self.now + 30, end + 90)
+            self.g.lease("a")
+        snap = snapshot(self.nodes, 1, stable - 60, self.now)
+        rows, _, _ = self.g.inspect(self.lease, snap)
+        pending = self.g.request(self.lease, rows, reason="new window", offset=offset)
+        self.assertFalse(
+            self.g.decide(
+                self.lease,
+                dict(
+                    d,
+                    revision=2,
+                    request_hash=digest(pending),
+                    stable=stable,
+                    end=end,
+                    verdict="HOLD",
+                ),
+                True,
+            )
+        )
+        self.g.resume(self.lease, "late samples landed", same_window=True)
+        rows, _, due = self.g.inspect(self.lease, snap)
+        self.assertEqual(due, end + 90)
+        with self.assertRaises(Blocked):
+            self.g.request(self.lease, rows, reason="wrong window", offset=0)
+        path = self.path.with_suffix(".json")
+        path.write_text(json.dumps(snap))
+        reports = self.reports()
+        self.assertTrue(watch(self.g, self.lease, reports, path, reason="check late data"))
+        req = reports.submit.call_args.args[0]
+        self.assertEqual((req["revision"], req["stable"], req["offset"]), (3, stable, offset))

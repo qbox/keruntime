@@ -7,7 +7,7 @@ from threading import Thread
 
 from controller import Gateway
 from flask import Flask
-from rehearse import NEW, OLD, inventory, replace, sample
+from rehearse import NEW, inventory, replace, sample, snapshot
 from shadow import Client
 from streamd_api import register
 from streamd_reports import Reports
@@ -38,54 +38,7 @@ if __name__ == "__main__":
         while now < 1800000690:
             now += 30
             g.lease("test")
-        cond = [dict(type="Ready", status="True")]
-        snap = dict(
-            at=now,
-            inventory=dict(
-                nodes=[],
-                pods=[],
-                runtimes=[],
-                evidence={},
-                ds=dict(
-                    metadata=dict(uid="lab", generation=1),
-                    spec=dict(updateStrategy={"type": "OnDelete"}),
-                ),
-                images={"a": OLD, "b": NEW},
-            ),
-        )
-        inv = snap["inventory"]
-        for i, n in enumerate(nodes):
-            inv["nodes"].append(
-                dict(
-                    metadata=dict(uid=n["uid"], name=n["name"]),
-                    status=dict(conditions=cond, nodeInfo=dict(machineID=n["machine"])),
-                )
-            )
-            pod = n["pod"] if i else "new-" + n["uid"]
-            inv["pods"].append(
-                dict(
-                    metadata=dict(
-                        uid=pod, ownerReferences=[dict(controller=True, kind="DaemonSet", uid="lab")]
-                    ),
-                    spec=dict(nodeName=n["name"]),
-                    status=dict(
-                        conditions=cond,
-                        containerStatuses=[
-                            dict(
-                                name="miku-streamd",
-                                imageID="a" if i else "b",
-                                restartCount=0,
-                                state={"running": {}},
-                            )
-                        ],
-                    ),
-                )
-            )
-            inv["runtimes"].append(dict(id=n["name"], machineId=n["machine"], runtimeStatus="Serving"))
-            inv["evidence"][n["uid"]] = dict(
-                pod=pod, restarts=0, since=stable - 60, until=now, probe=True, heartbeat=True
-            )
-        (d / "file").write_text(json.dumps(snap))
+        (d / "file").write_text(json.dumps(snapshot(nodes, 1, stable - 60, now)))
         assert watch(g, lease, c, d / "file")
         assert g.status()["stage"] == 2
         print("HTTP checkout passed")

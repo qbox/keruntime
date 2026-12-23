@@ -25,6 +25,55 @@ def inventory(count):
     ]
 
 
+def snapshot(nodes, limit, since, now, *, ds_uid="lab", generation=1):
+    """Simulated snapshot with the same envelope and inventory as shadow.py expects."""
+    condition = [{"type": "Ready", "status": "True"}]
+    state = dict(
+        nodes=[],
+        pods=[],
+        runtimes=[],
+        evidence={},
+        ds=dict(
+            metadata=dict(uid=ds_uid, generation=generation),
+            spec=dict(updateStrategy={"type": "OnDelete"}),
+        ),
+        images={"old": OLD, "new": NEW},
+    )
+    for i, node in enumerate(nodes):
+        uid, name, machine = node["uid"], node["name"], node["machine"]
+        pod = "new-" + uid if i < limit else node["pod"]
+        state["nodes"].append(
+            dict(
+                metadata=dict(uid=uid, name=name),
+                status=dict(conditions=condition, nodeInfo=dict(machineID=machine)),
+            )
+        )
+        state["pods"].append(
+            dict(
+                metadata=dict(
+                    uid=pod, ownerReferences=[dict(controller=True, kind="DaemonSet", uid=ds_uid)]
+                ),
+                spec=dict(nodeName=name),
+                status=dict(
+                    conditions=condition,
+                    containerStatuses=[
+                        dict(
+                            name="miku-streamd",
+                            imageID="new" if i < limit else "old",
+                            restartCount=0,
+                            state={"running": {}},
+                        ),
+                    ],
+                ),
+            )
+        )
+        state["runtimes"].append(dict(id=name, machineId=machine, runtimeStatus="Serving"))
+        state["evidence"][uid] = dict(
+            pod=pod, restarts=0, since=since, until=now, probe=True, heartbeat=True
+        )
+    return {"at": now, "inventory": state}
+
+
 def sample(errors=0):
     return dict(
         complete=True,
@@ -100,25 +149,13 @@ def run(directory, size=506, fault=0):
         end = ((stable + 299) // 300) * 300 + 300
         if stage == fault:
             fault_window = end
-        observed = {
-            n["uid"]: dict(
-                machine=n["machine"],
-                since=now,
-                until=end,
-                probe=True,
-                heartbeat=True,
-                ready=True,
-                serving=True,
-                image=NEW if i < limit else OLD,
-                pod="new-" + n["uid"] if i < limit else n["pod"],
-            )
-            for i, n in enumerate(nodes)
-        }
         while now < end + 90:
             now = min(now + 30, end + 90)
             g.lease("lab")
+        read_snapshot = lambda: snapshot(nodes, limit, stable - 60, now)
+        observed, _, _ = g.inspect(lease, read_snapshot())
         req = g.request(lease, observed)
-        passed = deliver(g, lease, reports, req)
+        passed = deliver(g, lease, reports, req, read_snapshot=read_snapshot)
         summary, page = reports.get(plan["id"], stage)
         (path / f"R{stage}.html").write_text(page, encoding="utf-8")
         print(f"R{stage} {limit}/{size} {summary['start']}..{end} {summary['verdict']}", flush=True)

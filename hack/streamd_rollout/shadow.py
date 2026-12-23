@@ -5,11 +5,11 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from controller import Gateway, canonical, require
-from identity import observe
 
 
 class Client:
@@ -40,12 +40,41 @@ class Client:
         return latest, self.call(path + f"?revision={latest['revision']}&html=1")
 
 
-def deliver(gateway, lease, reports, req):
-    # Only a freshly read and published report can advance the shadow state.
-    summary = reports.submit(req)
-    latest, page = reports.get(req["id"], req["stage"])
-    require(latest == summary, "superseded revision")
-    return gateway.decide(lease, latest, readable(latest, page))
+def deliver(gateway, lease, reports, req, *, read_snapshot=None):
+    try:
+        summary = reports.submit(req)
+        latest, page = reports.get(req["id"], req["stage"])
+        require(latest == summary, "superseded revision")
+        verified_page = readable(latest, page)
+    except Exception:
+        gateway.pause_evaluation(lease, req, "could not submit or read the report")
+        raise
+    return gateway.decide(lease, latest, verified_page, read_snapshot=read_snapshot)
+
+
+def load_snapshot(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def run_report(gateway, lease, reports, action, data):
+    path = data.pop("snapshot_path", None)
+    read_snapshot = (lambda: load_snapshot(path)) if path else None
+    if action == "retry":
+        req = gateway.pending_request(lease)
+    else:
+        if not data.get("incident"):
+            require(read_snapshot, "snapshot_path is required for rechecking at release")
+            snapshot = data.pop("snapshot", None)
+            try:
+                rows, _, _ = gateway.inspect(
+                    lease, snapshot if snapshot is not None else read_snapshot()
+                )
+            except Exception:
+                gateway.pause("KE observation mismatch", lease)
+                raise
+            data["observed"] = rows
+        req = gateway.request(lease, **data)
+    return deliver(gateway, lease, reports, req, read_snapshot=read_snapshot)
 
 
 def readable(latest, page):
@@ -93,25 +122,7 @@ def main():
     else:
         lease = (data.pop("holder"), data.pop("epoch"))
         if action in ("report", "retry"):
-            if action == "report":
-                if "snapshot" in data:
-                    with g.tx() as (db, _):
-                        plan = json.loads(db.execute("SELECT plan FROM release").fetchone()[0])
-                    try:
-                        data["observed"] = observe(plan, **data.pop("snapshot"))
-                    except Exception:
-                        g.pause("KE observation mismatch", lease)
-                        raise
-                req = g.request(lease, **data)
-            else:
-                with g.tx() as (db, now):
-                    g.fence(db, now, lease, ("EVALUATE", "PAUSED"))
-                    req = json.loads(
-                        db.execute(
-                            "SELECT details FROM event WHERE action='request' ORDER BY seq DESC LIMIT 1"
-                        ).fetchone()[0]
-                    )
-            deliver(g, lease, client, req)
+            run_report(g, lease, client, action, data)
         else:
             getattr(g, action)(lease, **data)
     return g.status()
