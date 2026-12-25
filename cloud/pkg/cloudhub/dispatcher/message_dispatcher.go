@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -32,6 +33,8 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/cloudhub/common/model"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
+	edgeconstants "github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	"github.com/kubeedge/kubeedge/cloud/pkg/synccontroller"
 	commonconst "github.com/kubeedge/kubeedge/common/constants"
@@ -86,21 +89,32 @@ type messageDispatcher struct {
 	reliableClient reliableclient.Interface
 
 	// objectSyncLister can list/get objectSync from the shared informer's store
-	objectSyncLister    synclisters.ObjectSyncLister
-	objectSyncNamespace string
-	checkpointStore     *checkpoint.Store
+	objectSyncLister             synclisters.ObjectSyncLister
+	objectSyncNamespace          string
+	checkpointStore              *checkpoint.Store
+	prioritizeRootCAQueryReplies bool
 
 	// clusterObjectSyncLister can list/get clusterObjectSync from the shared informer's store
 	clusterObjectSyncLister synclisters.ClusterObjectSyncLister
 }
 
+type OnDemandOption func(*messageDispatcher)
+
+func WithRootCAQueryPriority(enabled bool) OnDemandOption {
+	return func(d *messageDispatcher) { d.prioritizeRootCAQueryReplies = enabled }
+}
+
 // NewOnDemandMessageDispatcher leaves reliable point requests to the owning
 // session's ACK worker, not the shared downstream dispatch loop.
-func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager, store *checkpoint.Store, namespace string) MessageDispatcher {
+func NewOnDemandMessageDispatcher(sm *sessionmanager.SessionManager, store *checkpoint.Store, namespace string, opts ...OnDemandOption) MessageDispatcher {
 	if store == nil || namespace == "" {
 		panic("on-demand dispatcher requires a checkpoint store and namespace")
 	}
-	return &messageDispatcher{SessionManager: sm, checkpointStore: store, objectSyncNamespace: namespace}
+	d := &messageDispatcher{SessionManager: sm, checkpointStore: store, objectSyncNamespace: namespace}
+	for _, opt := range opts {
+		opt(d)
+	}
+	return d
 }
 
 func (md *messageDispatcher) CheckpointStore() *checkpoint.Store {
@@ -180,11 +194,35 @@ func (md *messageDispatcher) enqueueDownstreamMessage(nodeID string, pool *commo
 		klog.V(2).InfoS("Skipping reliable message outside ObjectSync scope", "node", nodeID, "resource", msg.GetResource(), "scope", md.objectSyncNamespace)
 		return
 	}
+	// These are synchronous RPC responses. Do not merge two parent IDs or
+	// replace an asynchronous ConfigMap update in the UID-keyed ACK store.
+	if pool.OrderedRootCA && md.isRootCAQueryReply(nodeID, msg) {
+		md.enqueueNoAckMessage(pool, msg)
+		monitor.ObjectSyncDeliveryEvents.WithLabelValues("root_ca_query_reply").Inc()
+		return
+	}
 	if pool.LegacyCertificateQueryReply != nil && pool.LegacyCertificateQueryReply(msg) {
 		md.enqueueNoAckMessage(pool, msg)
 		return
 	}
 	md.enqueueAckMessage(nodeID, pool, msg)
+}
+
+func (md *messageDispatcher) isRootCAQueryReply(nodeID string, msg *beehivemodel.Message) bool {
+	if !md.prioritizeRootCAQueryReplies || md.checkpointStore == nil || msg.GetParentID() == "" ||
+		msg.GetOperation() != beehivemodel.ResponseOperation || msg.GetSource() != modules.EdgeControllerModuleName || msg.GetGroup() != edgeconstants.GroupResource {
+		return false
+	}
+	cm, ok := msg.GetContent().(*corev1.ConfigMap)
+	if !ok || cm == nil || cm.Namespace != md.objectSyncNamespace || cm.Name != "kube-root-ca.crt" ||
+		cm.UID == "" || cm.ResourceVersion != msg.GetResourceVersion() {
+		return false
+	}
+	if version, err := checkpoint.ParseVersion(cm.ResourceVersion); err != nil || version == 0 {
+		return false
+	}
+	resource, err := messagelayer.BuildResource(nodeID, cm.Namespace, beehivemodel.ResourceTypeConfigmap, cm.Name)
+	return err == nil && msg.GetResource() == resource
 }
 
 // Never route a reliable namespaced message against an informer that cannot
@@ -195,7 +233,8 @@ func (md *messageDispatcher) withinReliableScope(msg *beehivemodel.Message) bool
 		return true
 	}
 	ns, err := messagelayer.GetNamespace(*msg)
-	return err == nil && (ns == md.objectSyncNamespace || ns == v2.NullNamespace)
+	return err == nil && (ns == md.objectSyncNamespace || ns == v2.NullNamespace ||
+		(md.checkpointStore != nil && md.checkpointStore.AllowsAdditionalNamespace(ns)))
 }
 
 func (md *messageDispatcher) DispatchUpstream(message *beehivemodel.Message, info *model.HubInfo) {

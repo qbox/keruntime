@@ -147,7 +147,7 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 	}
 
 	if !deleted {
-		if handled, err := ns.sendJournaledLegacyBroadcast(copyMsg, msg, key, ref); handled {
+		if handled, err := ns.sendJournaledLegacyBroadcast(copyMsg, msg, key, ref, false); handled {
 			delete(ns.checkpointRetries, key)
 			return err
 		}
@@ -248,13 +248,17 @@ func (ns *NodeSession) sendOnDemandAckMessage(copyMsg, msg *beehivemodel.Message
 			}
 			return nil
 		}
-		select {
-		case ns.checkpointACKs <- ack:
-		default:
-			ns.reportCheckpointFailure(&ack, "ack_persist_queue_full", errors.New("persistence queue full"))
-		}
+		ns.queueCheckpointACK(ack)
 	}
 	return nil
+}
+
+func (ns *NodeSession) queueCheckpointACK(ack onDemandAck) {
+	select {
+	case ns.checkpointACKs <- ack:
+	default:
+		ns.reportCheckpointFailure(&ack, "ack_persist_queue_full", errors.New("persistence queue full"))
+	}
 }
 
 func nextCheckpointPrepareWindow() time.Duration {

@@ -31,9 +31,10 @@ var (
 )
 
 type LegacyBroadcastConfig struct {
-	Journal     *certsync.LegacyBroadcastJournal
-	Revocations *rate.Limiter
-	Eligible    func(node string) bool
+	MessagesPerSecond int
+	Journal           *certsync.LegacyBroadcastJournal
+	Revocations       *rate.Limiter
+	Eligible          func(node string) bool
 }
 
 type legacySecretWriteOrder [32]sync.Mutex
@@ -78,6 +79,20 @@ func (ns *NodeSession) writeOrderedMessage(msg *beehivemodel.Message, atWrite fu
 			return errors.New("guarded certificate write has no matching ordering scope")
 		}
 		if err := atWrite(); err != nil {
+			return err
+		}
+	}
+	if !ns.workloadAllowed(msg) {
+		return errWorkloadReferenceGone
+	}
+	if o := ns.rootCA; o != nil && msg.GetResource() == o.resource {
+		o.Lock()
+		defer o.Unlock()
+		if err := ns.ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		if msg, err = o.prepare(msg); err != nil {
 			return err
 		}
 	}
@@ -148,7 +163,7 @@ func (ns *NodeSession) sendLegacyCertificateQueryReply(wire *beehivemodel.Messag
 
 // sendJournaledLegacyBroadcast affects only the checkpoint for an already
 // selected legacy message. It does not create another live delivery path.
-func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference) (bool, error) {
+func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel.Message, key string, ref checkpoint.Reference, fromWorker bool) (bool, error) {
 	cfg := ns.legacyBroadcast
 	if cfg == nil || ref.Kind != "Secret" || original.GetSource() != modules.EdgeControllerModuleName || original.GetGroup() != edgeconstants.GroupResource {
 		return false, nil
@@ -179,13 +194,21 @@ func (ns *NodeSession) sendJournaledLegacyBroadcast(wire, original *beehivemodel
 		ns.nodeMessagePool.DropAckMessageIfCurrent(key, original)
 		return true, err
 	}
+	var before func(context.Context) error
+	if sender := ns.broadcasts; sender != nil && (original.GetOperation() == beehivemodel.InsertOperation || original.GetOperation() == beehivemodel.UpdateOperation) {
+		if sender.queue != nil && !fromWorker {
+			sender.queue.Add(broadcastKey{key, original.GetID()})
+			return true, nil
+		}
+		before = sender.limit.Wait
+	}
 	check := func() error {
 		if !ns.isCurrentMessage(key, original) {
 			return errCertificateSuperseded
 		}
 		return legacyBroadcastAdmissionError(cfg.Journal.Admission(secret))
 	}
-	err := ns.writeWithAckGuard(wire, nil, check, 5)
+	err := ns.writeWithAckGuard(wire, before, check, 5)
 	switch {
 	case errors.Is(err, errLegacyJournalPending):
 		return requeue("legacy_certificate_journal_wait", nextCheckpointPrepareWindow()/30)

@@ -55,5 +55,5 @@ func (ns *NodeSession) sendPodTerminationReplay(r PodTerminationReplay) (bool, e
 		q.Forget(r)
 		return false, nil
 	}
-	return ns.sendPodSnapshot(r, pod, version, "pod_termination_replay")
+	return ns.sendPodSnapshot(r, pod, version, "pod_termination_replay", nil)
 }

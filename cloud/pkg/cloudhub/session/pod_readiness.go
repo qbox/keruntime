@@ -45,5 +45,5 @@ func (ns *NodeSession) sendPodReadinessReplay(r PodReadinessReplay) (bool, error
 		q.Forget(r)
 		return false, nil
 	}
-	return ns.sendPodSnapshot(r, pod, version, "pod_readiness_replay")
+	return ns.sendPodSnapshot(r, pod, version, "pod_readiness_replay", nil)
 }

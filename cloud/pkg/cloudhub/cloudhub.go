@@ -25,6 +25,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/monitor"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/sessionmanager"
 	commonconstants "github.com/kubeedge/kubeedge/common/constants"
@@ -60,10 +61,20 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 
 	var messageDispatcher dispatcher.MessageDispatcher
 	var checkpointSynced []cache.InformerSynced
+	var workloadPods cache.Indexer
+	if modules.CloudHub.Enable && len(modules.CloudHub.AdditionalObjectSyncNamespaces) != 0 {
+		pods := informers.GetInformersManager().GetKubeInformerFactory().Core().V1().Pods()
+		checkpointSynced = append(checkpointSynced, pods.Informer().HasSynced)
+		if err := pods.Informer().AddIndexers(workloadref.Indexers(modules.CloudHub.AdditionalObjectSyncNamespaces)); err != nil {
+			klog.Fatalf("Cannot register workload reference index: %v", err)
+		}
+		workloadPods = pods.Informer().GetIndexer()
+	}
 	monitor.ObjectSyncOnDemand.Set(0)
 	if modules.CloudHub.ObjectSyncOnDemand {
-		pointLookup := checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient(), modules.CloudHub.ObjectSyncNamespace)
-		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager, pointLookup, modules.CloudHub.ObjectSyncNamespace)
+		namespaces := append([]string{modules.CloudHub.ObjectSyncNamespace}, modules.CloudHub.AdditionalObjectSyncNamespaces...)
+		pointLookup := checkpoint.New(beehiveContext.GetContext(), client.GetDynamicClient(), namespaces...)
+		messageDispatcher = dispatcher.NewOnDemandMessageDispatcher(sessionManager, pointLookup, modules.CloudHub.ObjectSyncNamespace, dispatcher.WithRootCAQueryPriority(modules.CloudHub.PrioritizeRootCAQueryReplies))
 		monitor.ObjectSyncOnDemand.Set(1)
 	} else {
 		crdFactory := informers.GetInformersManager().GetKubeEdgeInformerFactory()
@@ -135,6 +146,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		nodes := core.Nodes()
 		lister, synced := nodes.Lister(), nodes.Informer().HasSynced
 		legacy = &session.LegacyBroadcastConfig{
+			MessagesPerSecond: modules.CloudHub.LegacyBroadcastCertificateMessagesPerSecond,
 			Journal: certsync.NewLegacyBroadcastJournal(jns, modules.CloudHub.ObjectSyncNamespace, modules.CloudHub.LegacyBroadcastCertificateJournalMaxRoutes, client.GetKubeClient(), core.Secrets(), func(status certsync.LegacyBroadcastJournalStatus) {
 				monitor.LegacyCertificateJournalHealthy.Set(boolGauge(status.Healthy))
 				monitor.LegacyCertificateJournalQuotaBlocked.Set(boolGauge(status.QuotaBlocked))
@@ -180,6 +192,12 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 		if err != nil {
 			klog.ErrorS(err, "Unable to initialize Pod readiness replay")
 		} else {
+			if raw := modules.CloudHub.PendingPodReplayNodeSelector; raw != "" {
+				podReadiness.pending, err = newPendingPodResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
+				if err != nil {
+					klog.ErrorS(err, "Unable to initialize Pending Pod replay")
+				}
+			}
 			if raw := modules.CloudHub.TerminatingPodReplayNodeSelector; raw != "" {
 				podReadiness.termination, err = newPodTerminationResync(podReadiness, client.GetKubeClient().CoreV1().Pods(modules.CloudHub.ObjectSyncNamespace), raw)
 				if err != nil {
@@ -199,7 +217,7 @@ func newCloudHub(modules *v1alpha1.Modules, nodeConnections *nodeconnection.Queu
 	}
 	messageHandler := handler.NewMessageHandler(
 		int(hubconfig.Config.KeepaliveInterval),
-		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection, legacy)
+		sessionManager, client.GetCRDClient(), messageDispatcher, certificateSync, certificateRate, certificateRepairRate, certificateRevokeRate, access, enqueueNodeConnection, legacy, workloadPods)
 
 	ch := &cloudHub{
 		enable:               modules.CloudHub.Enable,

@@ -721,3 +721,76 @@ func TestTerminatingPodReplaySelector(t *testing.T) {
 		}
 	}
 }
+
+func TestAdditionalObjectSyncNamespaces(t *testing.T) {
+	c := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	c.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "hub.sock")
+	c.Enable = true
+	c.ObjectSyncOnDemand = true
+	c.ObjectSyncNamespace = "default"
+	c.StateNamespace = "hub-state"
+	c.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	if errs := ValidateModuleCloudHub(*c); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	for _, ns := range []string{"", "*", "default", "e2e-probe", "kube-system", "hub-state", "UPPER", "a,b"} {
+		c.AdditionalObjectSyncNamespaces = []string{"e2e-probe", ns}
+		if errs := ValidateModuleCloudHub(*c); len(errs) == 0 {
+			t.Errorf("allowed %q", ns)
+		}
+	}
+	c.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	c.ObjectSyncOnDemand = false
+	if errs := ValidateModuleCloudHub(*c); len(errs) == 0 {
+		t.Error("unscoped informer mode accepted extra namespace")
+	}
+}
+
+func TestPendingReplayOptions(t *testing.T) {
+	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "cloudhub.sock")
+	hub.ObjectSyncNamespace = "default"
+	for _, tc := range []struct {
+		sel, journal       string
+		qps                int
+		rpc, demand, valid bool
+	}{
+		{"", "", 0, false, false, true},
+		{"pilot=yes", "", 0, false, false, false},
+		{"bad===", "", 0, false, true, false},
+		{"", "", 0, true, false, false},
+		{"", "", 20, false, true, false},
+		{"", "history", -1, false, true, false},
+		{"", "history", 10001, false, true, false},
+		{"pilot=yes", "history", 20, true, true, true},
+	} {
+		hub.ObjectSyncOnDemand = tc.demand
+		hub.PendingPodReplayNodeSelector = tc.sel
+		hub.LegacyBroadcastCertificateJournalNamespace = tc.journal
+		hub.LegacyBroadcastCertificateMessagesPerSecond = tc.qps
+		hub.PrioritizeRootCAQueryReplies = tc.rpc
+		if errs := ValidateModuleCloudHub(*hub); (len(errs) == 0) != tc.valid {
+			t.Errorf("%+v: %v", tc, errs)
+		}
+	}
+}
+
+func TestPendingReplayWithAdditionalWorkloadNamespace(t *testing.T) {
+	hub := v1alpha1.NewDefaultCloudCoreConfig().Modules.CloudHub
+	hub.UnixSocket.Address = "unix://" + filepath.Join(t.TempDir(), "hub.sock")
+	hub.ObjectSyncOnDemand = true
+	hub.ObjectSyncNamespace = "default"
+	hub.AdditionalObjectSyncNamespaces = []string{"e2e-probe"}
+	hub.PendingPodReplayNodeSelector = "pilot=yes"
+	hub.TerminatingPodReplayNodeSelector = "node-role.kubernetes.io/edge"
+	hub.PrioritizeRootCAQueryReplies = true
+	hub.LegacyBroadcastCertificateJournalNamespace = "cert-history"
+	hub.LegacyBroadcastCertificateMessagesPerSecond = 20
+	if errs := ValidateModuleCloudHub(*hub); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	hub.AdditionalObjectSyncNamespaces = []string{"cert-history"}
+	if errs := ValidateModuleCloudHub(*hub); len(errs) == 0 {
+		t.Fatal("certificate journal must remain outside workload scope")
+	}
+}

@@ -114,3 +114,103 @@ func TestLegacyCertificateQueriesDoNotCoalesceWithBroadcasts(t *testing.T) {
 		t.Fatalf("broadcast was overwritten by a query: %v", err)
 	}
 }
+
+func TestAdditionalOnDemandNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		namespaces []string
+		enabled    bool
+	}{
+		{[]string{"default"}, false},
+		{[]string{"default", "e2e-probe"}, true},
+		{nil, false},
+	} {
+		store := checkpoint.New(context.Background(), nil, tc.namespaces...)
+		d := NewOnDemandMessageDispatcher(nil, store, "default").(*messageDispatcher)
+		for ns, want := range map[string]bool{"default": true, "e2e-probe": tc.enabled, "other": false, "kube-system": false} {
+			if len(tc.namespaces) > 0 && store.Allows(checkpoint.Key{Namespace: ns}) != want {
+				t.Errorf("store mismatch for %q in %v", ns, tc.namespaces)
+			}
+			for _, op := range []string{beehivemodel.InsertOperation, beehivemodel.UpdateOperation, beehivemodel.DeleteOperation, beehivemodel.ResponseOperation} {
+				resource, err := messagelayer.BuildResource("edge", ns, "pod", "probe")
+				if err != nil {
+					t.Fatal(err)
+				}
+				msg := beehivemodel.NewMessage("").SetResourceVersion("30").BuildRouter("edgecontroller", "resource", resource, op).FillBody(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "probe", UID: "probe-uid"}})
+				pool := common.InitNodeMessagePool("edge")
+				d.enqueueDownstreamMessage("edge", pool, msg)
+				got := pool.AckMessageQueue.Len() == 1
+				pool.ShutDown()
+				if got != want {
+					t.Errorf("%s %s in %v: queued=%v want %v", ns, op, tc.namespaces, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestRootCAQueryRepliesStayDistinct(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := checkpoint.New(ctx, nil, "default", "e2e-probe")
+	d := NewOnDemandMessageDispatcher(nil, store, "default", WithRootCAQueryPriority(true)).(*messageDispatcher)
+	pool := common.InitNodeMessagePool("edge")
+	defer pool.ShutDown()
+	pool.OrderedRootCA = true
+	makeMsg := func(parent, ns, name, op string) *beehivemodel.Message {
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: "config", ResourceVersion: "3"}}
+		return beehivemodel.NewMessage(parent).SetResourceVersion("3").BuildRouter("edgecontroller", "resource", "node/edge/"+ns+"/configmap/"+name, op).FillBody(cm)
+	}
+	first := makeMsg("a", "default", "kube-root-ca.crt", "response")
+	second := makeMsg("b", "default", "kube-root-ca.crt", "response")
+	update := makeMsg("", "default", "kube-root-ca.crt", "update")
+	for _, m := range []*beehivemodel.Message{first, update, second, makeMsg("q", "elsewhere", "kube-root-ca.crt", "response")} {
+		d.enqueueDownstreamMessage("edge", pool, m)
+	}
+	if pool.AckMessageQueue.Len() != 1 || pool.NoAckMessageQueue.Len() != 2 {
+		t.Fatal("lost reply or admitted out-of-scope message")
+	}
+	for _, m := range []*beehivemodel.Message{first, second} {
+		if v, err := pool.GetNoAckMessage(m.GetID()); err != nil || v != m {
+			t.Fatal("lost independent response")
+		}
+	}
+	if m, err := pool.GetAckMessage("config"); err != nil || m != update {
+		t.Fatal("overwrote reliable update")
+	}
+	for _, m := range []*beehivemodel.Message{update, makeMsg("", "default", "kube-root-ca.crt", "response"), makeMsg("q", "default", "other", "response")} {
+		if d.isRootCAQueryReply("edge", m) {
+			t.Fatal("not a CA query")
+		}
+	}
+	if d.isRootCAQueryReply("unrelated", first) {
+		t.Fatal("node mismatch")
+	}
+	// An extra namespace is eligible for reliable workload delivery, but
+	// must still use the normal reference-checked path for its ConfigMaps.
+	probe := makeMsg("probe", "e2e-probe", "kube-root-ca.crt", "response")
+	probe.GetContent().(*corev1.ConfigMap).UID = "probe-config"
+	d.enqueueDownstreamMessage("edge", pool, probe)
+	if m, err := pool.GetAckMessage("probe-config"); err != nil || m != probe || pool.NoAckMessageQueue.Len() != 2 {
+		t.Fatal("extra namespace root CA should stay on the reliable delivery path")
+	}
+	// Without a single ordered transport, leave the reply on the serial
+	// path. A response with no comparable version cannot overtake it either.
+	serial := common.InitNodeMessagePool("edge")
+	defer serial.ShutDown()
+	d.enqueueDownstreamMessage("edge", serial, first)
+	if serial.NoAckMessageQueue.Len() != 0 || serial.AckMessageQueue.Len() != 1 {
+		t.Fatal("priority bypassed the transport guard")
+	}
+	for _, rv := range []string{"", "opaque", "0"} {
+		msg := makeMsg("query", "default", "kube-root-ca.crt", "response")
+		msg.SetResourceVersion(rv)
+		msg.Content.(*corev1.ConfigMap).ResourceVersion = rv
+		if d.isRootCAQueryReply("edge", msg) {
+			t.Errorf("prioritized unorderable version %q", rv)
+		}
+	}
+	d.prioritizeRootCAQueryReplies = false
+	if d.isRootCAQueryReply("edge", first) {
+		t.Fatal("priority must be opt-in")
+	}
+}

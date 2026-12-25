@@ -249,6 +249,11 @@ func parseResourceFromObject(message *model.Message) (string, string, string) {
 	}
 	resKey := ""
 	if appName != "" || domain != "" {
+		// Empty or base64-only ConfigMaps also unmarshal into a Secret.
+		// The route identifies the key that a data-free delete will use.
+		if _, kind, _, _, _ := parseResource(message); kind == model.ResourceTypeConfigmap {
+			resourceType = kind
+		}
 		resKey, _ = edgeCommonMessage.BuildResource("", namespace, resourceType, resourceID, appName, domain)
 	}
 	return resKey, appName, domain

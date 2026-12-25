@@ -48,6 +48,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	coordinationlisters "k8s.io/client-go/listers/coordination/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -58,6 +59,7 @@ import (
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/messagelayer"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/modules"
 	"github.com/kubeedge/kubeedge/cloud/pkg/common/nodeconnection"
+	"github.com/kubeedge/kubeedge/cloud/pkg/common/workloadref"
 	"github.com/kubeedge/kubeedge/cloud/pkg/devicecontroller/controller"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/constants"
 	"github.com/kubeedge/kubeedge/cloud/pkg/edgecontroller/types"
@@ -128,8 +130,8 @@ type UpstreamController struct {
 	queryLeaseChan            chan model.Message
 	nodeConnectionReports     *nodeconnection.Queue
 
-	// lister
-	podLister       corelisters.PodLister
+	// Shared Pod index and resource listers
+	podIndex        cache.Indexer
 	configMapLister corelisters.ConfigMapLister
 	secretLister    corelisters.SecretLister
 	nodeLister      corelisters.NodeLister
@@ -321,15 +323,15 @@ func (uc *UpstreamController) dispatchConfigMapList(nodeId string, configMapList
 	if configMapList == nil || len(configMapList) == 0 {
 		return
 	}
+
 	for _, configMap := range configMapList {
+		if !uc.snapshotAllowed(nodeId, model.ResourceTypeConfigmap, configMap) {
+			continue
+		}
 		if internalCertificateConfigMap(configMap) {
 			continue
 		}
-		appName, _ := parseNativeLabels(configMap.Labels)
-		resourceID := configMap.Name
-		if appName != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + appName
-		}
+		resourceID := nativeResourceID(configMap)
 		resource, err := messagelayer.BuildResource(nodeId, configMap.Namespace, model.ResourceTypeConfigmap, resourceID)
 		if err != nil {
 			klog.Warningf("build message resource failed with error: %s", err)
@@ -352,23 +354,16 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	if secretList == nil || len(secretList) == 0 {
 		return
 	}
+
 	for _, secret := range secretList {
+		if !uc.snapshotAllowed(nodeId, model.ResourceTypeSecret, secret) {
+			continue
+		}
 		if hubconfig.Config.IsStateSecret(secret) ||
 			(hubconfig.Config.ManagesDomainCertificateNamespace(secret.Namespace) && certsync.Managed(secret)) {
 			continue
 		}
-		if node, directed := secret.Labels[constants.NodeName]; directed && secret.Labels[constants.ConfigType] == constants.Native &&
-			(node == "" || node != nodeId) {
-			continue
-		}
-		appName, domain := parseNativeLabels(secret.Labels)
-		resourceID := secret.Name
-		if appName != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + appName
-		}
-		if domain != "" {
-			resourceID = resourceID + commonconstants.ResourceSep + domain
-		}
+		resourceID := nativeResourceID(secret)
 		resource, err := messagelayer.BuildResource(nodeId, secret.Namespace, model.ResourceTypeSecret, resourceID)
 		if err != nil {
 			klog.Warningf("build message resource failed with error: %s", err)
@@ -387,21 +382,24 @@ func (uc *UpstreamController) dispatchSecretList(nodeId string, secretList []*v1
 	}
 }
 
-func parseNativeLabels(labels map[string]string) (string, string) {
-	if labels == nil || len(labels) == 0 {
-		return "", ""
+// Use the original object for both snapshots and watch events. A delete
+// payload has no labels, so its route must already contain the edge cache key.
+func nativeResourceID(obj metaV1.Object) string {
+	id, labels := obj.GetName(), obj.GetLabels()
+	if labels[constants.ConfigType] != constants.Native {
+		return id
 	}
-	appName, domain := "", ""
-	configType := labels[constants.ConfigType]
-	if configType == constants.Native {
-		if val, ok := labels[constants.AppName]; ok {
-			appName = val
-		}
-		if val, ok := labels[constants.Domain]; ok {
-			domain = val
-		}
+	app := labels[constants.AppName]
+	if app != "" {
+		id += commonconstants.ResourceSep + app
 	}
-	return appName, domain
+	// Legacy ConfigMap routes only use the app. For an additional namespace
+	// include the domain when the edge would derive it from the body.
+	_, secret := obj.(*v1.Secret)
+	if domain := labels[constants.Domain]; domain != "" && (secret || (app != "" && additionalWorkload(obj.GetNamespace()))) {
+		id += commonconstants.ResourceSep + domain
+	}
+	return id
 }
 
 func (uc *UpstreamController) updateRuleStatus() {
@@ -814,6 +812,12 @@ func kubeClientGet(uc *UpstreamController, namespace string, name string, queryT
 	if err != nil {
 		return nil, err
 	}
+	if additionalWorkload(namespace) && (queryType == model.ResourceTypeSecret || queryType == model.ResourceTypeConfigmap) {
+		node, err := messagelayer.GetNodeID(msg)
+		if err != nil || !matchesTarget(obj.GetLabels(), node) || !workloadref.Allows(uc.podIndex, namespace, node, queryType, name) {
+			return nil, errors.NewNotFound(v1.Resource(queryType), name)
+		}
+	}
 	if err := util.SetMetaType(obj.(runtime.Object)); err != nil {
 		return nil, err
 	}
@@ -869,6 +873,14 @@ func queryInner(uc *UpstreamController, msg model.Message, queryType string) {
 			return
 		}
 
+		// Without an app, older edges use the literal response route as
+		// the cache key. Match the domain-only Secret's snapshot and delete.
+		if secret, ok := object.(*v1.Secret); ok && secret.Labels[constants.AppName] == "" && secret.Labels[constants.Domain] != "" {
+			resource, err = messagelayer.BuildResource(nodeID, namespace, queryType, nativeResourceID(secret))
+			if err != nil {
+				return
+			}
+		}
 		resMsg := model.NewMessage(msg.GetID()).
 			SetResourceVersion(object.GetResourceVersion()).
 			FillBody(object).
@@ -1558,7 +1570,7 @@ func NewUpstreamController(config *v1alpha1.EdgeController, factory k8sinformer.
 		config:       *config,
 	}
 	uc.nodeLister = factory.Core().V1().Nodes().Lister()
-	uc.podLister = factory.Core().V1().Pods().Lister()
+	uc.podIndex = factory.Core().V1().Pods().Informer().GetIndexer()
 	uc.configMapLister = factory.Core().V1().ConfigMaps().Lister()
 	uc.secretLister = factory.Core().V1().Secrets().Lister()
 	uc.leaseLister = factory.Coordination().V1().Leases().Lister()

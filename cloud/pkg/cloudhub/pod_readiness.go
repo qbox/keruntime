@@ -30,6 +30,7 @@ type podReadinessResync struct {
 	poolFor     func(string) *common.NodeMessagePool
 	namespace   string
 	termination *podTerminationResync
+	pending     *pendingPodResync
 }
 
 func newPodReadinessResync(pods v1informers.PodInformer, nodes v1informers.NodeInformer, namespace string,
@@ -143,6 +144,9 @@ func (c *podReadinessResync) run(ctx context.Context) {
 	}()
 	if !cache.WaitForCacheSync(ctx.Done(), c.pods.HasSynced, c.nodeSync) {
 		return
+	}
+	if c.pending != nil {
+		go c.pending.run(ctx)
 	}
 	for ctx.Err() == nil {
 		item, quit := c.queue.Get()

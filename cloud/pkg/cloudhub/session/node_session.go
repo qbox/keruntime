@@ -26,6 +26,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehivemodel "github.com/kubeedge/beehive/pkg/core/model"
@@ -96,14 +97,18 @@ type NodeSession struct {
 	ctx        context.Context
 	cancelFunc context.CancelFunc
 
+	rootCA *rootCAOrder
+
 	// certificateSync is set before this session starts, when explicitly enabled.
 	certificateSync   *certificateStream
 	legacyBroadcast   *LegacyBroadcastConfig
 	legacySecretOrder *legacySecretWriteOrder
+	broadcasts        *broadcastSender
 
 	// On-demand lookups and ACK persistence are owned by this session's
 	// reliable worker. A single pending ACK prevents unbounded retry state.
 	checkpointStore   *checkpoint.Store
+	workloadPods      cache.Indexer
 	checkpointACKs    chan onDemandAck
 	checkpointDeletes chan onDemandAck
 	checkpointRetries map[string]preparationRetry
@@ -171,6 +176,13 @@ func (ns *NodeSession) ReceiveMessageAck(parentID string) {
 func (ns *NodeSession) Start() {
 	klog.Infof("Start session for edge node %s", ns.nodeID)
 
+	if cfg := ns.legacyBroadcast; cfg != nil && cfg.Journal != nil && cfg.MessagesPerSecond > 0 && ns.checkpointStore != nil {
+		ns.broadcasts = newBroadcastSender(ns.connection, cfg.MessagesPerSecond)
+		if ns.broadcasts.queue != nil {
+			defer ns.broadcasts.queue.ShutDown()
+			go ns.sendBroadcasts()
+		}
+	}
 	go ns.KeepAliveCheck()
 	go ns.SendAckMessage()
 	if ns.checkpointStore != nil {
@@ -347,6 +359,9 @@ func (ns *NodeSession) syncNoAckMessage() (bool, error) {
 		common.TrimMessage(msg)
 		errWrite = ns.writeOrderedMessage(msg, nil)
 	}
+	if errors.Is(errWrite, errWorkloadReferenceGone) || errors.Is(errWrite, errRootCASuperseded) {
+		return false, nil
+	}
 	if err := errWrite; err != nil {
 		ns.SetTerminateErr(TransportErr)
 		return true, fmt.Errorf("send message to edge node %s err: %v", ns.nodeID, err)
@@ -363,6 +378,8 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 	}
 	defer ns.nodeMessagePool.AckMessageQueue.Done(key)
 	switch replay := key.(type) {
+	case PendingPodReplay:
+		return ns.sendPendingPodReplay(replay)
 	case PodReadinessReplay:
 		return ns.sendPodReadinessReplay(replay)
 	case PodTerminationReplay:
@@ -381,6 +398,11 @@ func (ns *NodeSession) syncAckMessage() (bool, error) {
 
 	if ns.checkpointStore != nil {
 		err = ns.sendOnDemandAckMessage(copyMsg, msg, key.(string))
+		if errors.Is(err, errWorkloadReferenceGone) || errors.Is(err, errRootCASuperseded) {
+			ns.nodeMessagePool.DropAckMessageIfCurrent(key.(string), msg)
+			ns.nodeMessagePool.AckMessageQueue.Forget(key)
+			return false, nil
+		}
 		if errors.Is(err, errCheckpointRequeued) {
 			return false, nil
 		}

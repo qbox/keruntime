@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	k8sinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	clientgov1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	beehiveContext "github.com/kubeedge/beehive/pkg/core/context"
@@ -49,7 +49,7 @@ type DownstreamController struct {
 
 	lc *manager.LocationCache
 
-	podLister clientgov1.PodLister
+	podIndex cache.Indexer
 }
 
 func (dc *DownstreamController) syncPod() {
@@ -129,25 +129,26 @@ func (dc *DownstreamController) syncConfigMap() {
 				continue // continue to next select
 			}
 			var nodes []string
-			labels := configMap.ObjectMeta.Labels
-			appName := ""
-
-			if labels != nil && len(labels) != 0 {
-				configType := labels[constants.ConfigType]
-				if configType == constants.Native {
-					if val, ok := labels[constants.NodeName]; ok {
-						nodes = []string{val}
-					} else {
-						nodes, _ = util.GetEdgeNodes()
-					}
-					if val, ok := labels[constants.AppName]; ok {
-						appName = val
+			labels := configMap.Labels
+			resourceID := nativeResourceID(configMap)
+			var payload metav1.Object = configMap
+			if additionalWorkload(configMap.Namespace) {
+				nodes, payload = dc.workloadTargets(configMap, model.ResourceTypeConfigmap, operation)
+			} else {
+				if labels != nil && len(labels) != 0 {
+					configType := labels[constants.ConfigType]
+					if configType == constants.Native {
+						if val, ok := labels[constants.NodeName]; ok {
+							nodes = []string{val}
+						} else {
+							nodes, _ = util.GetEdgeNodes()
+						}
 					}
 				}
-			}
 
-			if nodes == nil || len(nodes) == 0 {
-				nodes = dc.lc.ConfigMapNodes(configMap.Namespace, configMap.Name)
+				if nodes == nil || len(nodes) == 0 {
+					nodes = dc.lc.ConfigMapNodes(configMap.Namespace, configMap.Name)
+				}
 			}
 
 			if e.Type == watch.Deleted {
@@ -155,10 +156,6 @@ func (dc *DownstreamController) syncConfigMap() {
 			}
 			klog.V(4).Infof("there are %d nodes need to sync config map, operation: %s", len(nodes), e.Type)
 			for _, n := range nodes {
-				resourceID := configMap.Name
-				if appName != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + appName
-				}
 				resource, err := messagelayer.BuildResource(n, configMap.Namespace, model.ResourceTypeConfigmap, resourceID)
 				if err != nil {
 					klog.Warningf("build message resource failed with error: %s", err)
@@ -167,7 +164,7 @@ func (dc *DownstreamController) syncConfigMap() {
 				msg := model.NewMessage("").
 					SetResourceVersion(configMap.ResourceVersion).
 					BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, operation).
-					FillBody(configMap)
+					FillBody(payload)
 				err = dc.messageLayer.Send(*msg)
 				if err != nil {
 					klog.Warningf("send message failed with error: %s, operation: %s, resource: %s", err, msg.GetOperation(), msg.GetResource())
@@ -214,39 +211,31 @@ func (dc *DownstreamController) syncSecret() {
 			}
 
 			var nodes []string
-			labels := secret.ObjectMeta.Labels
-			appName, domain := "", ""
-			if labels != nil && len(labels) != 0 {
-				configType := labels[constants.ConfigType]
-				if configType == constants.Native {
-					if val, ok := labels[constants.NodeName]; ok {
-						nodes = []string{val}
-					} else {
-						nodes, _ = util.GetEdgeNodes()
-					}
-					if val, ok := labels[constants.AppName]; ok {
-						appName = val
-					}
-					if val, ok := labels[constants.Domain]; ok {
-						domain = val
+			labels := secret.Labels
+			resourceID := nativeResourceID(secret)
+			var payload metav1.Object = secret
+			if additionalWorkload(secret.Namespace) {
+				nodes, payload = dc.workloadTargets(secret, model.ResourceTypeSecret, operation)
+			} else {
+				if labels != nil && len(labels) != 0 {
+					configType := labels[constants.ConfigType]
+					if configType == constants.Native {
+						if val, ok := labels[constants.NodeName]; ok {
+							nodes = []string{val}
+						} else {
+							nodes, _ = util.GetEdgeNodes()
+						}
 					}
 				}
-			}
-			if nodes == nil || len(nodes) == 0 {
-				nodes = dc.lc.SecretNodes(secret.Namespace, secret.Name)
+				if nodes == nil || len(nodes) == 0 {
+					nodes = dc.lc.SecretNodes(secret.Namespace, secret.Name)
+				}
 			}
 			if e.Type == watch.Deleted {
 				dc.lc.DeleteSecret(secret.Namespace, secret.Name)
 			}
 			klog.V(4).Infof("there are %d nodes need to sync secret, operation: %s", len(nodes), e.Type)
 			for _, n := range nodes {
-				resourceID := secret.Name
-				if appName != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + appName
-				}
-				if domain != "" {
-					resourceID = resourceID + commonconstants.ResourceSep + domain
-				}
 				resource, err := messagelayer.BuildResource(n, secret.Namespace, model.ResourceTypeSecret, resourceID)
 				if err != nil {
 					klog.Warningf("build message resource failed with error: %s", err)
@@ -255,7 +244,7 @@ func (dc *DownstreamController) syncSecret() {
 				msg := model.NewMessage("").
 					SetResourceVersion(secret.ResourceVersion).
 					BuildRouter(modules.EdgeControllerModuleName, constants.GroupResource, resource, operation).
-					FillBody(secret)
+					FillBody(payload)
 				err = dc.messageLayer.Send(*msg)
 				if err != nil {
 					klog.Warningf("send message failed with error: %s, operation: %s, resource: %s", err, msg.GetOperation(), msg.GetResource())
@@ -500,7 +489,7 @@ func NewDownstreamController(config *v1alpha1.EdgeController, k8sInformerFactory
 		nodeManager:          nodesManager,
 		messageLayer:         messagelayer.EdgeControllerMessageLayer(),
 		lc:                   lc,
-		podLister:            podInformer.Lister(),
+		podIndex:             podInformer.Informer().GetIndexer(),
 		rulesManager:         rulesManager,
 		ruleEndpointsManager: ruleEndpointsManager,
 	}
